@@ -54,15 +54,17 @@ var _ android.SourceFileProducer = (*javaSystemFeaturesSrcs)(nil)
 
 func (m *javaSystemFeaturesSrcs) DepsMutator(ctx android.BottomUpMutatorContext) {
 	ctx.AddHostToolDependencies("systemfeatures-gen-tool")
+	ctx.AddHostToolDependencies("cp_if_changed")
 }
 
 func (m *javaSystemFeaturesSrcs) GenerateAndroidBuildActions(ctx android.ModuleContext) {
 	// Create a file name appropriate for the given fully qualified (w/ package) class name.
 	classNameParts := strings.Split(m.properties.Full_class_name, ".")
-	outputDir := android.PathForModuleGen(ctx)
 	outputSrcFileName := classNameParts[len(classNameParts)-1] + ".java"
 	outputSrcFile := android.PathForModuleGen(ctx, outputSrcFileName)
 	outputProguardFlagsFile := android.PathForModuleGen(ctx, "proguard.options")
+	stagingSrcFile := outputSrcFile.ReplaceExtension(ctx, "java.tmp")
+	stagingProguardFlagsFile := outputProguardFlagsFile.ReplaceExtension(ctx, "options.tmp")
 
 	// Collect all RELEASE_SYSTEM_FEATURE_$K:$V build flags into a list of "$K:$V" pairs.
 	var features []string
@@ -76,8 +78,8 @@ func (m *javaSystemFeaturesSrcs) GenerateAndroidBuildActions(ctx android.ModuleC
 	sort.Strings(features)
 
 	rule := android.NewRuleBuilder(pctx, ctx)
-	rule.Command().BuiltTool("rm").Flag("-rf").Text(outputDir.String())
-	rule.Command().BuiltTool("mkdir").Flag("-p").Text(outputDir.String())
+	rule.Command().BuiltTool("rm").Flag("-f").Text(stagingSrcFile.String())
+	rule.Command().BuiltTool("rm").Flag("-f").Text(stagingProguardFlagsFile.String())
 	ruleCmd := rule.Command()
 	ruleCmd.Text(fmt.Sprintf("PATH=%s:$PATH", ruleCmd.PathForTool(config.JavaToolchain(ctx)))).
 		BuiltTool("systemfeatures-gen-tool").
@@ -89,9 +91,11 @@ func (m *javaSystemFeaturesSrcs) GenerateAndroidBuildActions(ctx android.ModuleC
 		ruleCmd.FlagWithInputList("--unavailable-feature-xml-files=", featureXmlFiles, ",")
 	}
 
-	ruleCmd.FlagWithOutput("--output=", outputSrcFile)
-	ruleCmd.FlagWithOutput("--output-proguard-rules=", outputProguardFlagsFile)
-	rule.Build("generate_systemfeatures_srcs", "Generating systemfeatures srcs filegroup")
+	ruleCmd.FlagWithOutput("--output=", stagingSrcFile)
+	ruleCmd.FlagWithOutput("--output-proguard-rules=", stagingProguardFlagsFile)
+	rule.Command().BuiltTool("cp_if_changed").Input(stagingSrcFile).Output(outputSrcFile)
+	rule.Command().BuiltTool("cp_if_changed").Input(stagingProguardFlagsFile).Output(outputProguardFlagsFile)
+	rule.Restat().Build("generate_systemfeatures_srcs", "Generating systemfeatures srcs filegroup")
 
 	m.outputSrcs = android.Paths{outputSrcFile}
 	m.outputProguardFlags = android.Paths{outputProguardFlagsFile}
