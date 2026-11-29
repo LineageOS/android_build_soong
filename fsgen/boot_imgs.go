@@ -709,6 +709,13 @@ func getDtboModuleName(ctx android.LoadHookContext) string {
 		if android.SrcIsModule(path) != "" {
 			return generatedModuleNameForPartition(ctx.Config(), "dtbo")
 		}
+		// A dtbo image under the out dir is built by Make. Don't check for
+		// its existence, as that registers a glob whose result flips once
+		// the image gets built, forcing soong to rerun on the next build.
+		outDir := filepath.Clean(ctx.Config().OutDir()) + "/"
+		if ctx.Config().KatiEnabled() && strings.HasPrefix(filepath.Clean(path), outDir) {
+			return ""
+		}
 		if file := android.ExistentPathForSource(ctx, path); file.Valid() {
 			return generatedModuleNameForPartition(ctx.Config(), "dtbo")
 		}
