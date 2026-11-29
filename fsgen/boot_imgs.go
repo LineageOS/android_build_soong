@@ -656,6 +656,14 @@ func createPrebuiltDtboImages(ctx android.LoadHookContext) (string, string) {
 func getDtboModuleName(ctx android.LoadHookContext) string {
 	partitionVars := ctx.Config().ProductVariables().PartitionVarsForSoongMigrationOnlyDoNotUse
 	if partitionVars.BoardPrebuiltDtboImage != "" {
+		// A dtbo image under the out dir is built by Make. Don't check for
+		// its existence, as that registers a glob whose result flips once
+		// the image gets built, forcing soong to rerun on the next build.
+		outDir := filepath.Clean(ctx.Config().OutDir()) + "/"
+		if ctx.Config().KatiEnabled() &&
+			strings.HasPrefix(filepath.Clean(partitionVars.BoardPrebuiltDtboImage), outDir) {
+			return ""
+		}
 		file := android.ExistentPathForSource(ctx, partitionVars.BoardPrebuiltDtboImage)
 		if file.Valid() {
 			return generatedModuleNameForPartition(ctx.Config(), "dtbo")
