@@ -21,6 +21,7 @@ import (
 	"android/soong/android"
 
 	"github.com/google/blueprint"
+	"github.com/google/blueprint/pathtools"
 	"github.com/google/blueprint/proptools"
 )
 
@@ -382,8 +383,8 @@ func addPossiblyArchSpecificProperties(sdkModuleContext android.ModuleContext, b
 			if propertyInfo.copy {
 				if propertyInfo.dirs {
 					// When copying a directory glob and copy all the headers within it.
-					headers, _ := sdkModuleContext.GlobWithDeps(inputPath+"/**/*.h", nil)
-					additionalHeaders, _ := sdkModuleContext.GlobWithDeps(inputPath+"/**/*.hpp", nil)
+					headers, _ := sdkModuleContext.Glob(pathtools.GlobArgs{Pattern: inputPath + "/**/*.h"})
+					additionalHeaders, _ := sdkModuleContext.Glob(pathtools.GlobArgs{Pattern: inputPath + "/**/*.hpp"})
 					for _, file := range append(headers, additionalHeaders...) {
 						src := android.PathForSource(sdkModuleContext, file)
 

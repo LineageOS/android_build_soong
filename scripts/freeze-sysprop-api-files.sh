@@ -25,7 +25,7 @@
 # <moduleName>: the name of sysprop_library to freeze API.
 #
 # Example:
-# $ . build/envsetup.sh && lunch aosp_arm64-user
+# $ . build/envsetup.sh && lunch aosp_arm64-next-user
 # $ . build/soong/scripts/freeze-sysprop-api-files.sh \
 #       system/libsysprop/srcs PlatformProperties
 

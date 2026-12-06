@@ -26,6 +26,8 @@ import (
 
 	"github.com/google/blueprint"
 	"github.com/google/blueprint/proptools"
+
+	"android/soong/shared"
 )
 
 //go:generate go run ../../blueprint/gobtools/codegen
@@ -291,18 +293,14 @@ func (s *soongDist) parseDistContributions(allDistContributions []distContributi
 	wg := sync.WaitGroup{}
 
 	// Collect all the dist goals and sort them.
-	wg.Add(1)
-	go func() {
-		defer wg.Done()
+	wg.Go(func() {
 		s.goals = slices.Grow(s.goals, len(s.goalToDests))
 		s.goals = slices.AppendSeq(s.goals, maps.Keys(s.goalToDests))
 		slices.Sort(s.goals)
-	}()
+	})
 
 	// Sort the copy rules and detect duplicates.
-	wg.Add(1)
-	go func() {
-		defer wg.Done()
+	wg.Go(func() {
 		slices.SortFunc(s.copies, func(a, b distCopy) int {
 			return cmp.Or(cmp.Compare(a.dest, b.dest), cmp.Compare(a.from.String(), b.from.String()))
 		})
@@ -315,7 +313,7 @@ func (s *soongDist) parseDistContributions(allDistContributions []distContributi
 			}
 			return false
 		})
-	}()
+	})
 
 	// Wait for the parallel work to finish.  distGoals, distCopies and ctx.Errorf must not be used
 	// until the parallel work finishes.
@@ -331,7 +329,7 @@ func (s *soongDist) addDistsToPhonyMap(ctx SingletonContext, phonyMap phonyMap) 
 
 // writeNinjaFiles writes the two extra ninja files for use when dist is and is not enabled.
 func (s *soongDist) writeNinjaFiles(soongDistFile, soongNoDistFile Path, rewrapperRemoteBuild bool) []error {
-	wg := WaitGroupWithErrorCollector{}
+	wg := shared.WaitGroupWithErrorCollector{}
 
 	wg.Go(func() error {
 		f, err := openBufferedFile(absolutePath(soongDistFile.String()))
@@ -461,59 +459,4 @@ func (s *soongDist) generateSoongNoDistNinja(w io.StringWriter) error {
 		write(": phony\n phony_output = true\n")
 	}
 	return err
-}
-
-// WaitGroupWithErrorCollector wraps sync.WaitGroup with helpers to collect errors
-// from the parallel tasks.
-type WaitGroupWithErrorCollector struct {
-	sync.WaitGroup
-	lock   sync.Mutex
-	errors []error
-	done   bool
-}
-
-// Error reports an error from a parallel task.
-func (wg *WaitGroupWithErrorCollector) Error(err error) {
-	wg.lock.Lock()
-	defer wg.lock.Unlock()
-	wg.errors = append(wg.errors, err)
-}
-
-// Go runs a task, calling Add, Done and Error as necessary.
-func (wg *WaitGroupWithErrorCollector) Go(f func() error) {
-	wg.Add(1)
-	go func() {
-		defer wg.Done()
-		err := f()
-		if err != nil {
-			wg.Error(err)
-		}
-	}()
-}
-
-// GoWithMultipleErrors runs a task, calling Add, Done and Error as necessary.
-func (wg *WaitGroupWithErrorCollector) GoWithMultipleErrors(f func() []error) {
-	wg.Add(1)
-	go func() {
-		defer wg.Done()
-		errs := f()
-		for _, err := range errs {
-			wg.Error(err)
-		}
-	}()
-}
-
-// Wait waits for all parallel tasks to finish and makes any errors visible to Errors.
-func (wg *WaitGroupWithErrorCollector) Wait() {
-	wg.WaitGroup.Wait()
-	wg.done = true
-}
-
-// Errors returns any errors reported by the parallel tasks.  Calling Errors before Wait
-// returns will panic.
-func (wg *WaitGroupWithErrorCollector) Errors() []error {
-	if !wg.done {
-		panic(fmt.Errorf("Errors called before Wait"))
-	}
-	return wg.errors
 }

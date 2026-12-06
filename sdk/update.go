@@ -57,7 +57,6 @@ var (
 			CommandDeps: []string{
 				"${config.Zip2ZipCmd}",
 			},
-			SandboxDisabled: true,
 		},
 		"destdir")
 
@@ -67,20 +66,10 @@ var (
 			CommandDeps: []string{
 				"${config.SoongZipCmd}",
 			},
-			Rspfile:         "$out.rsp",
-			RspfileContent:  "$in",
-			SandboxDisabled: true,
+			Rspfile:        "$out.rsp",
+			RspfileContent: "$in",
 		},
 		"basedir")
-
-	mergeZips = pctx.AndroidStaticRule("SnapshotMergeZips",
-		blueprint.RuleParams{
-			Command: `${config.MergeZipsCmd} -s $out $in`,
-			CommandDeps: []string{
-				"${config.MergeZipsCmd}",
-			},
-			SandboxDisabled: true,
-		})
 )
 
 const (
@@ -549,7 +538,7 @@ be unnecessary as every module in the sdk already has its own licenses property.
 	if len(builder.zipsToMerge) != 0 {
 		ctx.Build(pctx, android.BuildParams{
 			Description: outputDesc,
-			Rule:        mergeZips,
+			Rule:        android.MergeZipsRule,
 			Input:       zipFile,
 			Inputs:      android.SortedUniquePaths(builder.zipsToMerge),
 			Output:      outputZipFile,

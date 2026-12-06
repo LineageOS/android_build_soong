@@ -2,4 +2,8 @@ strip-annotation android.annotation.NotNull
 strip-annotation android.annotation.Nullable
 strip-annotation androidx.annotation.RecentlyNonNull
 strip-annotation androidx.annotation.RecentlyNullable
+strip-annotation android.annotation.Hide
+strip-annotation android.annotation.DocOnly
+strip-annotation android.annotation.RemovedFromApi
 strip-annotation android.annotation.FlaggedApi
+strip-annotation android.annotation.RequiresFlag

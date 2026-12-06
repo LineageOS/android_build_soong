@@ -24,6 +24,7 @@ import (
 	"reflect"
 	"regexp"
 	"runtime"
+	"slices"
 	"sort"
 	"strings"
 
@@ -113,9 +114,7 @@ func SortedKeys[T cmp.Ordered, V any](m map[T]V) []T {
 	for k := range m {
 		ret = append(ret, k)
 	}
-	sort.Slice(ret, func(i, j int) bool {
-		return ret[i] < ret[j]
-	})
+	slices.Sort(ret)
 	return ret
 }
 
@@ -285,7 +284,7 @@ func SuffixInList(list []string, suffix string) bool {
 }
 
 // IndexListPred returns the index of the element which in the given `list` satisfying the predicate, or -1 if there is no such element.
-func IndexListPred(pred func(s string) bool, list []string) int {
+func IndexListPred[T any](pred func(s T) bool, list []T) int {
 	for i, l := range list {
 		if pred(l) {
 			return i
@@ -489,6 +488,15 @@ func SortedUniqueStrings(list []string) []string {
 	return unique
 }
 
+// IsAncestor returns true if p1 is an ancestor of p2
+func IsAncestor(p1 string, p2 string) bool {
+	// Equivalent to strings.HasPrefix(p2+"/", p1+"/"), but without the string copies.
+	// The check for a trailing slash prevents treating sibling directories with
+	// common prefixes as ancestors, e.g. "fooo/bar" should not be considered a
+	// descendant of "foo".
+	return strings.HasPrefix(p2, p1) && (len(p2) == len(p1) || p2[len(p1)] == '/')
+}
+
 // checkCalledFromInit panics if a Go package's init function is not on the
 // call stack.
 func checkCalledFromInit() {
@@ -656,6 +664,16 @@ func AppendIfNotZero[T comparable](slice []T, value T) []T {
 		return append(slice, value)
 	}
 	return slice
+}
+
+// IsSubsetOf returns true if the subset is a subset of the superset.
+func IsSubsetOf[T comparable](subset, superset []T) bool {
+	for _, s := range subset {
+		if !InList(s, superset) {
+			return false
+		}
+	}
+	return true
 }
 
 type bufferedStringWriterCloser struct {

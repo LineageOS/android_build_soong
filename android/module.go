@@ -61,10 +61,12 @@ type Module interface {
 	DepsMutator(BottomUpMutatorContext)
 
 	base() *ModuleBase
+	SetTransitiveNonSystemDep(info *NonSystemDepInfo)
 	Disable()
 	Enabled(ctx ConfigurableEvaluatorContext) bool
 	Target() Target
 	MultiTargets() []Target
+	RuntimeHostToolDeps() []string
 
 	// ImageVariation returns the image variation of this module.
 	//
@@ -79,6 +81,7 @@ type Module interface {
 	InstallInSanitizerDir() bool
 	InstallInRamdisk() bool
 	InstallInVendorRamdisk() bool
+	InstallInOtaRecoveryRamdisk() bool
 	InstallPathSkipFirstStageRamdisk() bool
 	InstallInVendorKernelRamdisk() bool
 	InstallInDebugRamdisk() bool
@@ -89,9 +92,12 @@ type Module interface {
 	InstallInProduct() bool
 	InstallInVendor() bool
 	InstallInSystemExt() bool
+	InstallInSystemOther() bool
 	InstallInSystemDlkm() bool
 	InstallInVendorDlkm() bool
 	InstallInOdmDlkm() bool
+	InstallInOtaRecoveryDlkm() bool
+	InstallInAndroidEsp() bool
 	InstallForceOS() (*OsType, *ArchType)
 	PartitionTag(DeviceConfig) string
 	HideFromMake()
@@ -281,6 +287,7 @@ func SortedUniqueNamedPaths(l NamedPaths) NamedPaths {
 	return l[:k+1]
 }
 
+// @auto-generate: copyfrom
 type nameProperties struct {
 	// The name of the module.  Must be unique across all modules.
 	Name *string
@@ -288,6 +295,7 @@ type nameProperties struct {
 
 // Properties common to all modules inheriting from ModuleBase. These properties are automatically
 // inherited by sub-modules created with ctx.CreateModule()
+// @auto-generate: copyfrom
 type commonProperties struct {
 	// emit build rules for this module
 	//
@@ -408,6 +416,11 @@ type commonProperties struct {
 	// (or /system/system_ext if system_ext partition does not exist).
 	System_ext_specific *bool
 
+	// whether this module is installed into /system_other.
+	// This is restricted by a neverallow rule and can only be set by modules auto-generated from
+	// PRODUCT_COPY_FILES to prevent people from installing arbitrary packages onto system_other.
+	System_other_specific *bool
+
 	// Whether this module is installed to recovery partition
 	Recovery *bool
 
@@ -416,6 +429,9 @@ type commonProperties struct {
 
 	// Whether this module is installed to vendor ramdisk
 	Vendor_ramdisk *bool
+
+	// Whether this module is installed to ota recovery ramdisk
+	Ota_recovery_ramdisk *bool
 
 	// Whether the install path skips first_stage_ramdisk subdirectory.
 	Install_path_skip_first_stage_ramdisk_dir *bool
@@ -431,6 +447,9 @@ type commonProperties struct {
 
 	// Install to partition system_dlkm when set to true.
 	System_dlkm_specific *bool
+
+	// Install to partition ota_recovery_dlkm when set to true.
+	Ota_recovery_dlkm_specific *bool
 
 	// Install to partition vendor_dlkm when set to true.
 	Vendor_dlkm_specific *bool
@@ -449,6 +468,11 @@ type commonProperties struct {
 	//
 	// Set by osMutator
 	CompileOS OsType `blueprint:"mutated"`
+
+	// Whether all OS supported variants should be created upfront (specified via *_supported properties).
+	// This can be used by modules to control its OS variant creation, even when no reverse
+	// dependency has explicitly requested it.
+	CreateAllSupportedOsVariants *bool `blueprint:"mutated"`
 
 	// Set to true after the arch mutator has run on this module and set CompileTarget,
 	// CompileMultiTargets, and CompilePrimary
@@ -557,6 +581,7 @@ type commonProperties struct {
 
 // Properties common to all modules inheriting from ModuleBase. Unlike commonProperties, these
 // properties are NOT automatically inherited by sub-modules created with ctx.CreateModule()
+// @auto-generate: copyfrom
 type baseProperties struct {
 	// names of other modules to install if this module is installed
 	Required proptools.Configurable[[]string] `android:"arch_variant"`
@@ -584,6 +609,12 @@ type baseProperties struct {
 	// List of module names that are prevented from being installed when this module gets
 	// installed.
 	Overrides []string
+
+	// Host tool dependencies that are required at runtime. Each entry is one of the following:
+	// - Toybox symlinks (e.g. "cp", "ls", "cat")
+	// - Path interposer tools (e.g. "bash")
+	// - Other host modules (e.g. "metalava")
+	Runtime_host_tool_deps []string
 }
 
 type distProperties struct {
@@ -678,6 +709,7 @@ func (t TaggedDistFiles) merge(other TaggedDistFiles) TaggedDistFiles {
 	return t
 }
 
+// @auto-generate: copyfrom
 type hostAndDeviceProperties struct {
 	// If set to true, build a variant of the module for the host.  Defaults to false.
 	Host_supported *bool
@@ -686,6 +718,7 @@ type hostAndDeviceProperties struct {
 	Device_supported *bool
 }
 
+// @auto-generate: copyfrom
 type hostCrossProperties struct {
 	// If set to true, build a variant of the module for the host cross.  Defaults to true.
 	Host_cross_supported *bool
@@ -926,6 +959,8 @@ type ModuleBase struct {
 	buildParams []BuildParams
 	ruleParams  map[blueprint.Rule]blueprint.RuleParams
 	variables   map[string]string
+
+	TransitiveNonSystemDep *NonSystemDepInfo
 }
 
 type propInfo struct {
@@ -1057,6 +1092,16 @@ func (m *ModuleBase) baseDepsMutator(ctx BottomUpMutatorContext) {
 	if fullManifest {
 		addVintfFragmentDeps(ctx)
 	}
+
+	if ctx.Host() {
+		for _, tool := range m.baseProperties.Runtime_host_tool_deps {
+			// filter out any prebuilt or toybox tools
+			if _, ok := GetSpecialHostTool(tool); ok {
+				continue
+			}
+			ctx.AddHostToolDependencies(tool)
+		}
+	}
 }
 
 // required property can be overridden too; handle it separately
@@ -1104,7 +1149,15 @@ func addRequiredDeps(ctx BottomUpMutatorContext) {
 		}
 
 		variation := target.Variations()
-		if ctx.OtherModuleFarDependencyVariantExists(variation, depName) {
+		if ctx.Device() && ctx.OtherModuleDependencyVariantExists(variation, depName) {
+			// Prefer matching variant when resolving required.
+
+			// AddFarVariationDependencies will return the first variant for
+			// a mutator key if the mutator key is not specified.
+			// This causes "core" image modules to depend on "vendor" image
+			// modules with on-demand link variants.
+			ctx.AddVariationDependencies(variation, RequiredDepTag, depName)
+		} else if ctx.OtherModuleFarDependencyVariantExists(variation, depName) {
 			ctx.AddFarVariationDependencies(variation, RequiredDepTag, depName)
 		}
 	}
@@ -1258,6 +1311,10 @@ func (m *ModuleBase) base() *ModuleBase {
 	return m
 }
 
+func (m *ModuleBase) SetTransitiveNonSystemDep(info *NonSystemDepInfo) {
+	m.TransitiveNonSystemDep = info
+}
+
 func (m *ModuleBase) qualifiedModuleId(ctx BaseModuleContext) qualifiedModuleName {
 	return qualifiedModuleName{pkg: ctx.ModuleDir(), name: ctx.ModuleName()}
 }
@@ -1325,6 +1382,10 @@ func (m *ModuleBase) MultiTargets() []Target {
 
 func (m *ModuleBase) Os() OsType {
 	return m.Target().Os
+}
+
+func (m *ModuleBase) RuntimeHostToolDeps() []string {
+	return m.baseProperties.Runtime_host_tool_deps
 }
 
 func (m *ModuleBase) Host() bool {
@@ -1469,10 +1530,16 @@ func (m *ModuleBase) PartitionTag(config DeviceConfig) string {
 		if config.SystemExtPath() == "system_ext" {
 			partition = "system_ext"
 		}
+	} else if m.InstallInSystemOther() {
+		partition = "system_other"
 	} else if m.InstallInRamdisk() {
 		partition = "ramdisk"
 	} else if m.InstallInVendorRamdisk() {
 		partition = "vendor_ramdisk"
+	} else if m.InstallInOtaRecoveryRamdisk() {
+		partition = "ota_recovery_ramdisk"
+	} else if m.InstallInOtaRecoveryDlkm() {
+		partition = "ota_recovery_dlkm"
 	} else if m.InstallInRecovery() {
 		partition = "recovery"
 	} else if m.InstallInVendorDlkm() {
@@ -1481,6 +1548,8 @@ func (m *ModuleBase) PartitionTag(config DeviceConfig) string {
 		partition = "debug_ramdisk"
 	} else if m.InstallInTestHarnessRamdisk() {
 		partition = "test_harness_ramdisk"
+	} else if m.module.InstallInAndroidEsp() {
+		partition = "android_esp"
 	}
 	return partition
 }
@@ -1561,6 +1630,10 @@ func (m *ModuleBase) SplitAllImageVariants() bool {
 	return false
 }
 
+func (m *ModuleBase) SetCreateAllSupportedOsVariants(c *bool) {
+	m.commonProperties.CreateAllSupportedOsVariants = c
+}
+
 // computeInstallDeps finds the installed paths of all dependencies that have a dependency
 // tag that is annotated as needing installation via the isInstallDepNeeded method.
 func (m *ModuleBase) computeInstallDeps(ctx ModuleContext) ([]depset.DepSet[InstallPath], []depset.DepSet[PackagingSpec]) {
@@ -1619,6 +1692,10 @@ func (m *ModuleBase) InstallInVendorRamdisk() bool {
 	return Bool(m.commonProperties.Vendor_ramdisk)
 }
 
+func (m *ModuleBase) InstallInOtaRecoveryRamdisk() bool {
+	return Bool(m.commonProperties.Ota_recovery_ramdisk) || m.InOtaRecoveryRamdisk()
+}
+
 func (m *ModuleBase) InstallPathSkipFirstStageRamdisk() bool {
 	return Bool(m.commonProperties.Install_path_skip_first_stage_ramdisk_dir)
 }
@@ -1655,6 +1732,10 @@ func (m *ModuleBase) InstallInSystemExt() bool {
 	return Bool(m.commonProperties.System_ext_specific)
 }
 
+func (m *ModuleBase) InstallInSystemOther() bool {
+	return Bool(m.commonProperties.System_other_specific)
+}
+
 func (m *ModuleBase) InstallInRoot() bool {
 	return false
 }
@@ -1663,12 +1744,20 @@ func (m *ModuleBase) InstallInSystemDlkm() bool {
 	return Bool(m.commonProperties.System_dlkm_specific)
 }
 
+func (m *ModuleBase) InstallInOtaRecoveryDlkm() bool {
+	return Bool(m.commonProperties.Ota_recovery_dlkm_specific) || m.InOtaRecoveryDlkm()
+}
+
 func (m *ModuleBase) InstallInVendorDlkm() bool {
 	return Bool(m.commonProperties.Vendor_dlkm_specific)
 }
 
 func (m *ModuleBase) InstallInOdmDlkm() bool {
 	return Bool(m.commonProperties.Odm_dlkm_specific)
+}
+
+func (m *ModuleBase) InstallInAndroidEsp() bool {
+	return false
 }
 
 func (m *ModuleBase) InstallForceOS() (*OsType, *ArchType) {
@@ -1714,6 +1803,16 @@ func (m *ModuleBase) InRamdisk() bool {
 
 func (m *ModuleBase) InVendorRamdisk() bool {
 	return m.base().commonProperties.ImageVariation == VendorRamdiskVariation
+}
+
+func (m *ModuleBase) InOtaRecoveryRamdisk() bool {
+	return m.base().commonProperties.ImageVariation == OtaRecoveryRamdiskVariation ||
+		strings.HasPrefix(m.base().commonProperties.ImageVariation, "android_ota_recovery_ramdisk")
+}
+
+func (m *ModuleBase) InOtaRecoveryDlkm() bool {
+	return m.base().commonProperties.ImageVariation == OtaRecoveryDlkmVariation ||
+		strings.HasPrefix(m.base().commonProperties.ImageVariation, "android_ota_recovery_dlkm")
 }
 
 func (m *ModuleBase) InDebugRamdisk() bool {
@@ -2069,8 +2168,15 @@ func (this BaseJarJarProviderData) GetDebugString() string {
 }
 
 // @auto-generate: gob
+type NonSystemDepInfo struct {
+	ModuleName string
+	Partition  string
+}
+
+// @auto-generate: gob
 type CommonModuleInfo struct {
-	Enabled bool
+	TransitiveNonSystemDep *NonSystemDepInfo
+	Enabled                bool
 	// The Target of artifacts that this module variant is responsible for creating.
 	Target                  Target
 	SkipAndroidMkProcessing bool
@@ -2150,13 +2256,21 @@ type CommonModuleInfo struct {
 	InstallFiles                   *InstallFilesInfo
 	NinjaPhonies                   map[string]NinjaPhoniesGlobsInfo
 	RuntimeHostToolDeps            Paths
+	RuntimeHostToolOrderOnlys      Paths
 }
 
-// NinjaPhoniesGlobsInfo is only necessary because the gob code doesn't support serializing
-// a map[string]UniqueList[string] directly.
+// The information used to run the globs for this ninja phony.
+// This struct must be comparable.
 // @auto-generate: gob
 type NinjaPhoniesGlobsInfo struct {
-	Globs uniquelist.UniqueList[string]
+	Globs                  uniquelist.UniqueList[string]
+	FilterDanglingSymlinks bool
+	Deps                   uniquelist.UniqueList[Path]
+	ExpandBraces           bool
+}
+
+func (n *NinjaPhoniesGlobsInfo) String() string {
+	return fmt.Sprintf("(Globs: %v, FilterDanglingSymlinks: %t, ExpandBraces: %t)", n.Globs.ToSlice(), n.FilterDanglingSymlinks, n.ExpandBraces)
 }
 
 // @auto-generate: gob
@@ -2188,6 +2302,7 @@ type SourceFileGenerator interface {
 
 type HostToolDepTagType struct {
 	blueprint.BaseDependencyTag
+	LicenseAnnotationToolchainDependencyTag
 }
 
 func (HostToolDepTagType) ExcludeFromVisibilityEnforcement() {}
@@ -2324,6 +2439,14 @@ func (m *ModuleBase) GenerateBuildActions(blueprintCtx blueprint.ModuleContext) 
 			installFiles.VintfFragmentsPaths = ctx.vintfFragmentsPaths
 			installFiles.KatiVintfInstalls = ctx.katiVintfInstalls
 			installFiles.InstalledVintfFragmentsPaths = ctx.installedVintfFragmentsPaths
+		}
+
+		if ctx.Host() {
+			for _, tool := range m.baseProperties.Runtime_host_tool_deps {
+				paths, orderOnlys, _ := ctx.Config().DepsPathsFromHostToolName(ctx, tool)
+				ctx.AddRuntimeDeps(paths...)
+				ctx.AddRuntimeOrderOnlys(orderOnlys...)
+			}
 		}
 
 		licenses = licensesPropertyFlattener(ctx)
@@ -2518,6 +2641,7 @@ func (m *ModuleBase) GenerateBuildActions(blueprintCtx blueprint.ModuleContext) 
 	complianceMetadata := buildComplianceMetadataProvider(ctx, m)
 
 	commonData := CommonModuleInfo{
+		TransitiveNonSystemDep:           m.TransitiveNonSystemDep,
 		Enabled:                          m.Enabled(ctx),
 		Target:                           m.commonProperties.CompileTarget,
 		SkipAndroidMkProcessing:          shouldSkipAndroidMkProcessing(ctx, m),
@@ -2562,6 +2686,7 @@ func (m *ModuleBase) GenerateBuildActions(blueprintCtx blueprint.ModuleContext) 
 		BaseJarJarProviderData:                       ctx.baseJarJarProviderData,
 		NinjaPhonies:                                 ctx.ninjaPhonies,
 		RuntimeHostToolDeps:                          ctx.runtimeHostToolDeps,
+		RuntimeHostToolOrderOnlys:                    ctx.runtimeHostToolOrderOnlys,
 	}
 	outputFiles := ctx.GetOutputFiles()
 	if outputFiles.DefaultOutputFiles != nil || outputFiles.TaggedOutputFiles != nil {
@@ -2697,6 +2822,12 @@ func (m *ModuleBase) GenerateBuildActions(blueprintCtx blueprint.ModuleContext) 
 				Rule:   blueprint.Phony,
 				Output: PathForPhony(ctx, "hostTool-"+ctx.ModuleName()+"-deps"),
 				Inputs: append(InstallPaths(installFiles.TransitiveInstallFiles.ToList()).Paths(), ctx.runtimeHostToolDeps...),
+			})
+			ctx.Build(pctx, BuildParams{
+				Rule:        blueprint.Phony,
+				Output:      PathForPhony(ctx, "hostTool-"+ctx.ModuleName()+"-orderonly-deps"),
+				Inputs:      ctx.runtimeHostToolOrderOnlys,
+				PhonyOutput: true,
 			})
 		}
 	}
@@ -3062,7 +3193,7 @@ func (m *ModuleBase) Overrides() []string {
 
 func (m *ModuleBase) UseGenericConfig() bool {
 	// Platform module installed in the device must use generic config by default
-	defaultUseGenericConfig := m.Platform() && !m.Host() && !m.InstallInRamdisk() && !m.InstallInVendorRamdisk() && !m.InstallInRecovery()
+	defaultUseGenericConfig := m.Platform() && !m.Host() && !m.InstallInRamdisk() && !m.InstallInVendorRamdisk() && !m.InstallInOtaRecoveryRamdisk() && !m.InstallInRecovery()
 	return proptools.BoolDefault(m.commonProperties.Use_generic_config, defaultUseGenericConfig)
 }
 
@@ -3647,6 +3778,11 @@ func (c *buildTargetSingleton) GenerateBuildActions(ctx SingletonContext) {
 		checkbuildDeps = append(checkbuildDeps, PathForPhony(ctx, "blueprint_tests"))
 	}
 
+	// checkbuild should run checkapi on all java_sdk_library and droidstubs modules
+	// defined in the tree, regardless of whether they are transitive dependencies of
+	// droid.
+	checkbuildDeps = append(checkbuildDeps, PathForPhony(ctx, "checkapi"))
+
 	suffix := ""
 	if ctx.Config().KatiEnabled() {
 		suffix = "-soong"
@@ -3721,33 +3857,42 @@ type IDEInfo interface {
 // Collect information for opening IDE project files in java/jdeps.go.
 // @auto-generate: gob
 type IdeInfo struct {
-	BaseModuleName             string          `json:"-"`
-	ModuleType                 string          `json:"module_type,omitempty"`
-	Manifest                   string          `json:"manifest,omitempty"`
-	PackageName                string          `json:"package_name,omitempty"`
-	Aconfig                    *AconfigIdeInfo `json:"aconfig,omitempty"`
-	Proto                      *ProtoIdeInfo   `json:"proto,omitempty"`
-	Aidl                       *AidlIdeInfo    `json:"aidl,omitempty"`
-	Deps                       []string        `json:"dependencies,omitempty"`
-	Srcs                       []string        `json:"srcs,omitempty"`
-	Aidl_include_dirs          []string        `json:"aidl_include_dirs,omitempty"`
-	Jarjar_rules               []string        `json:"jarjar_rules,omitempty"`
-	Jars                       []string        `json:"jars,omitempty"`
-	Imported_jars              []string        `json:"imported_jars,omitempty"`
-	Imported_aars              []string        `json:"imported_aars,omitempty"`
-	Classes                    []string        `json:"class,omitempty"`
-	Installed_paths            []string        `json:"installed,omitempty"`
-	SrcJars                    []string        `json:"srcjars,omitempty"`
-	Paths                      []string        `json:"path,omitempty"`
-	Static_libs                []string        `json:"static_libs,omitempty"`
-	Libs                       []string        `json:"libs,omitempty"`
-	Asset_dirs                 []string        `json:"asset_dirs,omitempty"`
-	Resource_dirs              []string        `json:"resource_dirs,omitempty"`
-	Associates                 []string        `json:"associates,omitempty"`
-	Kotlincflags               []string        `json:"kotlincflags,omitempty"`
-	Javacflags                 []string        `json:"javacflags,omitempty"`
-	Annotation_processor_flags []string        `json:"annotation_processor_flags,omitempty"`
-	Plugins                    []string        `json:"plugins,omitempty"`
+	BaseModuleName             string            `json:"-"`
+	ModuleType                 string            `json:"module_type,omitempty"`
+	Manifest                   string            `json:"manifest,omitempty"`
+	Additional_manifests       []string          `json:"additional_manifests,omitempty"`
+	Dont_merge_manifests       *bool             `json:"dont_merge_manifests,omitempty"`
+	PackageName                string            `json:"package_name,omitempty"`
+	Strict_deps                string            `json:"strict_deps,omitempty"`
+	Aconfig                    *AconfigIdeInfo   `json:"aconfig,omitempty"`
+	Proto                      *ProtoIdeInfo     `json:"proto,omitempty"`
+	Aidl                       *AidlIdeInfo      `json:"aidl,omitempty"`
+	Deps                       []string          `json:"dependencies,omitempty"`
+	Srcs                       []string          `json:"srcs,omitempty"`
+	Aidl_include_dirs          []string          `json:"aidl_include_dirs,omitempty"`
+	Jarjar_rules               []string          `json:"jarjar_rules,omitempty"`
+	Jars                       []string          `json:"jars,omitempty"`
+	Imported_jars              []string          `json:"imported_jars,omitempty"`
+	Imported_aars              []string          `json:"imported_aars,omitempty"`
+	Classes                    []string          `json:"class,omitempty"`
+	Installed_paths            []string          `json:"installed,omitempty"`
+	SrcJars                    []string          `json:"srcjars,omitempty"`
+	Paths                      []string          `json:"path,omitempty"`
+	Static_libs                []string          `json:"static_libs,omitempty"`
+	Exported_static_libs       []string          `json:"exported_static_libs,omitempty"`
+	Libs                       []string          `json:"libs,omitempty"`
+	Asset_dirs                 []string          `json:"asset_dirs,omitempty"`
+	Resource_dirs              []string          `json:"resource_dirs,omitempty"`
+	Java_resource_dirs         []string          `json:"java_resource_dirs,omitempty"`
+	Associates                 []string          `json:"associates,omitempty"`
+	Kotlincflags               []string          `json:"kotlincflags,omitempty"`
+	Javacflags                 []string          `json:"javacflags,omitempty"`
+	Annotation_processor_flags []string          `json:"annotation_processor_flags,omitempty"`
+	Plugins                    []string          `json:"plugins,omitempty"`
+	Jni_libs                   []string          `json:"jni_libs,omitempty"`
+	Ravenwood                  *RavenwoodIdeInfo `json:"ravenwood,omitempty"`
+	Statsd                     *StatsdIdeInfo    `json:"statsd,omitempty"`
+	Lint                       *LintIdeInfo      `json:"lint,omitempty"`
 }
 
 // @auto-generate: gob
@@ -3770,6 +3915,32 @@ type ProtoIdeInfo struct {
 type AidlIdeInfo struct {
 	Srcs      []string `json:"srcs,omitempty"`
 	Stability string   `json:"stability,omitempty"`
+	Unstable  *bool    `json:"unstable,omitempty"`
+}
+
+// RavenwoodIdeInfo contains Ravenwood (android_ravenwood_test) specific fields.
+// Some of the fields (such as Data and TargetSdkVersion) would make
+// sense for other module types too, but no one else needs them (for now),
+// so they're included in here.
+// @auto-generate: gob
+type RavenwoodIdeInfo struct {
+	TargetSdkVersion    string   `json:"target_sdk,omitempty"`
+	TargetSdkVersionInt *int64   `json:"target_sdk_int,omitempty"`
+	Data                []string `json:"data,omitempty"`
+	TargetPackageName   string   `json:"target_package_name,omitempty"`
+}
+
+// @auto-generate: gob
+type StatsdIdeInfo struct {
+	ModuleName  string `json:"module_name,omitempty"`
+	PackageName string `json:"package_name,omitempty"`
+	ClassName   string `json:"class_name,omitempty"`
+}
+
+// @auto-generate: gob
+type LintIdeInfo struct {
+	Baseline_filename   string   `json:"baseline_filename,omitempty"`
+	Extra_check_modules []string `json:"extra_check_modules,omitempty"`
 }
 
 // Merge merges two IdeInfos and produces a new one, leaving the original unchanged
@@ -3777,7 +3948,10 @@ func (i IdeInfo) Merge(other *IdeInfo) IdeInfo {
 	return IdeInfo{
 		ModuleType:                 mergeString(i.ModuleType, other.ModuleType),
 		Manifest:                   mergeString(i.Manifest, other.Manifest),
+		Additional_manifests:       mergeStringLists(i.Additional_manifests, other.Additional_manifests),
+		Dont_merge_manifests:       mergeBool(i.Dont_merge_manifests, other.Dont_merge_manifests),
 		PackageName:                mergeString(i.PackageName, other.PackageName),
+		Strict_deps:                mergeString(i.Strict_deps, other.Strict_deps),
 		Aconfig:                    i.Aconfig.merge(other.Aconfig),
 		Proto:                      i.Proto.merge(other.Proto),
 		Aidl:                       i.Aidl.merge(other.Aidl),
@@ -3793,14 +3967,20 @@ func (i IdeInfo) Merge(other *IdeInfo) IdeInfo {
 		SrcJars:                    mergeStringLists(i.SrcJars, other.SrcJars),
 		Paths:                      mergeStringLists(i.Paths, other.Paths),
 		Static_libs:                mergeStringLists(i.Static_libs, other.Static_libs),
+		Exported_static_libs:       mergeStringLists(i.Exported_static_libs, other.Exported_static_libs),
 		Libs:                       mergeStringLists(i.Libs, other.Libs),
 		Asset_dirs:                 mergeStringLists(i.Asset_dirs, other.Asset_dirs),
 		Resource_dirs:              mergeStringLists(i.Resource_dirs, other.Resource_dirs),
+		Java_resource_dirs:         mergeStringLists(i.Java_resource_dirs, other.Java_resource_dirs),
 		Associates:                 mergeStringLists(i.Associates, other.Associates),
 		Kotlincflags:               mergeStringLists(i.Kotlincflags, other.Kotlincflags),
 		Javacflags:                 mergeStringLists(i.Javacflags, other.Javacflags),
 		Annotation_processor_flags: mergeStringLists(i.Annotation_processor_flags, other.Annotation_processor_flags),
 		Plugins:                    mergeStringLists(i.Plugins, other.Plugins),
+		Jni_libs:                   mergeStringLists(i.Jni_libs, other.Jni_libs),
+		Ravenwood:                  i.Ravenwood.merge(other.Ravenwood),
+		Statsd:                     i.Statsd.merge(other.Statsd),
+		Lint:                       i.Lint.merge(other.Lint),
 	}
 }
 
@@ -3847,6 +4027,49 @@ func (a *AidlIdeInfo) merge(other *AidlIdeInfo) *AidlIdeInfo {
 	return &AidlIdeInfo{
 		Srcs:      mergeStringLists(a.Srcs, other.Srcs),
 		Stability: mergeString(a.Stability, other.Stability),
+		Unstable:  mergeBool(a.Unstable, other.Unstable),
+	}
+}
+
+func (r *RavenwoodIdeInfo) merge(other *RavenwoodIdeInfo) *RavenwoodIdeInfo {
+	if r == nil {
+		return other
+	}
+	if other == nil {
+		return r
+	}
+	return &RavenwoodIdeInfo{
+		TargetSdkVersion:    mergeString(r.TargetSdkVersion, other.TargetSdkVersion),
+		TargetSdkVersionInt: mergeInt64Ptr(r.TargetSdkVersionInt, other.TargetSdkVersionInt),
+		Data:                mergeStringLists(r.Data, other.Data),
+		TargetPackageName:   mergeString(r.TargetPackageName, other.TargetPackageName),
+	}
+}
+
+func (s *StatsdIdeInfo) merge(other *StatsdIdeInfo) *StatsdIdeInfo {
+	if s == nil {
+		return other
+	}
+	if other == nil {
+		return s
+	}
+	return &StatsdIdeInfo{
+		ModuleName:  mergeString(s.ModuleName, other.ModuleName),
+		PackageName: mergeString(s.PackageName, other.PackageName),
+		ClassName:   mergeString(s.ClassName, other.ClassName),
+	}
+}
+
+func (l *LintIdeInfo) merge(other *LintIdeInfo) *LintIdeInfo {
+	if l == nil {
+		return other
+	}
+	if other == nil {
+		return l
+	}
+	return &LintIdeInfo{
+		Baseline_filename:   mergeString(l.Baseline_filename, other.Baseline_filename),
+		Extra_check_modules: mergeStringLists(l.Extra_check_modules, other.Extra_check_modules),
 	}
 }
 
@@ -3860,6 +4083,14 @@ func mergeString(a, b string) string {
 
 // mergeBool returns the first non-nil *bool.
 func mergeBool(a, b *bool) *bool {
+	if a != nil {
+		return a
+	}
+	return b
+}
+
+// mergeInt returns the first non-nil *int64.
+func mergeInt64Ptr(a, b *int64) *int64 {
 	if a != nil {
 		return a
 	}

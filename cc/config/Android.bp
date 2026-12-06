@@ -6,11 +6,15 @@ bootstrap_go_package {
     name: "soong-cc-config",
     pkgPath: "android/soong/cc/config",
     deps: [
+        "blueprint-gobtools",
+        "blueprint-pathtools",
+        "blueprint-proptools",
         "soong-android",
         "soong-remoteexec",
     ],
     srcs: [
         "clang.go",
+        "config_enc.go",
         "flags_with_deps.go",
         "global.go",
         "tidy.go",

@@ -53,7 +53,7 @@ func (p *productConfigModule) GenerateAndroidBuildActions(ctx ModuleContext) {
 		Output(outputFilePath).
 		Input(soongVariablesPath).
 		Input(extraVariablesPath)
-	rule.Build("product_config.json", "building product_config.json")
+	rule.Build("product_config_json", "building product_config.json")
 
 	ctx.SetOutputFiles(Paths{outputFilePath}, "")
 }

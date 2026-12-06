@@ -112,16 +112,17 @@ var depTag = dependencyTag{}
 
 func (s *sdkRepoHost) DepsMutator(ctx android.BottomUpMutatorContext) {
 	s.AddDeps(ctx, depTag)
+	ctx.AddHostToolDependencies("sbox", "zipsync", "soong_zip", "textnotice", "htmlnotice", "xmlnotice")
 }
 
 func (s *sdkRepoHost) GenerateAndroidBuildActions(ctx android.ModuleContext) {
-	dir := android.PathForModuleOut(ctx, "zip")
-	outputZipFile := dir.Join(ctx, "output.zip")
-	builder := android.NewRuleBuilder(pctx, ctx).SandboxDisabled().
-		Sbox(dir, android.PathForModuleOut(ctx, "out.sbox.textproto"))
+	dir := android.PathForModuleOutDir(ctx, "zip")
+	outputZipFile := dir.JoinFile(ctx, "output.zip")
+	builder := android.NewRuleBuilder(pctx, ctx).
+		Sbox(android.PathForModuleOut(ctx, "zip"), android.PathForModuleOut(ctx, "out.sbox.textproto"))
 
 	// Always create the dir not rely on BuildNoticeTextOutputFromLicenseMetadata because the notice text may not be generated if there's not other deps.
-	builder.Command().Textf("mkdir -p %s", dir)
+	builder.Command().BuiltTool("mkdir").Flag("-p").Text(dir.String())
 
 	// Handle `merge_zips` by extracting their contents into our tmpdir.  Do this first in case their
 	// files (like NOTICE.txt) need to be overwritten.
@@ -154,7 +155,7 @@ func (s *sdkRepoHost) GenerateAndroidBuildActions(ctx android.ModuleContext) {
 					outputZipFile.String(),
 				},
 			}, ctx.ModuleProxy())
-		builder.Command().Text("cp").
+		builder.Command().BuiltTool("cp").
 			Input(noticeFile).
 			Text(filepath.Join(dir.String(), "NOTICE.txt"))
 	}
@@ -162,14 +163,14 @@ func (s *sdkRepoHost) GenerateAndroidBuildActions(ctx android.ModuleContext) {
 	// Copy files from `srcs` into our tmpdir
 	for _, src := range android.PathsForModuleSrc(ctx, s.properties.Srcs) {
 		builder.Command().
-			Text("cp").Input(src).Flag(dir.Join(ctx, src.Rel()).String())
+			BuiltTool("cp").Input(src).Flag(dir.Join(ctx, src.Rel()).String())
 	}
 
 	// Add framework.aidl into our tmpdir.
 	if proptools.BoolDefault(s.properties.Pack_framework_aidl, false) {
 		frameworkAidlPath := android.PathForOutput(ctx, "framework.aidl")
 		builder.Command().
-			Text("cp").Input(frameworkAidlPath).Flag(dir.String())
+			BuiltTool("cp").Input(frameworkAidlPath).Flag(dir.String())
 	}
 
 	// Handle `strip_files` by calling the necessary strip commands
@@ -189,9 +190,12 @@ func (s *sdkRepoHost) GenerateAndroidBuildActions(ctx android.ModuleContext) {
 	} else {
 		llvmObjCopy := config.ClangPath(ctx, "bin/llvm-objcopy")
 		llvmStrip := config.ClangPath(ctx, "bin/llvm-strip")
-		llvmLib := config.ClangPath(ctx, "lib/x86_64-unknown-linux-gnu/libc++.so")
+		var llvmDeps android.Paths
+		if ctx.Config().PrebuiltOSIsMusl() {
+			llvmDeps = android.Paths{config.ClangPath(ctx, "lib/libc_musl.so")}
+		}
 		for _, strip := range s.properties.Strip_files {
-			cmd := builder.Command().Tool(llvmStrip).ImplicitTool(llvmLib).ImplicitTool(llvmObjCopy)
+			cmd := builder.Command().Tool(llvmStrip).ImplicitTool(llvmObjCopy).ImplicitTools(llvmDeps)
 			if !ctx.Windows() {
 				cmd.Flag("-x")
 			}
@@ -201,38 +205,38 @@ func (s *sdkRepoHost) GenerateAndroidBuildActions(ctx android.ModuleContext) {
 
 	// Fix up the line endings of all text files. This also removes executable permissions.
 	builder.Command().
-		Text("find").
+		BuiltTool("find").
 		Flag(dir.String()).
 		Flag("-name '*.aidl' -o -name '*.css' -o -name '*.html' -o -name '*.java'").
 		Flag("-o -name '*.js' -o -name '*.prop' -o -name '*.template'").
 		Flag("-o -name '*.txt' -o -name '*.windows' -o -name '*.xml' -print0").
 		// Using -n 500 for xargs to limit the max number of arguments per call to line_endings
 		// to 500. This avoids line_endings failing with "arguments too long".
-		Text("| xargs -0 -n 500 dos2unix")
+		Text("|").BuiltTool("xargs").Text("-0 -n 500").BuiltTool("dos2unix")
 
 	// Exclude some file types (roughly matching sdk.exclude.atree)
 	builder.Command().
-		Text("find").
+		BuiltTool("find").
 		Flag(dir.String()).
 		Flag("'('").
 		Flag("-name '.*' -o -name '*~' -o -name 'Makefile' -o -name 'Android.mk' -o").
 		Flag("-name '.*.swp' -o -name '.DS_Store' -o -name '*.pyc' -o -name 'OWNERS' -o").
 		Flag("-name 'MODULE_LICENSE_*' -o -name '*.ezt' -o -name 'Android.bp'").
 		Flag("')' -print0").
-		Text("| xargs -0 -r rm -rf")
+		Text("|").BuiltTool("xargs").Text("-0 -r").BuiltTool("rm").Flag("-rf")
 	builder.Command().
-		Text("find").
+		BuiltTool("find").
 		Flag(dir.String()).
 		Flag("-name '_*' ! -name '__*' -print0").
-		Text("| xargs -0 -r rm -rf")
+		Text("|").BuiltTool("xargs").Text("-0 -r").BuiltTool("rm").Flag("-rf")
 
 	if ctx.Windows() {
 		// Fix EOL chars to make window users happy
 		builder.Command().
-			Text("find").
+			BuiltTool("find").
 			Flag(dir.String()).
 			Flag("-maxdepth 2 -name '*.bat' -type f -print0").
-			Text("| xargs -0 -r unix2dos")
+			Text("|").BuiltTool("xargs").Text("-0 -r").BuiltTool("unix2dos")
 	}
 
 	// Zip up our temporary directory as the sdk-repo
@@ -242,7 +246,7 @@ func (s *sdkRepoHost) GenerateAndroidBuildActions(ctx android.ModuleContext) {
 		FlagWithArg("-P ", s.properties.Base_dir.GetOrDefault(ctx, ".")).
 		FlagWithArg("-C ", dir.String()).
 		FlagWithArg("-D ", dir.String())
-	builder.Command().Text("rm").Flag("-rf").Text(dir.String())
+	builder.Command().BuiltTool("rm").Flag("-rf").Text(dir.String())
 
 	builder.Build("build_sdk_repo", "Creating sdk-repo-"+s.BaseModuleName())
 

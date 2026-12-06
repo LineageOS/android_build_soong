@@ -22,10 +22,7 @@ import (
 func setUp(t *testing.T) android.FixturePreparer {
 	return android.GroupFixturePreparers(
 		PrepareForTestWithAndroidDeviceComponents,
-		android.PrepareForTestWithHostTools("conv_linker_config"),
-		android.FixtureRegisterWithContext(func(ctx android.RegistrationContext) {
-			ctx.RegisterModuleType("android_filesystem", FilesystemFactory)
-		}),
+		PrepareForTestWithFilesystemBuildComponents,
 	)
 }
 
@@ -79,7 +76,7 @@ func TestVendorModuleCheck_Owner(t *testing.T) {
 }
 
 func TestVendorModuleCheck_Path(t *testing.T) {
-	pattern := `vendor module "bad_path" in vendor/acme in product .* being installed to .*/test_device/system/.*, which is not in the vendor, odm, vendor_dlkm, or odm_dlkm tree`
+	pattern := `vendor module "bad_path" in vendor/acme in product .* being installed to .*/test_device/system/.*, which is not in the vendor, odm, vendor_dlkm, odm_dlkm, ota_recovery_dlkm, or ota_recovery_ramdisk tree`
 	android.GroupFixturePreparers(
 		setUp(t),
 		android.FixtureAddTextFile("vendor/acme/Android.bp", `

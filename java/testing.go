@@ -24,6 +24,7 @@ import (
 	"android/soong/android"
 	"android/soong/cc"
 	"android/soong/dexpreopt"
+	"android/soong/genrule"
 
 	"github.com/google/blueprint"
 )
@@ -47,7 +48,37 @@ var PrepareForTestWithJavaBuildComponents = android.GroupFixturePreparers(
 	// Make java build components available to the test.
 	android.FixtureRegisterWithContext(registerRequiredBuildComponentsForTest),
 	android.FixtureRegisterWithContext(registerJavaPluginBuildComponents),
-	android.PrepareForTestWithHostTools("cp_if_changed", "rm", "touch", "grep"),
+	genrule.PrepareForTestWithGenRuleBuildComponents,
+	android.PrepareForTestWithHostTools(
+		"aconfig",
+		"aidl",
+		"aprotoc",
+		"check_profile",
+		"construct_context",
+		"cp_if_changed",
+		"dep_fixer",
+		"dir_to_depfile",
+		"grep",
+		"jetifier",
+		"lint_project_xml",
+		"lint_strict_updatability_checks",
+		"lint",
+		"manifest_check",
+		"merge_zips",
+		"metalava",
+		"profman",
+		"rm",
+		"sbox",
+		"soong_javac_wrapper",
+		"soong_zip",
+		"touch",
+		"verify_overlaps",
+		"zip2zip",
+		"zipalign",
+		"zipsync",
+	),
+	android.PrepareForTestWithPrebuiltBuildTools("ziptool"),
+	android.PrepareForTestWithPrebuiltAwk(),
 	// Additional files needed in tests that disallow non-existent source files.
 	// This includes files that are needed by all, or at least most, instances of a java module type.
 	android.MockFS{
@@ -62,6 +93,19 @@ var PrepareForTestWithJavaBuildComponents = android.GroupFixturePreparers(
             srcs: ["default-unsafe-ignore-missing-latest-api.txt"],
         }
 			`),
+		"tools/metalava/Android.bp": []byte(`
+			filegroup {
+				name: "stub-annotations-sources",
+				srcs: ["stub-annotations/src/main/java/**/*.java"],
+			}
+		`),
+		"build/soong/java/core-libraries/Android.bp": []byte(`
+			filegroup {
+				name: "stub-annotations-jarjar-rules",
+				srcs: ["stub-annotations-jarjar-rules.txt"],
+			}
+		`),
+		"build/soong/java/core-libraries/stub-annotations-jarjar-rules.txt": nil,
 		// Needed for apps that do not provide their own.
 		"build/make/target/product/security/default_testkey.x509.pem": nil,
 		"external/error_prone/Android.bp": []byte(`
@@ -105,25 +149,59 @@ var prepareForTestWithFrameworkDeps = android.GroupFixturePreparers(
 		defaultJavaDir + "/api/system-server-removed.txt": nil,
 
 		// Needed for R8 rules on apps
-		"build/make/core/proguard.flags":             nil,
-		"build/make/core/proguard_basic_keeps.flags": nil,
-		"build/make/core/proguard/enumvalues.flags":  nil,
-		"build/make/core/proguard/kotlin.flags":      nil,
-		"prebuilts/cmdline-tools/shrinker.xml":       nil,
-		defaultJavaDir + "/framework-private.flags":  nil,
+		"build/make/core/proguard.flags":              nil,
+		"build/make/core/proguard_basic_keeps.flags":  nil,
+		"build/make/core/proguard/checknotnull.flags": nil,
+		"build/make/core/proguard/enumvalues.flags":   nil,
+		"build/make/core/proguard/kotlin.flags":       nil,
+		"prebuilts/cmdline-tools/shrinker.xml":        nil,
+		defaultJavaDir + "/framework-private.flags":   nil,
 	}.AddToFixture(),
+
+	android.PrepareForTestWithHostTools("zipsync", "metalava", "soong_zip", "sbox"),
 )
 
-var prepareForTestWithJavaDefaultModulesBase = android.GroupFixturePreparers(
+var prepareForTestWithJavaDefaultModulesBaseWithoutFakeDex2oatd = android.GroupFixturePreparers(
 	// Make sure that all the module types used in the defaults are registered.
 	PrepareForTestWithJavaBuildComponents,
 	prepareForTestWithFrameworkDeps,
 	// Add dexpreopt compat libs (android.test.base, etc.) and a fake dex2oatd module.
 	dexpreopt.PrepareForTestWithDexpreoptCompatLibs,
 	android.PrepareForTestWithHostTools(
+		"check_boot_jars",
+		"class2nonsdklist",
+		"construct_context",
+		"conv_classpaths_proto",
+		"dex2oat",
 		"dexdeps",
+		"doclava",
 		"gen_apex_symbols",
+		"generate_hiddenapi_lists",
+		"hiddenapi",
+		"jetifier",
+		"jsilver",
+		"lint_project_xml",
+		"lint_strict_updatability_checks",
+		"lint",
+		"merge_csv",
+		"merge_zips",
+		"oatdump",
+		"profman",
+		"sbox",
+		"signature_patterns",
+		"soong_zip",
+		"symbols_map",
+		"test_config_fixer",
+		"zipsync",
 	),
+)
+
+var prepareForTestWithJavaDefaultModulesBase = android.GroupFixturePreparers(
+	prepareForTestWithJavaDefaultModulesBaseWithoutFakeDex2oatd,
+	// With the rollout of strict action sandboxing, providing a fake dex2oatd
+	// by default ensures that dexpreopt-related tests can execute successfully
+	// within isolated environments without missing dependency errors.
+	dexpreopt.PrepareForTestWithFakeDex2oatd,
 )
 
 // Test fixture preparer that will define default java modules, e.g. standard prebuilt modules.
@@ -142,7 +220,7 @@ var PrepareForTestWithDexpreopt = android.GroupFixturePreparers(
 
 // Provides everything needed by dexpreopt except the fake_tool_binary for dex2oatd.
 var PrepareForTestWithDexpreoptWithoutFakeDex2oatd = android.GroupFixturePreparers(
-	prepareForTestWithJavaDefaultModulesBase,
+	prepareForTestWithJavaDefaultModulesBaseWithoutFakeDex2oatd,
 	dexpreopt.PrepareForTestByEnablingDexpreopt,
 )
 
@@ -259,6 +337,8 @@ func FixtureWithPrebuiltApisAndExtensions(apiLevel2Modules map[string][]string, 
 		}
 	}
 	return android.GroupFixturePreparers(
+		genrule.PrepareForTestWithGenRuleBuildComponents,
+		android.PrepareForTestWithHostTools("sbox", "dir_to_depfile", "dep_fixer"),
 		android.FixtureAddTextFile(path, bp),
 		android.FixtureMergeMockFs(mockFS),
 	)
@@ -404,7 +484,7 @@ func registerRequiredBuildComponentsForTest(ctx android.RegistrationContext) {
 // be moved into GatherRequiredDepsForTest for use by tests that have not yet switched to use test
 // fixtures.
 func gatherRequiredDepsForTest() string {
-	var bp string
+	var bp strings.Builder
 
 	extraModules := []string{
 		"core-lambda-stubs",
@@ -417,6 +497,11 @@ func gatherRequiredDepsForTest() string {
 		"core.current.stubs",
 		"legacy.core.platform.api.stubs",
 		"stable.core.platform.api.stubs",
+		"android_stubs_current.from-source",
+		"android_system_stubs_current.from-source",
+		"android_test_stubs_current.from-source",
+		"android_module_lib_stubs_current.from-source",
+		"android_system_server_stubs_current.from-source",
 		"android_stubs_current_exportable",
 		"android_system_stubs_current_exportable",
 		"android_test_stubs_current_exportable",
@@ -432,10 +517,15 @@ func gatherRequiredDepsForTest() string {
 		"aconfig-annotations-lib",
 		"aconfig_storage_stub",
 		"unsupportedappusage",
+		"checks-sdk-int-at-least-annotation",
 	}
 
 	for _, extra := range extraModules {
-		bp += fmt.Sprintf(`
+		hostSupported := ""
+		if android.InList(extra, implicitKotlinLibs) {
+			hostSupported = "host_supported: true,"
+		}
+		fmt.Fprintf(&bp, `
 			java_library {
 				name: "%s",
 				srcs: ["a.java"],
@@ -443,8 +533,24 @@ func gatherRequiredDepsForTest() string {
 				system_modules: "stable-core-platform-api-stubs-system-modules",
 				compile_dex: true,
 				is_stubs_module: true,
+				%s
 			}
-		`, extra)
+		`, extra, hostSupported)
+	}
+
+	coreModules := []string{
+		"framework-annotations-lib",
+	}
+
+	for _, coreModule := range coreModules {
+		fmt.Fprintf(&bp, `
+			java_library {
+				name: "%s",
+				host_supported: true,
+				srcs: ["a.java"],
+				sdk_version: "core_current",
+			}
+		`, coreModule)
 	}
 
 	type droidstubsStruct struct {
@@ -508,7 +614,7 @@ func gatherRequiredDepsForTest() string {
 	}
 
 	for _, droidstubs := range droidstubsStructs {
-		bp += fmt.Sprintf(`
+		fmt.Fprintf(&bp, `
 			droidstubs {
 				name: "%s",
 				api_surface: "%s",
@@ -528,7 +634,7 @@ func gatherRequiredDepsForTest() string {
 	}
 
 	for libName, droidstubs := range extraApiLibraryModules {
-		bp += fmt.Sprintf(`
+		fmt.Fprintf(&bp, `
 		java_api_library {
 			name: "%s",
 			api_contributions: ["%s"],
@@ -539,7 +645,7 @@ func gatherRequiredDepsForTest() string {
         `, libName, droidstubs.name+".api.contribution")
 	}
 
-	bp += `
+	bp.WriteString(`
 		java_library {
 			name: "framework",
 			srcs: ["a.java"],
@@ -581,7 +687,7 @@ func gatherRequiredDepsForTest() string {
 			name: "framework-private-proguard",
 			srcs: ["framework-private.flags"],
 		}
-		`
+		`)
 
 	systemModules := []string{
 		"core-public-stubs-system-modules",
@@ -595,7 +701,7 @@ func gatherRequiredDepsForTest() string {
 	}
 
 	for _, extra := range systemModules {
-		bp += fmt.Sprintf(`
+		fmt.Fprintf(&bp, `
 			java_system_modules {
 				name: "%[1]s",
 				libs: ["%[1]s-lib"],
@@ -610,18 +716,18 @@ func gatherRequiredDepsForTest() string {
 	}
 
 	// Make sure that the dex_bootjars singleton module is instantiated for the tests.
-	bp += `
+	bp.WriteString(`
 		dex_bootjars {
 			name: "dex_bootjars",
 		}
-`
+`)
 
-	bp += `
+	bp.WriteString(`
 		all_apex_contributions {
 			name: "all_apex_contributions",
 		}
-`
-	return bp
+`)
+	return bp.String()
 }
 
 func getModuleDependencies(t *testing.T, ctx *android.TestContext, name, variant string) []string {

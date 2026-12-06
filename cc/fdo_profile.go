@@ -16,6 +16,7 @@ package cc
 
 import (
 	"android/soong/android"
+
 	"github.com/google/blueprint"
 
 	"github.com/google/blueprint/proptools"
@@ -59,6 +60,11 @@ func (fp *fdoProfile) GenerateAndroidBuildActions(ctx android.ModuleContext) {
 	profile := fp.properties.Profile.GetOrDefault(ctx, "")
 	if profile != "" {
 		path := android.PathForModuleSrc(ctx, profile)
+
+		// Some fdo profiles are symlinks, we need to resolve them
+		// for action sandboxing
+		path = android.ResolveSymlink(ctx, path)
+
 		android.SetProvider(ctx, FdoProfileProvider, FdoProfileInfo{
 			Path:               path,
 			IncompleteCoverage: proptools.Bool(fp.properties.Incomplete_coverage),

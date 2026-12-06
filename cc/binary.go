@@ -176,6 +176,11 @@ func (binary *binaryDecorator) linkerDeps(ctx DepsContext, deps Deps) Deps {
 		deps.SharedLibs = append(deps.SharedLibs, binary.Properties.Shared.Shared_libs.GetOrDefault(ctx, nil)...)
 	}
 
+	if ctx.inOtaRecoveryRamdisk() {
+		deps.StaticLibs = removeListFromList(deps.StaticLibs, binary.baseLinker.Properties.Target.Ota_recovery_ramdisk.Exclude_static_libs)
+		deps.SharedLibs = removeListFromList(deps.SharedLibs, binary.baseLinker.Properties.Target.Ota_recovery_ramdisk.Exclude_shared_libs)
+	}
+
 	if ctx.toolchain().Bionic() {
 		if binary.static() {
 			if ctx.selectedStl() == "libc++_static" {
@@ -224,6 +229,7 @@ func newBinary(hod android.HostOrDeviceSupported) (*Module, *binaryDecorator) {
 	module.sdkMemberTypes = []android.SdkMemberType{
 		ccBinarySdkMemberType,
 	}
+	module.SetCreateAllSupportedOsVariants(proptools.BoolPtr(true))
 	return module, binary
 }
 
@@ -267,7 +273,7 @@ func (binary *binaryDecorator) linkerFlags(ctx ModuleContext, flags Flags) Flags
 	// Passing -pie to clang for Windows binaries causes a warning that -pie is unused.
 	if ctx.Host() && !ctx.Windows() && !binary.static() {
 		if !ctx.Config().IsEnvTrue("DISABLE_HOST_PIE") {
-			flags.Global.LdFlags = append(flags.Global.LdFlags, "-pie")
+			flags.Global.LdFlags = flags.Global.LdFlags.AppendNoDeps("-pie")
 		}
 	}
 
@@ -275,7 +281,7 @@ func (binary *binaryDecorator) linkerFlags(ctx ModuleContext, flags Flags) Flags
 	// all code is position independent, and then those warnings get promoted to
 	// errors.
 	if !ctx.Windows() {
-		flags.Global.CFlags = append(flags.Global.CFlags, "-fPIE")
+		flags.Global.CFlags = flags.Global.CFlags.AppendNoDeps("-fPIE")
 	}
 
 	if ctx.toolchain().Bionic() {
@@ -284,11 +290,11 @@ func (binary *binaryDecorator) linkerFlags(ctx ModuleContext, flags Flags) Flags
 			// However, bionic/linker uses -shared to overwrite.
 			// Linker for x86 targets does not allow coexistance of -static and -shared,
 			// so we add -static only if -shared is not used.
-			if !inList("-shared", flags.Local.LdFlags) {
-				flags.Global.LdFlags = append(flags.Global.LdFlags, "-static")
+			if !inList("-shared", flags.Local.LdFlags.Flags) {
+				flags.Global.LdFlags = flags.Global.LdFlags.AppendNoDeps("-static")
 			}
 
-			flags.Global.LdFlags = append(flags.Global.LdFlags,
+			flags.Global.LdFlags = flags.Global.LdFlags.AppendNoDeps(
 				"-nostdlib",
 				"-Bstatic",
 				"-Wl,--gc-sections",
@@ -300,9 +306,8 @@ func (binary *binaryDecorator) linkerFlags(ctx ModuleContext, flags Flags) Flags
 				} else {
 					switch ctx.Os() {
 					case android.Android:
-
 						// Check if this module needs to use the bootstrap linker
-						useBootstrap := ctx.bootstrap() && !ctx.inRecovery() && !ctx.inRamdisk() && !ctx.inVendorRamdisk()
+						useBootstrap := ctx.bootstrap() && !ctx.inRecovery() && !ctx.inRamdisk() && !ctx.inVendorRamdisk() && !ctx.inOtaRecoveryRamdisk()
 						if ctx.Config().GetBuildFlagBool("RELEASE_DEPRECATE_RUNTIME_APEX") {
 							useBootstrap = false
 						}
@@ -325,14 +330,14 @@ func (binary *binaryDecorator) linkerFlags(ctx ModuleContext, flags Flags) Flags
 				if ctx.Os() == android.LinuxBionic {
 					// Use the dlwrap entry point, but keep _start around so
 					// that it can be used by host_bionic_inject
-					flags.Global.LdFlags = append(flags.Global.LdFlags,
+					flags.Global.LdFlags = flags.Global.LdFlags.AppendNoDeps(
 						"-Wl,--entry=__dlwrap__start",
 						"-Wl,--undefined=_start",
 					)
 				}
 			}
 
-			flags.Global.LdFlags = append(flags.Global.LdFlags,
+			flags.Global.LdFlags = flags.Global.LdFlags.AppendNoDeps(
 				"-pie",
 				"-nostdlib",
 				"-Bdynamic",
@@ -348,20 +353,20 @@ func (binary *binaryDecorator) linkerFlags(ctx ModuleContext, flags Flags) Flags
 		if proptools.String(binary.baseLinker.Properties.Version_script) == "" {
 			ctx.ModuleErrorf("version_script property required to use LFI")
 		}
-		flags.Global.LdFlags = append(flags.Global.LdFlags, "-static-pie")
+		flags.Global.LdFlags = flags.Global.LdFlags.AppendNoDeps("-static-pie")
 		// --export-dynamic is needed so that --symbols-all in the lfi-bind command can find symbols
 		// specified by the linker script.
 		// instead of --export-dynamic, we could also try these flags to remove more dead code:
 		// -Wl,--export-dynamic-symbol-list=path/to/symbols.map.txt -Wl,--gc-sections
-		flags.Global.LdFlags = append(flags.Global.LdFlags, "-Wl,--export-dynamic")
-		flags.Global.LdFlags = append(flags.Global.LdFlags, "-nostdlib")
-		flags.Global.LdFlags = append(flags.Global.LdFlags, "-Wl,--dynamic-linker=PLACEHOLDER_TO_WORK_AROUND_CLANG_BUG")
+		flags.Global.LdFlags = flags.Global.LdFlags.AppendNoDeps("-Wl,--export-dynamic")
+		flags.Global.LdFlags = flags.Global.LdFlags.AppendNoDeps("-nostdlib")
+		flags.Global.LdFlags = flags.Global.LdFlags.AppendNoDeps("-Wl,--dynamic-linker=PLACEHOLDER_TO_WORK_AROUND_CLANG_BUG")
 	} else { // not bionic or LFI
 		if binary.static() {
-			flags.Global.LdFlags = append(flags.Global.LdFlags, "-static")
+			flags.Global.LdFlags = flags.Global.LdFlags.AppendNoDeps("-static")
 		}
 		if ctx.Darwin() {
-			flags.Global.LdFlags = append(flags.Global.LdFlags, "-Wl,-headerpad_max_install_names")
+			flags.Global.LdFlags = flags.Global.LdFlags.AppendNoDeps("-Wl,-headerpad_max_install_names")
 		}
 	}
 
@@ -385,9 +390,9 @@ func (binary *binaryDecorator) link(ctx ModuleContext,
 	var linkerDeps android.Paths
 
 	if flags.DynamicLinker != "" {
-		flags.Local.LdFlags = append(flags.Local.LdFlags, "-Wl,-dynamic-linker,"+flags.DynamicLinker)
+		flags.Local.LdFlags = flags.Local.LdFlags.AppendNoDeps("-Wl,-dynamic-linker," + flags.DynamicLinker)
 	} else if (ctx.toolchain().Bionic() || ctx.toolchain().Musl()) && !binary.static() {
-		flags.Local.LdFlags = append(flags.Local.LdFlags, "-Wl,--no-dynamic-linker")
+		flags.Local.LdFlags = flags.Local.LdFlags.AppendNoDeps("-Wl,--no-dynamic-linker")
 	}
 
 	if ctx.Darwin() && deps.DarwinSecondArchOutput.Valid() {
@@ -472,7 +477,6 @@ func (binary *binaryDecorator) link(ctx ModuleContext,
 	}
 
 	validations = append(validations, objs.tidyDepFiles...)
-	linkerDeps = append(linkerDeps, flags.LdFlagsDeps...)
 
 	if generatedLib := GenerateRustStaticlib(ctx, deps.RustRlibDeps); generatedLib != nil {
 		deps.StaticLibs = append(deps.StaticLibs, generatedLib)
@@ -551,7 +555,7 @@ func (binary *binaryDecorator) install(ctx ModuleContext, file android.Path) {
 	translatedArch := ctx.Target().NativeBridge == android.NativeBridgeEnabled
 	if InstallToBootstrap(ctx.baseModuleName(), ctx.Config()) && !ctx.Host() && !ctx.isSdkVariant() &&
 		!translatedArch && ctx.apexVariationName() == "" && !ctx.inRamdisk() && !ctx.inRecovery() &&
-		!ctx.inVendorRamdisk() {
+		!ctx.inVendorRamdisk() && !ctx.inOtaRecoveryRamdisk() {
 
 		if ctx.Device() && isBionic(ctx.baseModuleName()) {
 			binary.installSymlinkToRuntimeApex(ctx, file)
@@ -626,4 +630,8 @@ func (binary *binaryDecorator) defaultDistFiles() []android.Path {
 		return nil
 	}
 	return []android.Path{binary.defaultDistFile}
+}
+
+func (binary *binaryDecorator) bsslInjectEnabled(ctx android.BaseModuleContext) bool {
+	return Bool(binary.Properties.Inject_bssl_hash)
 }

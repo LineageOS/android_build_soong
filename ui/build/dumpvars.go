@@ -16,9 +16,10 @@ package build
 
 import (
 	"bytes"
+	"crypto/md5"
 	"fmt"
-	"io/ioutil"
 	"os"
+	"path/filepath"
 	"slices"
 	"strconv"
 	"strings"
@@ -59,11 +60,12 @@ var sisoStringVars = []string{
 // to call into make, to retain compatibility.
 func DumpMakeVars(ctx Context, config Config, goals, vars []string) (map[string]string, error) {
 	soongUiVars := map[string]func() string{
-		"OUT_DIR":     func() string { return config.OutDir() },
-		"DIST_DIR":    func() string { return config.DistDir() },
-		"TMPDIR":      func() string { return absPath(ctx, config.TempDir()) },
-		"SOONG_NINJA": func() string { return config.ninjaCommand.String() },
-		"SOONG_ONLY":  func() string { return strconv.FormatBool(config.soongOnlyRequested) },
+		"OUT_DIR":           func() string { return config.OutDir() },
+		"DIST_DIR":          func() string { return config.DistDir() },
+		"TMPDIR":            func() string { return absPath(ctx, config.TempDir()) },
+		"SOONG_NINJA":       func() string { return config.ninjaCommand.String() },
+		"SOONG_ONLY":        func() string { return strconv.FormatBool(config.soongOnlyRequested) },
+		"SOONG_SISO_RACING": func() string { return strconv.FormatBool(config.EnableSisoRacing()) },
 	}
 
 	makeVars := make([]string, 0, len(vars))
@@ -76,15 +78,21 @@ func DumpMakeVars(ctx Context, config Config, goals, vars []string) (map[string]
 	var ret map[string]string
 	if len(makeVars) > 0 {
 		// It's not safe to use the same TMPDIR as the build, as that can be removed.
-		tmpDir, err := ioutil.TempDir("", "dumpvars")
-		if err != nil {
+		// Use a stable temporary directory so that ckati caching works if Makefiles access TMPDIR.
+		// Our TMPDIR needs to be unique to the TARGET_PRODUCT, so that product config can be run
+		// in parallel.
+		targetProduct := config.Environment().GetWithDefault("TARGET_PRODUCT", "unset")
+		tmpDir := absPath(ctx, filepath.Join(config.OutDir(), "dumpvars-temp", targetProduct))
+		if err := os.MkdirAll(tmpDir, 0777); err != nil {
 			return nil, err
 		}
 		defer os.RemoveAll(tmpDir)
 
 		SetupLitePath(ctx, config, tmpDir)
 		CollectEarlyReleaseConfig(ctx, config, QueryEarlyReleaseConfig(ctx, config))
+		ConfigJavaEnvironment(ctx, config.configImpl)
 
+		var err error
 		ret, err = dumpMakeVars(ctx, config, goals, makeVars, tmpDir, DUMPVARS_USER)
 		if err != nil {
 			return ret, err
@@ -113,44 +121,111 @@ func dumpMakeVars(ctx Context, config Config, goals, vars []string, tmpDir strin
 	}
 	defer tool.Finish()
 
-	cmd := Command(ctx, config, e, "dumpvars",
+	cacheConfig := !config.Environment().IsFalse("SOONG_CACHE_DUMPVARS")
+	// 1. Run ckati to generate/update the small Ninja file for dumpvars
+	katiCmd := Command(ctx, config, e, "dumpvars-kati",
 		config.KatiBin(),
 		"-f", "build/make/core/config.mk",
 		"--color_warnings",
 		"--kati_stats",
 		"dump-many-vars",
 		"MAKECMDGOALS="+strings.Join(goals, " "))
+	if cacheConfig {
+		katiCmd.Args = append(katiCmd.Args,
+			"--ninja",
+			"--ninja_dir="+config.SoongOutDir(),
+			"--regen")
+	}
+
+	// Suffix needs to include TARGET_PRODUCT.
+	targetProduct := config.Environment().GetWithDefault("TARGET_PRODUCT", "unset")
+	var suffix string
+	var rc_suffix string
 	switch which {
 	case DUMPVARS_PRE_CONFIG:
-		cmd.Environment.Set("CALLED_PRE_PRODUCT_CONFIG", "true")
+		rc_suffix = ".preconfig"
+		suffix = rc_suffix + "." + targetProduct
 	case DUMPVARS_PRODUCT_CONFIG:
-		cmd.Environment.Set("WRITE_SOONG_VARIABLES", "true")
+		// Put the files where the rest of our code expects to find them.
+		// The individual files already have TARGET_PRODUCT in the name.
+		rc_suffix = ""
+		suffix = ".productconfig." + targetProduct
+	case DUMPVARS_USER:
+		hasher := md5.New()
+		hasher.Write([]byte(strings.Join(goals, ",")))
+		hasher.Write([]byte("|"))
+		hasher.Write([]byte(strings.Join(vars, ",")))
+		rc_suffix = fmt.Sprintf(".user_%x", hasher.Sum(nil))
+		suffix = rc_suffix + "." + targetProduct
+	default:
+		rc_suffix = ".unknown"
+		suffix = rc_suffix + "." + targetProduct
+	}
+	outFile := filepath.Join(config.SoongOutDir(), "dumpvars"+suffix+".out")
+	katiCmd.Args = append(katiCmd.Args,
+		"--ninja_suffix="+suffix,
+		"DUMPVARS_OUT="+outFile,
+		"DUMPVARS_CONFIG_SUFFIX="+rc_suffix)
+
+	// Pass TARGET_RELEASE as a command argument.
+	if targetRelease, ok := katiCmd.Environment.Get("TARGET_RELEASE"); ok {
+		katiCmd.Args = append(katiCmd.Args, fmt.Sprintf("TARGET_RELEASE=%s", targetRelease))
+		katiCmd.Environment.Unset("TARGET_RELEASE")
+	}
+	switch which {
+	case DUMPVARS_PRE_CONFIG:
+		katiCmd.Environment.Set("CALLED_PRE_PRODUCT_CONFIG", "true")
+	case DUMPVARS_PRODUCT_CONFIG:
+		katiCmd.Environment.Set("WRITE_SOONG_VARIABLES", "true")
 	default:
 	}
-	cmd.Environment.Set("CALLED_FROM_SETUP", "true")
-	cmd.Environment.Set("DUMP_MANY_VARS", strings.Join(vars, " "))
+	katiCmd.Environment.Set("CALLED_FROM_SETUP", "true")
+	katiCmd.Environment.Set("DUMP_MANY_VARS", strings.Join(vars, " "))
 	if tmpDir != "" {
-		cmd.Environment.Set("TMPDIR", tmpDir)
+		katiCmd.Environment.Set("TMPDIR", tmpDir)
 	}
-	cmd.Sandbox = dumpvarsSandbox
 	output := bytes.Buffer{}
-	cmd.Stdout = &output
-	pipe, err := cmd.StderrPipe()
+	katiCmd.Sandbox = dumpvarsSandbox
+	if !cacheConfig {
+		katiCmd.Stdout = &output
+	}
+
+	katiPipe, err := katiCmd.StderrPipe()
 	if err != nil {
 		return nil, fmt.Errorf("Error getting output pipe for kati: %s", err)
 	}
-	if err := cmd.Start(); err != nil {
+	// Run kati and wait for it to complete.
+	if err = func() error {
+		ek := ctx.BeginTrace(metrics.RunKati, "kati"+suffix)
+		defer ek.End()
+		if err = katiCmd.Start(); err != nil {
+			return err
+		}
+		status.KatiReader(tool, katiPipe)
+		if err = katiCmd.Wait(); err != nil {
+			return err
+		}
+		return nil
+	}(); err != nil {
 		return nil, err
 	}
-	// TODO: error out when Stderr contains any content
-	status.KatiReader(tool, pipe)
-	if err := cmd.Wait(); err != nil {
-		return nil, err
+
+	if cacheConfig {
+		data, err := os.ReadFile(outFile)
+		if err != nil {
+			return nil, err
+		}
+		output = *bytes.NewBuffer(data)
 	}
 
 	ret := make(map[string]string, len(vars))
 	for _, line := range strings.Split(output.String(), "\n") {
 		if len(line) == 0 {
+			continue
+		}
+		// Skip ninja output lines (e.g. progress status or info messages).
+		// We pass --quiet to ninja to suppress progress, but keep this as a safety valve.
+		if strings.HasPrefix(line, "[") || strings.HasPrefix(line, "ninja:") {
 			continue
 		}
 
@@ -233,6 +308,9 @@ func Banner(config Config, make_vars map[string]string) string {
 		fmt.Fprintf(b, "USE_RBE=%t\n", config.UseRBE())
 		if config.ninjaCommand == NINJA_SISO {
 			fmt.Fprintf(b, "USE_REWRAPPER=%t\n", config.UseRewrapper())
+			if val, ok := config.environ.Get("USE_RBEPROXY"); ok {
+				fmt.Fprintf(b, "USE_RBEPROXY=%s\n", val)
+			}
 		}
 	}
 
@@ -244,12 +322,36 @@ func Banner(config Config, make_vars map[string]string) string {
 		fmt.Fprintf(b, "SOONG_ONLY=%t\n", make_vars["PRODUCT_SOONG_ONLY"] == "true")
 	}
 
-	fmt.Fprintf(b, "SOONG_INCREMENTAL_ANALYSIS=%t\n", config.incrementalBuildActions)
+	fmt.Fprintf(b, "SOONG_SISO_RACING=%t\n", config.EnableSisoRacing())
+	if config.incrementalBuildActionsExplicitlySet {
+		fmt.Fprintf(b, "SOONG_INCREMENTAL_ANALYSIS=%t\n", config.incrementalBuildActions)
+	} else {
+		// default for this release config
+		fmt.Fprintf(b, "SOONG_INCREMENTAL_ANALYSIS=%t\n", make_vars["RELEASE_SOONG_INCREMENTAL_ANALYSIS"] == "true")
+	}
 
 	if len(config.partialAnalysisTargets) > 0 {
 		fmt.Fprintf(b, "SOONG_PARTIAL_ANALYSIS=%s\n", config.partialAnalysisTargets)
+	} else if config.partialAnalysisTargetsFromFile != "" {
+		fmt.Fprintf(b, "SOONG_ATTEMPT_PARTIAL_ANALYSIS=true\n")
 	}
 
+	if val, ok := config.environ.Get("SOONG_SISO_NETWORK"); ok {
+		fmt.Fprintf(b, "SOONG_SISO_NETWORK=%s\n", val)
+	}
+
+	if config.Environment().IsEnvTrue("SOONG_SISO_COLLECTOR") {
+		fmt.Fprintf(b, "SOONG_SISO_COLLECTOR=%t\n", true)
+	}
+	if config.EnableTwoPhaseCaching() {
+		fmt.Fprintf(b, "SOONG_TWO_PHASE_CACHING=%t\n", true)
+	}
+	if config.EnableGenerateTwoPhaseCaching() {
+		fmt.Fprintf(b, "SOONG_GEN_TWO_PHASE_CACHING=%t\n", true)
+	}
+	if salt := config.SisoActionSalt(); salt != "" {
+		fmt.Fprintf(b, "SOONG_SISO_ACTION_SALT=%s\n", salt)
+	}
 	fmt.Fprint(b, "============================================")
 
 	return b.String()
@@ -284,6 +386,14 @@ func runMakeProductConfig(ctx Context, config Config) {
 
 		// LLVM compiler wrapper options
 		"TOOLCHAIN_RUSAGE_OUTPUT",
+	}
+
+	releaseConfigVars := []string{
+		"RELEASE_BUILD_EXECUTION_METRICS",
+		"RELEASE_USE_RKATI",
+		"RELEASE_BUILD_WITH_JDK_25",
+		"RELEASE_SOONG_INCREMENTAL_ANALYSIS",
+		"RELEASE_SISO_RACING",
 	}
 
 	allVars := slices.Concat([]string{
@@ -350,12 +460,8 @@ func runMakeProductConfig(ctx Context, config Config) {
 		"BUILD_BROKEN_USES_BUILD_SHARED_LIBRARY",
 		"BUILD_BROKEN_USES_BUILD_STATIC_JAVA_LIBRARY",
 		"BUILD_BROKEN_USES_BUILD_STATIC_LIBRARY",
-		"RELEASE_BUILD_EXECUTION_METRICS",
-		"RELEASE_USE_RKATI",
-		"RELEASE_BUILD_WITH_JDK_25",
-		"RELEASE_SOONG_INCREMENTAL_ANALYSIS",
 		"SOONG_INCREMENTAL_ANALYSIS",
-	}, exportEnvVars, BannerVars, sisoStringVars, earlyReleaseConfigVars)
+	}, exportEnvVars, BannerVars, sisoStringVars, earlyReleaseConfigVars, releaseConfigVars)
 
 	makeVars, err := dumpMakeVars(ctx, config, config.Arguments(), allVars, "", DUMPVARS_PRODUCT_CONFIG)
 	if err != nil {
@@ -371,6 +477,11 @@ func runMakeProductConfig(ctx Context, config Config) {
 		}
 	}
 
+	config.releaseConfigVars = make(map[string]string)
+	for _, name := range releaseConfigVars {
+		config.releaseConfigVars[name] = makeVars[name]
+	}
+
 	// Populate the environment
 	env := config.Environment()
 	for _, name := range exportEnvVars {
@@ -381,16 +492,10 @@ func runMakeProductConfig(ctx Context, config Config) {
 		}
 	}
 
-	config.useJdk25 = makeVars["RELEASE_BUILD_WITH_JDK_25"] == "true"
-	if config.useJdk25 {
-		ConfigJavaEnvironment(ctx, config.configImpl)
-	}
-
 	config.SetKatiArgs(strings.Fields(makeVars["KATI_GOALS"]))
 	config.SetNinjaArgs(strings.Fields(makeVars["NINJA_GOALS"]))
 	config.SetTargetDevice(makeVars["TARGET_DEVICE"])
 	config.SetTargetDeviceDir(makeVars["TARGET_DEVICE_DIR"])
-	config.useRkati = makeVars["RELEASE_USE_RKATI"] == "true" || os.Getenv("SOONG_USE_RKATI") == "true"
 	config.setupSandboxConfig(ctx, makeVars)
 
 	config.updateSisoConfigVars(makeVars)
@@ -409,10 +514,11 @@ func runMakeProductConfig(ctx Context, config Config) {
 	}
 
 	ctx.Metrics.SetSoongOnly(config.soongOnlyRequested)
+	ctx.Metrics.SetSisoRacing(config.EnableSisoRacing())
 
 	// Enable incremental analysis by default if requested by the build flag, unless it
-	// was set explicitly in the environment.
-	if !config.incrementalBuildActionsSetInEnv && makeVars["RELEASE_SOONG_INCREMENTAL_ANALYSIS"] == "true" {
+	// was set explicitly by the environment configuration.
+	if !config.incrementalBuildActionsExplicitlySet && makeVars["RELEASE_SOONG_INCREMENTAL_ANALYSIS"] == "true" {
 		config.incrementalBuildActions = true
 	}
 

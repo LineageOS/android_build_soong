@@ -179,15 +179,7 @@ type subpackagesRule struct {
 var _ visibilityRule = subpackagesRule{}
 
 func (r subpackagesRule) matches(m visibilityModuleReference) bool {
-	return isAncestor(r.pkgPrefix, m.name.pkg)
-}
-
-func isAncestor(p1 string, p2 string) bool {
-	// Equivalent to strings.HasPrefix(p2+"/", p1+"/"), but without the string copies
-	// The check for a trailing slash is so that we don't consider sibling
-	// directories with common prefixes to be ancestors, e.g. "fooo/bar" should not be
-	// a descendant of "foo".
-	return strings.HasPrefix(p2, p1) && (len(p2) == len(p1) || p2[len(p1)] == '/')
+	return IsAncestor(r.pkgPrefix, m.name.pkg)
 }
 
 func (r subpackagesRule) String() string {
@@ -288,7 +280,7 @@ func registerVisibilityMutators(ctx RegistrationContext) {
 // The rule checker needs to be registered before defaults expansion to correctly check that
 // //visibility:xxx isn't combined with other packages in the same list in any one module.
 func RegisterVisibilityRuleChecker(ctx RegisterMutatorsContext) {
-	ctx.BottomUp("visibilityRuleChecker", visibilityRuleChecker)
+	ctx.BottomUp("visibilityRuleChecker", visibilityRuleChecker).SkipRerunOnDemand()
 }
 
 // Registers the function that gathers the visibility rules for each module.
@@ -361,7 +353,7 @@ func checkRules(ctx BaseModuleContext, currentPkg, property string, visibility [
 
 		// If the current directory is not in the vendor tree then there are some additional
 		// restrictions on the rules.
-		if !isAncestor("vendor", currentPkg) {
+		if !IsAncestor("vendor", currentPkg) {
 			if !isAllowedFromOutsideVendor(pkg, name) {
 				ctx.PropertyErrorf(property,
 					"%q is not allowed. Packages outside //vendor cannot make themselves visible to specific"+
@@ -495,7 +487,7 @@ func isAllowedFromOutsideVendor(pkg string, name string) bool {
 		return name == "__subpackages__"
 	}
 
-	return !isAncestor("vendor", pkg)
+	return !IsAncestor("vendor", pkg)
 }
 
 func splitRule(ctx BaseModuleContext, ruleExpression string, currentPkg, property string) (bool, string, string) {
@@ -549,7 +541,7 @@ func visibilityRuleEnforcer(ctx BottomUpMutatorContext) {
 
 		rule := effectiveVisibilityRules(ctx.Config(), depQualified)
 		if !rule.matches(qualified) {
-			ctx.ModuleErrorf("depends on %s which is not visible to this module\nYou may need to add %q to its visibility", depQualified, "//"+ctx.ModuleDir())
+			ctx.ContinuableModuleErrorf("depends on %s which is not visible to this module\nYou may need to add %q to its visibility", depQualified, "//"+ctx.ModuleDir())
 		}
 	})
 }

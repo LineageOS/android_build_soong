@@ -1,0 +1,14 @@
+package {
+    default_applicable_licenses: ["Android-Apache-2.0"],
+}
+
+blueprint_go_binary {
+    name: "dexopt_generate_bucket_context",
+    srcs: ["main.go"],
+    testSrcs: ["main_test.go"],
+    deps: [
+        "dexopt_tools_lib",
+        "android-archive-zip",
+        "soong-zip",
+    ],
+}

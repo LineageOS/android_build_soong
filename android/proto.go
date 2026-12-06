@@ -16,11 +16,16 @@ package android
 
 import (
 	"fmt"
+	"slices"
 	"strings"
 
 	"github.com/google/blueprint"
 	"github.com/google/blueprint/proptools"
 )
+
+func init() {
+	AddMandatoryTargets("dep_fixer", "aprotoc")
+}
 
 const (
 	canonicalPathFromRootDefault = true
@@ -44,6 +49,14 @@ type ProtoFlags struct {
 	Deps                  Paths
 }
 
+func (f ProtoFlags) Clone() ProtoFlags {
+	clone := f
+	clone.Flags = slices.Clone(f.Flags)
+	clone.Deps = slices.Clone(f.Deps)
+	clone.OutParams = slices.Clone(f.OutParams)
+	return clone
+}
+
 type protoDependencyTag struct {
 	blueprint.BaseDependencyTag
 	name string
@@ -62,30 +75,43 @@ func ProtoDeps(ctx BottomUpMutatorContext, p *ProtoProperties) {
 	}
 }
 
+// Create a phony only once for each include dir to save on ninja file size.
+// (saves ~145 MB at time of writing)
+func CreatePhonyForIncludeDir(ctx ModuleContext, dir string) Path {
+	if dir == "." {
+		return nil
+	}
+	phonyName := fmt.Sprintf("protoIncDir_%s", strings.ReplaceAll(dir, "/", "__"))
+	return ctx.CreateNinjaPhonyOnce(CNPOArgs{
+		Name:  phonyName,
+		Globs: []string{dir + "/**/*.proto"},
+	})
+}
+
 func GetProtoFlags(ctx ModuleContext, p *ProtoProperties) ProtoFlags {
 	var flags []string
 	var deps Paths
 
-	// Create a phony only once for each include dir to save on ninja file size.
-	// (saves ~145 MB at time of writing)
-	createPhonyForIncludeDir := func(deps *Paths, includeDir string) {
-		phonyName := fmt.Sprintf("protoIncDir_%s", strings.ReplaceAll(includeDir, "/", "__"))
-		phony := ctx.CreateNinjaPhonyOnce(phonyName, []string{includeDir + "/**/*.proto"})
-		*deps = append(*deps, phony)
+	if len(p.Proto.Additional_deps) > 0 {
+		deps = append(deps, PathsForModuleSrc(ctx, p.Proto.Additional_deps)...)
 	}
 
 	if len(p.Proto.Local_include_dirs) > 0 {
 		localProtoIncludeDirs := PathsForModuleSrc(ctx, p.Proto.Local_include_dirs).Strings()
 		flags = append(flags, JoinWithPrefix(localProtoIncludeDirs, "-I"))
 		for _, includeDir := range localProtoIncludeDirs {
-			createPhonyForIncludeDir(&deps, includeDir)
+			if phony := CreatePhonyForIncludeDir(ctx, includeDir); phony != nil {
+				deps = append(deps, phony)
+			}
 		}
 	}
 	if len(p.Proto.Include_dirs) > 0 {
 		rootProtoIncludeDirs := PathsForSource(ctx, p.Proto.Include_dirs).Strings()
 		flags = append(flags, JoinWithPrefix(rootProtoIncludeDirs, "-I"))
 		for _, includeDir := range rootProtoIncludeDirs {
-			createPhonyForIncludeDir(&deps, includeDir)
+			if phony := CreatePhonyForIncludeDir(ctx, includeDir); phony != nil {
+				deps = append(deps, phony)
+			}
 		}
 	}
 
@@ -123,6 +149,9 @@ type ProtoProperties struct {
 		// Proto plugin to use as the generator.  Must be a cc_binary_host module.
 		Plugin *string `android:"arch_variant"`
 
+		// list of additional source files (e.g. symlink targets or sibling protos) to add as dependencies for protoc.
+		Additional_deps []string `android:"path,arch_variant"`
+
 		// list of directories that will be added to the protoc include paths.
 		Include_dirs []string
 
@@ -155,8 +184,12 @@ func ProtoRule(rule *RuleBuilder, protoFile Path, flags ProtoFlags, deps Paths,
 	cmd := rule.Command().
 		BuiltTool("aprotoc").
 		FlagWithArg(flags.OutTypeFlag+"=", strings.Join(flags.OutParams, ",")+":"+outDir.String())
+	// Kotlin output requires Java output in the same directory and with the same parameters
+	if flags.OutTypeFlag == "--kotlin_out" {
+		cmd.FlagWithArg("--java_out=", strings.Join(flags.OutParams, ",")+":"+outDir.String())
+	}
 	if depFile != nil {
-		cmd.FlagWithDepFile("--dependency_out=", depFile)
+		cmd.FlagWithDepFile("--dependency_out=", depFile).ImplicitOutput(depFile)
 
 		rule.Command().
 			BuiltTool("dep_fixer").Flag(depFile.String())
@@ -165,5 +198,6 @@ func ProtoRule(rule *RuleBuilder, protoFile Path, flags ProtoFlags, deps Paths,
 		Flags(flags.Flags).
 		Input(protoFile).
 		Implicits(deps).
+		ImplicitTool(rule.ctx.Config().HostCcSharedLibPath(rule.ctx, "libc++")).
 		ImplicitOutputs(outputs)
 }

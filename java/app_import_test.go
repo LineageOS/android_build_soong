@@ -17,6 +17,7 @@ package java
 import (
 	"fmt"
 	"reflect"
+	"runtime"
 	"strings"
 	"testing"
 
@@ -1062,4 +1063,244 @@ func TestAppImportMissingCertificateAllowMissingDependencies(t *testing.T) {
 		t.Fatalf("expected ErrorRule for foo.apk, got %s", fooApk.Rule.String())
 	}
 	android.AssertStringDoesContain(t, "expected error rule message", fooApk.Args["error"], "missing dependencies: missing_certificate\n")
+}
+
+func TestApkCerts_Filename(t *testing.T) {
+	t.Parallel()
+	if runtime.GOOS != "linux" {
+		t.Skipf("Skipping apkcerts.txt tests for prebuilt apps, this is only supported on linux not %s", runtime.GOOS)
+	}
+	bp := `
+		android_app_import {
+			name: "foo",
+			apk: "prebuilts/apk/app.apk",
+			certificate: "platform",
+		}
+
+		android_app_import {
+			name: "bar",
+			apk: "prebuilts/apk/app.apk",
+			certificate: "platform",
+			filename: "bar_custom.apk",
+		}
+
+		android_test_import {
+			name: "baz",
+			apk: "prebuilts/apk/app.apk",
+			certificate: "platform",
+			filename: "baz_custom.apk",
+		}
+	`
+
+	ctx := android.GroupFixturePreparers(
+		prepareForJavaTest,
+		android.FixtureRegisterWithContext(func(ctx android.RegistrationContext) {
+			ctx.RegisterParallelSingletonType("apkcerts_singleton", apkCertsSingletonFactory)
+		}),
+	).RunTestWithBp(t, bp)
+
+	fooModule := ctx.ModuleForTests(t, "foo", "android_common").Module()
+	fooCertInfo, ok := android.OtherModuleProvider(ctx.TestContext, fooModule, ApkCertInfoProvider)
+	android.AssertBoolEquals(t, "foo provider exists", true, ok)
+	android.AssertStringEquals(t, "foo apkcert name", "foo.apk", fooCertInfo.Name)
+
+	barModule := ctx.ModuleForTests(t, "bar", "android_common").Module()
+	barCertInfo, ok := android.OtherModuleProvider(ctx.TestContext, barModule, ApkCertInfoProvider)
+	android.AssertBoolEquals(t, "bar provider exists", true, ok)
+	android.AssertStringEquals(t, "bar apkcert name", "bar_custom.apk", barCertInfo.Name)
+
+	bazModule := ctx.ModuleForTests(t, "baz", "android_common").Module()
+	bazCertInfo, ok := android.OtherModuleProvider(ctx.TestContext, bazModule, ApkCertInfoProvider)
+	android.AssertBoolEquals(t, "baz provider exists", true, ok)
+	android.AssertStringEquals(t, "baz apkcert name", "baz_custom.apk", bazCertInfo.Name)
+
+	singleton := ctx.SingletonForTests(t, "apkcerts_singleton")
+	output := singleton.Output("out/soong/apkcerts_singleton/apkcerts_without_app_sets.txt")
+	content := android.ContentFromFileRuleForTests(t, ctx.TestContext, output)
+
+	expectedLines := []string{
+		`name="bar_custom.apk" certificate="build/make/target/product/security/platform.x509.pem" private_key="build/make/target/product/security/platform.pk8" partition="system"`,
+		`name="baz_custom.apk" certificate="build/make/target/product/security/platform.x509.pem" private_key="build/make/target/product/security/platform.pk8" partition="data"`,
+		`name="foo.apk" certificate="build/make/target/product/security/platform.x509.pem" private_key="build/make/target/product/security/platform.pk8" partition="system"`,
+		`name="framework-res.apk" certificate="build/make/target/product/security/testkey.x509.pem" private_key="build/make/target/product/security/testkey.pk8" partition="system"`,
+	}
+	expectedContent := strings.Join(expectedLines, "\n") + "\n"
+	android.AssertStringEquals(t, "apkcerts_without_app_sets.txt content", expectedContent, content)
+}
+
+func TestAndroidAppImport_DefaultStripUnusedJniArch(t *testing.T) {
+	t.Parallel()
+
+	bp := `
+		android_app_import {
+			name: "default_app",
+			apk: "prebuilts/apk/app.apk",
+			certificate: "platform",
+		}
+		android_app_import {
+			name: "signed_app",
+			apk: "prebuilts/apk/app.apk",
+			presigned: true,
+		}
+		android_app_import {
+			name: "preprocessed_app",
+			apk: "prebuilts/apk/app.apk",
+			preprocessed: true,
+		}
+		android_app_import {
+			name: "explicit_strip_app",
+			apk: "prebuilts/apk/app.apk",
+			certificate: "platform",
+			strip_unused_jni_arch: true,
+		}
+		android_app_import {
+			name: "explicit_dontstrip_app",
+			apk: "prebuilts/apk/app.apk",
+			certificate: "platform",
+			strip_unused_jni_arch: false,
+		}
+	`
+
+	allApps := []string{"default_app", "signed_app", "preprocessed_app", "explicit_strip_app", "explicit_dontstrip_app"}
+
+	testCases := []struct {
+		name                 string
+		stripDefault         bool
+		expectedStripTargets []string
+	}{
+		{
+			name:                 "default strip false",
+			stripDefault:         false,
+			expectedStripTargets: []string{"explicit_strip_app"},
+		},
+		{
+			name:                 "default strip true",
+			stripDefault:         true,
+			expectedStripTargets: []string{"default_app", "explicit_strip_app"},
+		},
+	}
+
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			result := android.GroupFixturePreparers(
+				prepareForJavaTest,
+				android.FixtureModifyProductVariables(func(variables android.FixtureProductVariables) {
+					if tc.stripDefault {
+						variables.BuildFlags = map[string]string{
+							"RELEASE_STRIP_UNUSED_JNI_ARCH_BY_DEFAULT": "true",
+						}
+					}
+				}),
+			).RunTestWithBp(t, bp)
+
+			for _, name := range allApps {
+				variant := result.ModuleForTests(t, name, "android_common")
+				output := variant.MaybeOutput("jnis-stripped/" + name + ".apk")
+				shouldBeStripped := android.InList(name, tc.expectedStripTargets)
+				if shouldBeStripped && output.Rule == nil {
+					t.Errorf("expected jnis-stripped/%s.apk to be generated, but was not", name)
+				} else if !shouldBeStripped && output.Rule != nil {
+					t.Errorf("expected jnis-stripped/%s.apk NOT to be generated, but it was", name)
+				}
+				if shouldBeStripped && output.Rule != nil {
+					expectedAllowZeroJniLibs := ""
+					if name == "explicit_strip_app" {
+						expectedAllowZeroJniLibs = "1"
+					}
+					android.AssertStringEquals(t, "allowZeroJniLibs for "+name, expectedAllowZeroJniLibs, output.Args["allowZeroJniLibs"])
+				}
+			}
+		})
+	}
+}
+
+func TestAndroidAppImport_StripUnusedJniArch_PresignedError(t *testing.T) {
+	t.Parallel()
+	prepareForJavaTest.
+		ExtendWithErrorHandler(android.FixtureExpectsOneErrorPattern("strip_unused_jni_arch cannot be set to true for presigned or preprocessed apks")).
+		RunTestWithBp(t, `
+			android_app_import {
+				name: "foo",
+				apk: "prebuilts/apk/app.apk",
+				presigned: true,
+				strip_unused_jni_arch: true,
+			}
+		`)
+}
+
+func TestAndroidAppImport_StripUnusedJniArch_PreprocessedError(t *testing.T) {
+	t.Parallel()
+	prepareForJavaTest.
+		ExtendWithErrorHandler(android.FixtureExpectsOneErrorPattern("strip_unused_jni_arch cannot be set to true for presigned or preprocessed apks")).
+		RunTestWithBp(t, `
+			android_app_import {
+				name: "foo",
+				apk: "prebuilts/apk/app.apk",
+				preprocessed: true,
+				strip_unused_jni_arch: true,
+			}
+		`)
+}
+
+func TestAndroidAppImport_StripUnusedJniArch_NativeBridge(t *testing.T) {
+	t.Parallel()
+
+	testCases := []struct {
+		name                     string
+		nativeBridgeEnabled      bool
+		expectedPrimaryArgs      []string
+		expectedNativeBridgeArgs []string
+	}{
+		{
+			name:                     "NativeBridge disabled",
+			nativeBridgeEnabled:      false,
+			expectedPrimaryArgs:      []string{"arm64-v8a"},
+			expectedNativeBridgeArgs: nil,
+		},
+		{
+			name:                     "NativeBridge enabled",
+			nativeBridgeEnabled:      true,
+			expectedPrimaryArgs:      []string{"arm64-v8a"},
+			expectedNativeBridgeArgs: []string{"armeabi-v7a"},
+		},
+	}
+
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			preparer := prepareForJavaTest
+			if tc.nativeBridgeEnabled {
+				preparer = android.GroupFixturePreparers(preparer, android.PrepareForNativeBridgeEnabled)
+			}
+			result := preparer.RunTestWithBp(t, `
+				android_app_import {
+					name: "foo",
+					apk: "prebuilts/apk/app.apk",
+					certificate: "platform",
+					strip_unused_jni_arch: true,
+				}
+			`)
+
+			variant := result.ModuleForTests(t, "foo", "android_common")
+			strippedApk := variant.Output("jnis-stripped/foo.apk")
+			android.AssertStringEquals(t, "allowZeroJniLibs", "1", strippedApk.Args["allowZeroJniLibs"])
+			primaryArgs := strippedApk.Args["primaryArgs"]
+			for _, abi := range tc.expectedPrimaryArgs {
+				if !strings.Contains(primaryArgs, abi) {
+					t.Errorf("expected primaryArgs to contain %q, got: %q", abi, primaryArgs)
+				}
+			}
+			nativeBridgeArgs := strippedApk.Args["nativeBridgeArgs"]
+			if len(tc.expectedNativeBridgeArgs) == 0 {
+				if nativeBridgeArgs != "" {
+					t.Errorf("expected nativeBridgeArgs to be empty, got: %q", nativeBridgeArgs)
+				}
+			} else {
+				for _, abi := range tc.expectedNativeBridgeArgs {
+					if !strings.Contains(nativeBridgeArgs, abi) {
+						t.Errorf("expected nativeBridgeArgs to contain %q, got: %q", abi, nativeBridgeArgs)
+					}
+				}
+			}
+		})
+	}
 }

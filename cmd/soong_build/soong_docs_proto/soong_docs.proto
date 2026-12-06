@@ -1,0 +1,27 @@
+syntax = "proto2";
+
+package soong_docs;
+
+option go_package = "android/soong/cmd/soong_build/soong_docs_proto";
+
+message Property {
+  optional string name = 1;
+  repeated string other_names = 2;
+  optional string type = 3;
+  optional string tag = 4;
+  optional string text = 5;
+  repeated string other_texts = 6;
+  repeated Property properties = 7;
+  optional string default = 8;
+  optional bool anonymous = 9;
+}
+
+message ModuleType {
+  optional string name = 1;
+  optional string synopsis = 2;
+  repeated Property properties = 3;
+}
+
+message Docs {
+  repeated ModuleType module_types = 1;
+}

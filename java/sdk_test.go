@@ -16,6 +16,7 @@ package java
 
 import (
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 
@@ -225,6 +226,14 @@ func TestClasspath(t *testing.T) {
 			java8classpath: []string{},
 		},
 		{
+			name:           "explicit_framework_annotations_lib",
+			properties:     `sdk_version: "none", system_modules: "none", libs: ["framework-annotations-lib"],`,
+			system:         "none",
+			bootclasspath:  []string{`""`},
+			java8classpath: []string{"framework-annotations-lib"},
+			java9classpath: []string{"framework-annotations-lib"},
+		},
+		{
 
 			name:           "nostdlib system_modules",
 			properties:     `sdk_version: "none", system_modules: "stable-core-platform-api-stubs-system-modules"`,
@@ -238,7 +247,7 @@ func TestClasspath(t *testing.T) {
 			moduleType:     "java_library_host",
 			properties:     ``,
 			host:           android.Host,
-			bootclasspath:  []string{"jdk8/jre/lib/jce.jar", "jdk8/jre/lib/rt.jar"},
+			bootclasspath:  []string{"prebuilts/jdk/jdk8/linux-x86/jre/lib/jce.jar", "prebuilts/jdk/jdk8/linux-x86/jre/lib/rt.jar"},
 			java8classpath: []string{},
 		},
 		{
@@ -247,7 +256,7 @@ func TestClasspath(t *testing.T) {
 			host:           android.Host,
 			properties:     `host_supported: true,`,
 			java8classpath: []string{},
-			bootclasspath:  []string{"jdk8/jre/lib/jce.jar", "jdk8/jre/lib/rt.jar"},
+			bootclasspath:  []string{"prebuilts/jdk/jdk8/linux-x86/jre/lib/jce.jar", "prebuilts/jdk/jdk8/linux-x86/jre/lib/rt.jar"},
 		},
 		{
 			name:           "host supported nostdlib",
@@ -484,12 +493,12 @@ func testClasspathTestCases(t *testing.T, classpathTestcases []classpathTestCase
 				} else {
 					dir = defaultJavaDir
 				}
-				system = "--system=" + filepath.Join("out", "soong", ".intermediates", dir, testcase.system, "android_common", "system")
+				system = "--system=" + filepath.Join("out", "soong", ".intermediates", dir, testcase.system, "android_common", "jarsToSystemModulesOut/system")
 				// The module-relative parts of these paths are hardcoded in system_modules.go:
 				systemDeps = []string{
-					filepath.Join("out", "soong", ".intermediates", dir, testcase.system, "android_common", "system", "lib", "modules"),
-					filepath.Join("out", "soong", ".intermediates", dir, testcase.system, "android_common", "system", "lib", "jrt-fs.jar"),
-					filepath.Join("out", "soong", ".intermediates", dir, testcase.system, "android_common", "system", "release"),
+					filepath.Join("out", "soong", ".intermediates", dir, testcase.system, "android_common", "jarsToSystemModulesOut", "system", "lib", "modules"),
+					filepath.Join("out", "soong", ".intermediates", dir, testcase.system, "android_common", "jarsToSystemModulesOut", "system", "lib", "jrt-fs.jar"),
+					filepath.Join("out", "soong", ".intermediates", dir, testcase.system, "android_common", "jarsToSystemModulesOut", "system", "release"),
 				}
 			}
 
@@ -523,6 +532,21 @@ func testClasspathTestCases(t *testing.T, classpathTestcases []classpathTestCase
 					expected = j9c
 					deps = append(deps, java9classpath...)
 				}
+
+				if variant(result) == "android_common" {
+					depLib := filepath.Join("out", "soong", ".intermediates",
+						defaultJavaDir, "framework-annotations-lib", "android_common",
+						"turbine", "framework-annotations-lib.jar")
+					if !slices.Contains(deps, depLib) {
+						if expected == "" {
+							expected = "-classpath " + depLib
+						} else {
+							expected = expected + ":" + depLib
+						}
+						deps = append(deps, depLib)
+					}
+				}
+
 				got = javac.Args["classpath"]
 				if got != expected {
 					t.Errorf("classpath expected %q != got %q", expected, got)
@@ -551,11 +575,6 @@ func testClasspathTestCases(t *testing.T, classpathTestcases []classpathTestCase
 					if testcase.unbundled {
 						variables.Unbundled_build = proptools.BoolPtr(true)
 						variables.Always_use_prebuilt_sdks = proptools.BoolPtr(true)
-					}
-				}),
-				android.FixtureModifyEnv(func(env map[string]string) {
-					if env["ANDROID_JAVA8_HOME"] == "" {
-						env["ANDROID_JAVA8_HOME"] = "jdk8"
 					}
 				}),
 				preparer,

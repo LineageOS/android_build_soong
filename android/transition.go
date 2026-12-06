@@ -112,7 +112,7 @@ type TransitionMutator[T blueprint.TransitionInfo] interface {
 	// if the variation does not contain all the information from the TransitionInfo, in which case the
 	// TransitionMutator can panic in TransitionInfoFromVariation, and adding dependencies with explicit variations
 	// for this TransitionMutator is not supported.
-	TransitionInfoFromVariation(variation string) T
+	TransitionInfoFromVariation(variation string) (T, error)
 }
 
 // androidTransitionMutator is a copy of blueprint.TransitionMutator with the context argument types changed
@@ -123,7 +123,7 @@ type androidTransitionMutator interface {
 	OutgoingTransition(ctx OutgoingTransitionContext, sourceTransitionInfo blueprint.TransitionInfo) blueprint.TransitionInfo
 	IncomingTransition(ctx IncomingTransitionContext, incomingTransitionInfo blueprint.TransitionInfo) blueprint.TransitionInfo
 	Mutate(ctx BottomUpMutatorContext, transitionInfo blueprint.TransitionInfo)
-	TransitionInfoFromVariation(variation string) blueprint.TransitionInfo
+	TransitionInfoFromVariation(variation string) (blueprint.TransitionInfo, error)
 }
 
 // VariationTransitionMutator is a simpler version of androidTransitionMutator that passes variation strings instead
@@ -269,7 +269,7 @@ func (a *androidTransitionMutatorAdapter) Mutate(ctx blueprint.BottomUpMutatorCo
 	a.mutator.Mutate(mctx, transitionInfo)
 }
 
-func (a *androidTransitionMutatorAdapter) TransitionInfoFromVariation(variation string) blueprint.TransitionInfo {
+func (a *androidTransitionMutatorAdapter) TransitionInfoFromVariation(variation string) (blueprint.TransitionInfo, error) {
 	return a.mutator.TransitionInfoFromVariation(variation)
 }
 
@@ -322,8 +322,8 @@ func (v variationTransitionMutatorAdapter) Mutate(ctx BottomUpMutatorContext, tr
 	v.m.Mutate(ctx, variationTransitionInfo.variation)
 }
 
-func (v variationTransitionMutatorAdapter) TransitionInfoFromVariation(variation string) blueprint.TransitionInfo {
-	return variationTransitionInfo{variation}
+func (v variationTransitionMutatorAdapter) TransitionInfoFromVariation(variation string) (blueprint.TransitionInfo, error) {
+	return variationTransitionInfo{variation}, nil
 }
 
 // variationTransitionInfo is a blueprint.TransitionInfo that contains a single variation string.
@@ -334,6 +334,10 @@ type variationTransitionInfo struct {
 
 func (v variationTransitionInfo) Variation() string {
 	return v.variation
+}
+
+func (v variationTransitionInfo) MatchesAny() bool {
+	return false
 }
 
 // genericTransitionMutatorAdapter wraps a TransitionMutator to convert it to an androidTransitionMutator
@@ -391,7 +395,7 @@ func (g *genericTransitionMutatorAdapter[T]) Mutate(ctx BottomUpMutatorContext, 
 	g.m.Mutate(ctx, transitionInfoT)
 }
 
-func (g *genericTransitionMutatorAdapter[T]) TransitionInfoFromVariation(variation string) blueprint.TransitionInfo {
+func (g *genericTransitionMutatorAdapter[T]) TransitionInfoFromVariation(variation string) (blueprint.TransitionInfo, error) {
 	return g.m.TransitionInfoFromVariation(variation)
 }
 

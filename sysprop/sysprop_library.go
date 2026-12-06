@@ -58,33 +58,24 @@ type syspropRustGenRule struct {
 var _ rust.SourceProvider = (*syspropRustGenRule)(nil)
 
 var (
-	syspropJava = pctx.AndroidStaticRule("syspropJava",
+	syspropJavaTool = pctx.HostTool("sysprop_java")
+	syspropJava     = pctx.AndroidStaticRule("syspropJava",
 		blueprint.RuleParams{
-			Command: `rm -rf $out.tmp && mkdir -p $out.tmp && ` +
-				`$syspropJavaCmd --scope $scope --java-output-dir $out.tmp $in && ` +
-				`$soongZipCmd -jar -o $out -C $out.tmp -D $out.tmp && rm -rf $out.tmp`,
-			CommandDeps: []string{
-				"$syspropJavaCmd",
-				"$soongZipCmd",
-			},
-			SandboxDisabled: true,
+			Command2: blueprint.NewCommand(android.Rm, ` -rf $out.tmp && `,
+				android.Mkdir, ` -p $out.tmp && `,
+				syspropJavaTool, ` --scope $scope --java-output-dir $out.tmp $in && `,
+				android.SoongZip, ` -jar -o $out -C $out.tmp -D $out.tmp && rm -rf $out.tmp`,
+			),
 		}, "scope")
-	syspropRust = pctx.AndroidStaticRule("syspropRust",
+	syspropRustTool = pctx.HostTool("sysprop_rust")
+	syspropRust     = pctx.AndroidStaticRule("syspropRust",
 		blueprint.RuleParams{
-			Command: `rm -rf $out_dir && mkdir -p $out_dir && ` +
-				`$syspropRustCmd --scope $scope --rust-output-dir $out_dir $in`,
-			CommandDeps: []string{
-				"$syspropRustCmd",
-			},
-			SandboxDisabled: true,
+			Command2: blueprint.NewCommand(android.Rm, ` -rf $out_dir && `,
+				android.Mkdir, ` -p $out_dir && `,
+				syspropRustTool, ` --scope $scope --rust-output-dir $out_dir $in`,
+			),
 		}, "scope", "out_dir")
 )
-
-func init() {
-	pctx.HostBinToolVariable("soongZipCmd", "soong_zip")
-	pctx.HostBinToolVariable("syspropJavaCmd", "sysprop_java")
-	pctx.HostBinToolVariable("syspropRustCmd", "sysprop_rust")
-}
 
 var SyspropLibraryInfoProvider = blueprint.NewProvider[SyspropLibraryInfo]()
 
@@ -484,7 +475,18 @@ func syspropLibraryHook(ctx android.LoadHookContext, m *syspropLibrary) {
 	ccProps.Cflags = m.properties.Cpp.Cflags
 	ccProps.Ldflags = m.properties.Cpp.Ldflags
 	ccProps.Split_all_variants = proptools.BoolPtr(m.SplitAllVariants())
-	ctx.CreateModule(cc.LibraryFactory, &ccProps)
+	// TODO(b/485328246): This is a temporary hardcoded fix to force libPlatformProperties
+	// to be a static library. While adding a property like 'static_only: true' to
+	// sysprop_library would be a cleaner approach, many other sysprop_library modules
+	// are currently used as shared libraries across the tree, including many vendor
+	// prebuilts that cannot be easily updated. libPlatformProperties is by far the
+	// largest sysprop library, so we force it to be static here to reclaim space
+	// while avoiding widespread build breakages in other components.
+	if *ccProps.Name == "libPlatformProperties" {
+		ctx.CreateModule(cc.LibraryStaticFactory, &ccProps)
+	} else {
+		ctx.CreateModule(cc.LibraryFactory, &ccProps)
+	}
 
 	scope := "internal"
 

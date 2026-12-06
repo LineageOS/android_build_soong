@@ -23,6 +23,10 @@ import (
 
 const (
 	protoTypeDefault = "lite"
+
+	protoGenPluginStream = "protoc-gen-javastream"
+	protoGenPluginMicro  = "protoc-gen-javamicro"
+	protoGenPluginNano   = "protoc-gen-javanano"
 )
 
 func genProto(ctx android.ModuleContext, protoFiles android.Paths, flags android.ProtoFlags) android.Paths {
@@ -38,14 +42,14 @@ func genProto(ctx android.ModuleContext, protoFiles android.Paths, flags android
 
 		outDir := srcJarFile.ReplaceExtension(ctx, "tmp")
 
-		rule := android.NewRuleBuilder(pctx, ctx).SandboxDisabled()
+		rule := android.NewRuleBuilder(pctx, ctx)
 
-		rule.Command().Text("rm -rf").Flag(outDir.String())
-		rule.Command().Text("mkdir -p").Flag(outDir.String())
+		rule.Command().BuiltTool("rm").Flag("-rf").Flag(outDir.String())
+		rule.Command().BuiltTool("mkdir").Flag("-p").Flag(outDir.String())
 
 		for _, protoFile := range shard {
 			depFile := srcJarFile.InSameDir(ctx, protoFile.String()+".d")
-			rule.Command().Text("mkdir -p").Flag(filepath.Dir(depFile.String()))
+			rule.Command().BuiltTool("mkdir").Flag("-p").Flag(filepath.Dir(depFile.String()))
 			android.ProtoRule(rule, protoFile, flags, flags.Deps, outDir, depFile, nil)
 		}
 
@@ -81,10 +85,13 @@ func protoDeps(ctx android.BottomUpMutatorContext, p *android.ProtoProperties) {
 	if String(p.Proto.Plugin) == "" {
 		switch String(p.Proto.Type) {
 		case "stream": // does not require additional dependencies
+			ctx.AddHostToolDependencies(protoGenPluginStream)
 		case "micro":
 			ctx.AddVariationDependencies(nil, staticLibTag, "libprotobuf-java-micro")
+			ctx.AddHostToolDependencies(protoGenPluginMicro)
 		case "nano":
 			ctx.AddVariationDependencies(nil, staticLibTag, "libprotobuf-java-nano")
+			ctx.AddHostToolDependencies(protoGenPluginNano)
 		case "lite", unspecifiedProtobufPluginType:
 			ctx.AddVariationDependencies(nil, staticLibTag, "libprotobuf-java-lite")
 		case "full":
@@ -92,6 +99,14 @@ func protoDeps(ctx android.BottomUpMutatorContext, p *android.ProtoProperties) {
 				ctx.AddVariationDependencies(nil, staticLibTag, "libprotobuf-java-full")
 			} else {
 				ctx.PropertyErrorf("proto.type", "full java protos only supported on the host")
+			}
+		case "kotlin-lite":
+			ctx.AddVariationDependencies(nil, staticLibTag, "libprotobuf-kotlin-lite")
+		case "kotlin-full":
+			if ctx.Host() {
+				ctx.AddVariationDependencies(nil, staticLibTag, "libprotobuf-kotlin-full")
+			} else {
+				ctx.PropertyErrorf("proto.type", "full kotlin protos only supported on the host")
 			}
 		default:
 			ctx.PropertyErrorf("proto.type", "unknown proto type %q",
@@ -110,27 +125,35 @@ func protoFlags(ctx android.ModuleContext, j *CommonProperties, p *android.Proto
 		switch String(p.Proto.Type) {
 		case "stream":
 			flags.proto.OutTypeFlag = "--javastream_out"
-			typeToPlugin = "javastream"
+			typeToPlugin = protoGenPluginStream
 		case "micro":
 			flags.proto.OutTypeFlag = "--javamicro_out"
-			typeToPlugin = "javamicro"
+			typeToPlugin = protoGenPluginMicro
 		case "nano":
 			flags.proto.OutTypeFlag = "--javanano_out"
-			typeToPlugin = "javanano"
+			typeToPlugin = protoGenPluginNano
 		case "lite", "":
 			flags.proto.OutTypeFlag = "--java_out"
 			flags.proto.OutParams = append(flags.proto.OutParams, "lite")
 		case "full":
 			flags.proto.OutTypeFlag = "--java_out"
+
+		// Note: --kotlin_out is special-cased in android/proto.go to add a matching --java_out flag
+		case "kotlin-lite":
+			flags.proto.OutTypeFlag = "--kotlin_out"
+			flags.proto.OutParams = append(flags.proto.OutParams, "lite")
+		case "kotlin-full":
+			flags.proto.OutTypeFlag = "--kotlin_out"
+
 		default:
 			ctx.PropertyErrorf("proto.type", "unknown proto type %q",
 				String(p.Proto.Type))
 		}
 
 		if typeToPlugin != "" {
-			hostTool := ctx.Config().HostToolPath(ctx, "protoc-gen-"+typeToPlugin)
+			hostTool := ctx.Config().HostToolPath(ctx, typeToPlugin)
 			flags.proto.Deps = append(flags.proto.Deps, hostTool)
-			flags.proto.Flags = append(flags.proto.Flags, "--plugin=protoc-gen-"+typeToPlugin+"="+hostTool.String())
+			flags.proto.Flags = append(flags.proto.Flags, "--plugin="+typeToPlugin+"="+hostTool.String())
 		}
 	}
 

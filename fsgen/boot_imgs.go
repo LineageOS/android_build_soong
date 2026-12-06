@@ -15,6 +15,7 @@ import (
 
 // helper function to create boot.img and boot_16k.img
 func createBootImageCommon(ctx android.LoadHookContext, kernelPath string, prebuiltBootImagePath string, dtbImg dtbImg, stem *string) bool {
+
 	getPartitionSize := func(partitionVariables android.PartitionVariables) proptools.Configurable[int64] {
 		return getPartitionSizeFromString(ctx, partitionVariables.BoardBootimagePartitionSize, "BOARD_BOOTIMAGE_PARTITION_SIZE")
 	}
@@ -27,12 +28,18 @@ func createBootImageCommon(ctx android.LoadHookContext, kernelPath string, prebu
 	}
 
 	if prebuiltBootImagePath != "" {
-		file := android.ExistentPathForSource(ctx, prebuiltBootImagePath)
-		// If the prebuilt doesn't exist yet, something else in the build is expected to populate it
-		// (along with the corresponding prebuilt vbmeta if necessary).
-		// TODO(b/465530439): this works for the current use case, but may not be the right long-term solution.
-		if !file.Valid() && ctx.Config().KatiEnabled() {
+		var bootImageSrc string
+		if android.SrcIsModule(prebuiltBootImagePath) != "" {
+			bootImageSrc = prebuiltBootImagePath
+		} else if file := android.ExistentPathForSource(ctx, prebuiltBootImagePath); file.Valid() {
+			bootImageSrc = file.String()
+		} else if ctx.Config().KatiEnabled() {
+			// If the prebuilt doesn't exist yet, something else in the build is expected to populate it
+			// (along with the corresponding prebuilt vbmeta if necessary).
+			// TODO(b/465530439): this works for the current use case, but may not be the right long-term solution.
 			return false
+		} else {
+			bootImageSrc = prebuiltBootImagePath
 		}
 
 		// prebuilt bootimg
@@ -44,7 +51,7 @@ func createBootImageCommon(ctx android.LoadHookContext, kernelPath string, prebu
 				Src  *string
 			}{
 				Name: proptools.StringPtr(bootImageName),
-				Src:  proptools.StringPtr(prebuiltBootImagePath),
+				Src:  &bootImageSrc,
 			},
 			&filesystem.CommonBootimgProperties{
 				Boot_image_type:             proptools.StringPtr("boot"),
@@ -70,23 +77,29 @@ func createBootImageCommon(ctx android.LoadHookContext, kernelPath string, prebu
 		return false
 	}
 
-	kernelDir := filepath.Dir(kernelPath)
-	kernelBase := filepath.Base(kernelPath)
-	kernelFilegroupName := generatedModuleName(ctx.Config(), "kernel"+*stem) // to prevent name collisions.
+	var kernelSrc string
+	if android.SrcIsModule(kernelPath) != "" {
+		kernelSrc = kernelPath
+	} else {
+		kernelDir := filepath.Dir(kernelPath)
+		kernelBase := filepath.Base(kernelPath)
+		kernelFilegroupName := generatedModuleName(ctx.Config(), "kernel"+*stem) // to prevent name collisions.
 
-	ctx.CreateModuleInDirectory(
-		android.FileGroupFactory,
-		kernelDir,
-		&struct {
-			Name       *string
-			Srcs       []string
-			Visibility []string
-		}{
-			Name:       proptools.StringPtr(kernelFilegroupName),
-			Srcs:       []string{kernelBase},
-			Visibility: []string{"//visibility:public"},
-		},
-	)
+		ctx.CreateModuleInDirectory(
+			android.FileGroupFactory,
+			kernelDir,
+			&struct {
+				Name       *string
+				Srcs       []string
+				Visibility []string
+			}{
+				Name:       proptools.StringPtr(kernelFilegroupName),
+				Srcs:       []string{kernelBase},
+				Visibility: []string{"//visibility:public"},
+			},
+		)
+		kernelSrc = ":" + kernelFilegroupName
+	}
 
 	var dtbPrebuilt *string
 	if dtbImg.include && dtbImg.imgType == "boot" {
@@ -101,7 +114,7 @@ func createBootImageCommon(ctx android.LoadHookContext, kernelPath string, prebu
 	ctx.CreateModule(
 		filesystem.BootimgFactory,
 		&filesystem.BootimgProperties{
-			Kernel_prebuilt: proptools.NewSimpleConfigurable(":" + kernelFilegroupName),
+			Kernel_prebuilt: proptools.NewSimpleConfigurable(kernelSrc),
 			Dtb_prebuilt:    dtbPrebuilt,
 			Cmdline:         cmdline,
 			Stem:            stem,
@@ -177,6 +190,9 @@ func createVendorBootImage(ctx android.LoadHookContext, dtbImg dtbImg) (bool, []
 	partitionSize := getPartitionSizeFromString(ctx, partitionVariables.BoardVendorBootimagePartitionSize, "BOARD_VENDOR_BOOTIMAGE_PARTITION_SIZE")
 
 	var ramdiskFragmentModules []string
+	if ctx.DeviceConfig().BoardIncludeRecoveryRamdiskInVendorBoot() {
+		ramdiskFragmentModules = append(ramdiskFragmentModules, generatedModuleNameForPartition(ctx.Config(), "recovery"))
+	}
 	if buildingVendorRamdiskFragmentDlkm(ctx, partitionVariables) {
 		ramdiskFragmentModules = append(ramdiskFragmentModules, generatedModuleNameForPartition(ctx.Config(), "vendor_ramdisk_fragment_dlkm"))
 	}
@@ -531,6 +547,40 @@ func createDtbImgFilegroup(ctx android.LoadHookContext) dtbImg {
 		// and allow dtb in vendor_boot to be empty.
 		imgType = "vendor_kernel_boot"
 	}
+
+	// Handle the zipped source first (e.g. CIPD package module or local zip file)
+	if dtbZip := partitionVars.BoardPrebuiltDtbZip; dtbZip != "" {
+		var src string
+		if android.SrcIsModule(dtbZip) != "" {
+			src = dtbZip
+		} else {
+			// Gracefully handle missing local files
+			if !android.ExistentPathForSource(ctx, dtbZip).Valid() && ctx.Config().KatiEnabled() {
+				return dtbImg{include: false}
+			}
+			src = dtbZip
+		}
+
+		ctx.CreateModuleInDirectory(
+			genrule.GenRuleFactory,
+			".",
+			&struct {
+				Name  *string
+				Srcs  []string
+				Out   []string
+				Cmd   *string
+				Tools []string
+			}{
+				Name:  proptools.StringPtr(moduleName),
+				Srcs:  []string{src},
+				Out:   []string{"dtb.img"},
+				Cmd:   proptools.StringPtr("mkdir -p $(genDir)/dtbs && $(location zipsync) -d $(genDir)/dtbs $(in)  && cat $(genDir)/dtbs/*.dtb > $(out)"),
+				Tools: []string{"zipsync"},
+			},
+		)
+		return dtbImg{include: true, name: moduleName, imgType: imgType}
+	}
+
 	if partitionVars.BoardPrebuiltDtbDir != "" {
 		// https://cs.android.com/android/platform/superproject/main/+/main:build/make/core/Makefile;l=1019-1022?q=BOARD_PREBUILT_DTBIMAGE_DIR&ss=android%2Fplatform%2Fsuperproject%2Fmaini
 		ctx.CreateModuleInDirectory(
@@ -574,9 +624,8 @@ func createDtbImgFilegroup(ctx android.LoadHookContext) dtbImg {
 }
 
 func getVendorBootConfigImgName(ctx android.LoadHookContext) string {
-	partitionVars := ctx.Config().ProductVariables().PartitionVarsForSoongMigrationOnlyDoNotUse
-	bootconfig := partitionVars.InternalBootconfig
-	bootconfigFile := partitionVars.InternalBootconfigFile
+	bootconfig := ctx.Config().ProductVariables().InternalBootconfig
+	bootconfigFile := proptools.String(ctx.Config().ProductVariables().InternalBootconfigFile)
 	if len(bootconfig) == 0 && len(bootconfigFile) == 0 {
 		return ""
 	}
@@ -589,9 +638,8 @@ func createVendorBootConfigImg(ctx android.LoadHookContext) (string, bool) {
 	if vendorBootconfigImgModuleName == "" {
 		return "", false
 	}
-	partitionVars := ctx.Config().ProductVariables().PartitionVarsForSoongMigrationOnlyDoNotUse
-	bootconfig := partitionVars.InternalBootconfig
-	bootconfigFile := partitionVars.InternalBootconfigFile
+	bootconfig := ctx.Config().ProductVariables().InternalBootconfig
+	bootconfigFile := ctx.Config().ProductVariables().InternalBootconfigFile
 	ctx.CreateModule(
 		filesystem.BootconfigModuleFactory,
 		&struct {
@@ -601,7 +649,7 @@ func createVendorBootConfigImg(ctx android.LoadHookContext) (string, bool) {
 		}{
 			Name:             proptools.StringPtr(vendorBootconfigImgModuleName),
 			Boot_config:      bootconfig,
-			Boot_config_file: proptools.StringPtr(bootconfigFile),
+			Boot_config_file: bootconfigFile,
 		},
 	)
 
@@ -655,9 +703,13 @@ func createPrebuiltDtboImages(ctx android.LoadHookContext) (string, string) {
 
 func getDtboModuleName(ctx android.LoadHookContext) string {
 	partitionVars := ctx.Config().ProductVariables().PartitionVarsForSoongMigrationOnlyDoNotUse
-	if partitionVars.BoardPrebuiltDtboImage != "" {
-		file := android.ExistentPathForSource(ctx, partitionVars.BoardPrebuiltDtboImage)
-		if file.Valid() {
+	path := partitionVars.BoardPrebuiltDtboImage
+	if path != "" {
+		// Detect if it's a module or an existing file
+		if android.SrcIsModule(path) != "" {
+			return generatedModuleNameForPartition(ctx.Config(), "dtbo")
+		}
+		if file := android.ExistentPathForSource(ctx, path); file.Valid() {
 			return generatedModuleNameForPartition(ctx.Config(), "dtbo")
 		}
 	}

@@ -65,6 +65,9 @@ type GlobalFlags struct {
 	// Only load flag declarations, do not load values.  The output
 	// will have only values provided in the declaration files.
 	declarationsOnly bool
+
+	// Error if aconfig_value_set is missing or name is different.
+	expectAconfigValueSet bool
 }
 
 type CommandFunc func(*rc_lib.ReleaseConfigs, GlobalFlags, ...string) error
@@ -500,9 +503,11 @@ func SetCommand(configs *rc_lib.ReleaseConfigs, globalFlags GlobalFlags, setFlag
 			Name: proto.String(flagName),
 		}
 		switch {
-		case reFields["value"] != "":
+		case reFields["redacted"] != "":
+			flagValue.Redacted = proto.Bool(true)
+		case strings.Contains(arg, "="):
 			flagValue.Value = rc_lib.UnmarshalValue(reFields["value"])
-		case reFields["redacted"] != "" || setFlags.redacted:
+		case setFlags.redacted:
 			flagValue.Redacted = proto.Bool(true)
 		default:
 			return fmt.Errorf("Expected either '=VALUE' or ':redacted' in %q", arg)
@@ -550,7 +555,7 @@ func SetCommand(configs *rc_lib.ReleaseConfigs, globalFlags GlobalFlags, setFlag
 	}
 
 	// Reload the release configs.
-	configs, err = rc_lib.ReadReleaseConfigMaps(globalFlags.maps, globalFlags.targetReleases[0], globalFlags.targetBuildVariant, globalFlags.useGetBuildVar, globalFlags.allowMissing, globalFlags.declarationsOnly)
+	configs, err = rc_lib.ReadReleaseConfigMaps(globalFlags.maps, globalFlags.targetReleases[0], globalFlags.targetBuildVariant, globalFlags.useGetBuildVar, globalFlags.allowMissing, globalFlags.declarationsOnly, globalFlags.expectAconfigValueSet)
 	if err != nil {
 		return err
 	}
@@ -585,7 +590,7 @@ func main() {
 				return ret
 			}() +
 			"\nSupported global options:\n"
-		fmt.Fprintf(flag.CommandLine.Output(), helpHeader)
+		fmt.Fprint(flag.CommandLine.Output(), helpHeader)
 		flag.PrintDefaults()
 		for _, cmdName := range cmdNames {
 			cmd := commandMap[cmdName]
@@ -606,6 +611,7 @@ func main() {
 	flag.BoolVar(&globalFlags.useGetBuildVar, "use-get-build-var", true, "use get_build_var PRODUCT_RELEASE_CONFIG_MAPS to get needed maps")
 	flag.BoolVar(&globalFlags.debug, "debug", false, "turn on debugging output for errors")
 	flag.BoolVar(&globalFlags.declarationsOnly, "declarations-only", false, "only process flag declarations")
+	flag.BoolVar(&globalFlags.expectAconfigValueSet, "expect-aconfig-value-set", false, "make it an error when there is not an aconfig_value_set module where we expect it to be, or if the names are different")
 	flag.Parse()
 
 	if _, ok := commandMap[flag.Arg(0)]; !ok {
@@ -653,7 +659,7 @@ func main() {
 	if relName == "--all" || relName == "-all" {
 		globalFlags.allReleases = true
 	}
-	configs, err = rc_lib.ReadReleaseConfigMaps(globalFlags.maps, relName, globalFlags.targetBuildVariant, globalFlags.useGetBuildVar, globalFlags.allowMissing, globalFlags.declarationsOnly)
+	configs, err = rc_lib.ReadReleaseConfigMaps(globalFlags.maps, relName, globalFlags.targetBuildVariant, globalFlags.useGetBuildVar, globalFlags.allowMissing, globalFlags.declarationsOnly, globalFlags.expectAconfigValueSet)
 	if err != nil {
 		errorExit(err)
 	}

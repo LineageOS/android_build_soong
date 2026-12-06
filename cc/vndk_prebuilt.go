@@ -148,6 +148,8 @@ func (p *vndkPrebuiltLibraryDecorator) link(ctx ModuleContext,
 
 	if len(p.properties.Srcs) > 0 && p.shared() {
 		p.libraryDecorator.exportIncludes(ctx)
+		CheckBadCompilerFlags(ctx, "export_flags", p.properties.Export_flags)
+		CheckBadLinkerFlags(ctx, "export_flags", p.properties.Export_flags)
 		p.libraryDecorator.reexportFlags(p.properties.Export_flags...)
 		// current VNDK prebuilts are only shared libs.
 

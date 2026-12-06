@@ -43,7 +43,9 @@ def __generate(ctx, vars, dir_modules):
     step_config = {
         "platforms": {},
         "input_deps": {},
-        "inputs_requiring_clang_scandeps": [],
+        "scandeps": {
+            "inputs_requiring_clang": [],
+        },
         "rules": [],
     }
     filegroups = {}
@@ -69,14 +71,25 @@ def __generate(ctx, vars, dir_modules):
         handlers = m.handlers(ctx, vars, handlers)
 
     # for action sandboxed build
-    is_sandboxed = "action_sandbox" in ctx.flags.get("config", "").split(",")
-    if is_sandboxed and vars.nsjail_path:
+    sandbox_type = ""
+    for f in ctx.flags.get("config", "").split(","):
+        if f.startswith("action_sandbox="):
+            sandbox_type = f.removeprefix("action_sandbox=")
+    if sandbox_type == "nsjail":
+        if not vars.nsjail_path:
+            fail("Expected nsjail_path to be set")
         step_config["sandbox"] = {
             "backend": "nsjail",
             "nsjail_path": vars.nsjail_path,
             "nsjail_workdir": path.join(vars.OUT_DIR, "soong", ".siso_action_sandboxing_workdir"),
             "nsjail_outdir": vars.OUT_DIR,
         }
+    elif sandbox_type == "landlock":
+        step_config["sandbox"] = {
+            "backend": "landlock",
+        }
+    elif sandbox_type != "":
+        fail("Unknown sandbox type: %s" % sandbox_type)
     return module(
         "config",
         step_config = json.encode(step_config),

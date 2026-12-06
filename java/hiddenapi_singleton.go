@@ -231,11 +231,11 @@ func commitChangeForRestat(rule *android.RuleBuilder, tempPath, outputPath andro
 	rule.Command().
 		Text("(").
 		Text("if").
-		Text("cmp -s").Input(tempPath).Output(outputPath).Text(";").
+		BuiltTool("cmp").Text("-s").Input(tempPath).Output(outputPath).Text(";").
 		Text("then").
-		Text("rm").Input(tempPath).Text(";").
+		BuiltTool("rm").Input(tempPath).Text(";").
 		Text("else").
-		Text("mv").Input(tempPath).Output(outputPath).Text(";").
+		BuiltTool("mv").Input(tempPath).Output(outputPath).Text(";").
 		Text("fi").
 		Text(")")
 }

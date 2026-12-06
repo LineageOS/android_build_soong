@@ -19,20 +19,26 @@ bootstrap_go_package {
         "soong-java",
         "soong-phony",
         "soong-rust",
+        "sbox_proto", // for testing
+        "soong-golang", // for testing
     ],
     srcs: [
         "artifact_path_requirements.go",
         "boot_imgs.go",
         "config.go",
+        "desktop_images.go",
         "filesystem_creator.go",
         "fsgen_mutators.go",
         "prebuilt_etc_modules_gen.go",
+        "ota_recovery.go",
         "super_img.go",
         "util.go",
         "vbmeta_partitions.go",
     ],
     testSrcs: [
+        "desktop_images_test.go",
         "filesystem_creator_test.go",
+        "fsgen_mutators_test.go",
     ],
     pluginFor: ["soong_build"],
     visibility: ["//visibility:public"],

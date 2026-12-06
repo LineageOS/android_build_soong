@@ -32,6 +32,7 @@ type mutatorTestModule struct {
 	}
 
 	missingDeps []string
+	mutatedProp string
 }
 
 func mutatorTestModuleFactory() Module {

@@ -26,6 +26,7 @@ var (
 	Aconfig           = pctx.HostTool("aconfig")
 	exportedFlagCheck = pctx.HostTool("exported-flag-check")
 	rm                = android.Rm
+	mkdir             = android.Mkdir
 	soongZip          = android.SoongZip
 
 	// For aconfig_declarations: Generate cache file
@@ -40,6 +41,7 @@ var (
 				` ${allow-read-write}`,
 				` ${mainline-beta-namespace-config}`,
 				` ${force-read-only}`,
+				` ${group_caches}`,
 				` --cache ${out}.tmp`,
 				` && `, android.CpIfChanged, ` ${out}.tmp ${out}`,
 			//				` --build-id ${release_version}` +
@@ -48,7 +50,7 @@ var (
 			// Write declarations and values to a response file to avoid command line length limits.
 			RspfileContent: "${declarations} ${values}",
 			Restat:         true,
-		}, "release_version", "package", "container", "declarations", "values", "default-permission", "allow-read-write", "mainline-beta-namespace-config", "force-read-only")
+		}, "release_version", "package", "container", "declarations", "values", "default-permission", "allow-read-write", "mainline-beta-namespace-config", "force-read-only", "group_caches")
 
 	// For create-device-config-sysprops: Generate aconfig flag value map text file
 	aconfigTextRule = pctx.AndroidStaticRule("aconfig_text",
@@ -66,12 +68,12 @@ var (
 	AllDeclarationsRule = pctx.AndroidStaticRule("All_aconfig_declarations_dump",
 		blueprint.RuleParams{
 			Command2: blueprint.NewCommand(
-				Aconfig, ` dump-cache --dedup --format protobuf --out ${out} ${cache_files}`),
+				Aconfig, ` dump-cache --dedup --verify-groups --format protobuf --out ${out} ${cache_files}`),
 		}, "cache_files")
 	AllDeclarationsRuleTextProto = pctx.AndroidStaticRule("All_aconfig_declarations_dump_textproto",
 		blueprint.RuleParams{
 			Command2: blueprint.NewCommand(
-				Aconfig, ` dump-cache --dedup --format textproto --out ${out} ${cache_files}`),
+				Aconfig, ` dump-cache --dedup --verify-groups --format textproto --out ${out} ${cache_files}`),
 		}, "cache_files")
 
 	allDeclarationsRuleStoragePackageMap = pctx.AndroidStaticRule("all_aconfig_declarations_storage_package_map",
@@ -112,33 +114,30 @@ var (
 	// For exported_java_aconfig_library: Generate a JAR from all
 	// java_aconfig_libraries to be consumed by apps built outside the
 	// platform
-	exportedJavaRule = pctx.AndroidStaticRule("exported_java_aconfig_library",
-		// For each aconfig cache file, if the cache contains any
-		// exported flags, generate Java flag lookup code for the
-		// exported flags (only). Finally collect all generated code
-		// into the ${out} JAR file.
+	exportedJavaSourceRule = pctx.AndroidStaticRule("exported_java_source",
 		blueprint.RuleParams{
 			Command2: blueprint.NewCommand(
-				rm, ` -rf ${out}.tmp ${out}.pb.tmp && `,
-				`for cache in ${cache_files}; do `,
-				`  `, exportedFlagCheck, ` filter-api-flags --cache $$cache --out ${out}.pb.tmp/$$cache &&`,
-				`  if [ -n "$$(`, Aconfig, ` dump-cache --dedup --cache ${out}.pb.tmp/$$cache  --filter=is_exported:true --format='{fully_qualified_name}')" ]; then `,
-				// LINT.IfChange
-				`    `, Aconfig, ` create-java-lib`,
-				`        --cache ${out}.pb.tmp/$$cache`,
-				`        --mode=exported`,
-				`        --single-exported-file true`,
-				`        --allow-impl-interface-removal false`,
-				`        --out ${out}.tmp; `,
-				// LINT.ThenChange(/aconfig/codegen/init.go)
-				`  fi `,
-				`done && `,
+				rm, ` -rf ${out}.tmp ${out}.pb && `,
+				mkdir, ` -p ${out}.tmp && `,
+				exportedFlagCheck, ` filter-api-flags --cache ${in} --out ${out}.pb && `,
+				`if [ -n "$$(`, Aconfig, ` dump-cache --dedup --cache ${out}.pb --filter=is_exported:true --format='{fully_qualified_name}')" ]; then `,
+				`  `, Aconfig, ` create-java-lib`,
+				`      --cache ${out}.pb`,
+				`      --mode=exported`,
+				`      --single-exported-file true`,
+				`      --allow-impl-interface-removal false`,
+				`      --package ${package}`,
+				`      --out ${out}.tmp; `,
+				`fi && `,
 				soongZip, ` -write_if_changed -jar -o ${out} -C ${out}.tmp -D ${out}.tmp && `,
-				rm, ` -rf ${out}.tmp ${out}.pb.tmp`),
-		}, "cache_files")
+				rm, ` -rf ${out}.tmp ${out}.pb`,
+			),
+			Restat: true,
+		}, "package")
 )
 
 func init() {
+	pctx.Import("android/soong/android")
 	RegisterBuildComponents(android.InitRegistrationContext)
 	pctx.HostBinToolVariable("aconfig", "aconfig")
 	pctx.HostBinToolVariable("soong_zip", "soong_zip")

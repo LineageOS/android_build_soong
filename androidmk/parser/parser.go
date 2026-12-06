@@ -71,7 +71,7 @@ func NewParser(filename string, r io.Reader) *parser {
 	p.lines = []int{0}
 	p.scanner.Init(r)
 	p.scanner.Error = func(sc *scanner.Scanner, msg string) {
-		p.errorf(msg)
+		p.errorf("%s", msg)
 	}
 	p.scanner.Whitespace = 0
 	p.scanner.IsIdentRune = func(ch rune, i int) bool {
@@ -181,7 +181,7 @@ func (p *parser) parseLines() {
 			if v, ok := toVariable(ident); ok {
 				p.nodes = append(p.nodes, &v)
 			} else if !ident.Empty() {
-				p.errorf("expected directive, rule, or assignment after ident " + ident.Dump())
+				p.errorf("expected directive, rule, or assignment after ident %s", ident.Dump())
 			}
 			switch p.tok {
 			case scanner.EOF:

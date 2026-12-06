@@ -21,23 +21,28 @@ import (
 	"os"
 	"strconv"
 	"strings"
+	"sync"
 )
 
 // Environment adds a number of useful manipulation functions to the list of
 // strings returned by os.Environ() and used in exec.Cmd.Env.
-type Environment []string
+type Environment struct {
+	mu      sync.RWMutex
+	environ []string
+}
 
 // OsEnvironment wraps the current environment returned by os.Environ()
 func OsEnvironment() *Environment {
-	env := Environment(os.Environ())
-	return &env
+	return &Environment{environ: os.Environ()}
 }
 
-// Returns a copy of the environment as a map[string]string.
 func (e *Environment) AsMap() map[string]string {
+	e.mu.RLock()
+	defer e.mu.RUnlock()
+
 	result := make(map[string]string)
 
-	for _, envVar := range *e {
+	for _, envVar := range e.environ {
 		if k, v, ok := decodeKeyValue(envVar); ok {
 			result[k] = v
 		}
@@ -46,16 +51,22 @@ func (e *Environment) AsMap() map[string]string {
 	return result
 }
 
-// Get returns the value associated with the key, and whether it exists.
-// It's equivalent to the os.LookupEnv function, but with this copy of the
-// Environment.
-func (e *Environment) Get(key string) (string, bool) {
-	for _, envVar := range *e {
+func (e *Environment) get(key string) (string, bool) {
+	for _, envVar := range e.environ {
 		if k, v, ok := decodeKeyValue(envVar); ok && k == key {
 			return v, true
 		}
 	}
 	return "", false
+}
+
+// Get returns the value associated with the key, and whether it exists.
+// It's equivalent to the os.LookupEnv function, but with this copy of the
+// Environment.
+func (e *Environment) Get(key string) (string, bool) {
+	e.mu.RLock()
+	defer e.mu.RUnlock()
+	return e.get(key)
 }
 
 // GetInt returns the int value associated with the key, and whether it exists
@@ -79,11 +90,26 @@ func (e *Environment) GetBool(key string) (value bool, ok bool) {
 	return false, false
 }
 
+// GetWithDefault returns the value associated with a key if it exists, and
+// fallback_value if it does not.
+func (e *Environment) GetWithDefault(key, fallback_value string) string {
+	if v, ok := e.Get(key); ok {
+		return v
+	}
+	return fallback_value
+}
+
+func (e *Environment) set(key, value string) {
+	e.unset(key)
+	e.environ = append(e.environ, key+"="+value)
+}
+
 // Set sets the value associated with the key, overwriting the current value
 // if it exists.
 func (e *Environment) Set(key, value string) {
-	e.Unset(key)
-	*e = append(*e, key+"="+value)
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	e.set(key, value)
 }
 
 // SetBool sets the value associated with the key, overwriting the current value
@@ -92,54 +118,78 @@ func (e *Environment) SetBool(key string, value bool) {
 	e.Set(key, strconv.FormatBool(value))
 }
 
-// Unset removes the specified keys from the Environment.
-func (e *Environment) Unset(keys ...string) {
-	newEnv := (*e)[:0]
-	for _, envVar := range *e {
+func (e *Environment) unset(keys ...string) {
+	newEnv := e.environ[:0]
+	for _, envVar := range e.environ {
 		if key, _, ok := decodeKeyValue(envVar); ok && inList(key, keys) {
 			// Delete this key.
 			continue
 		}
 		newEnv = append(newEnv, envVar)
 	}
-	*e = newEnv
+	e.environ = newEnv
 }
 
-// UnsetWithPrefix removes all keys that start with prefix.
-func (e *Environment) UnsetWithPrefix(prefix string) {
-	newEnv := (*e)[:0]
-	for _, envVar := range *e {
+// Unset removes the specified keys from the Environment.
+func (e *Environment) Unset(keys ...string) {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	e.unset(keys...)
+}
+
+func (e *Environment) unsetWithPrefix(prefix string) {
+	newEnv := e.environ[:0]
+	for _, envVar := range e.environ {
 		if key, _, ok := decodeKeyValue(envVar); ok && strings.HasPrefix(key, prefix) {
 			// Delete this key.
 			continue
 		}
 		newEnv = append(newEnv, envVar)
 	}
-	*e = newEnv
+	e.environ = newEnv
 }
 
-// Allow removes all keys that are not present in the input list
-func (e *Environment) Allow(keys ...string) {
-	newEnv := (*e)[:0]
-	for _, envVar := range *e {
+// UnsetWithPrefix removes all keys that start with prefix.
+func (e *Environment) UnsetWithPrefix(prefix string) {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	e.unsetWithPrefix(prefix)
+}
+
+func (e *Environment) allow(keys ...string) {
+	newEnv := e.environ[:0]
+	for _, envVar := range e.environ {
 		if key, _, ok := decodeKeyValue(envVar); ok && inList(key, keys) {
 			// Keep this key.
 			newEnv = append(newEnv, envVar)
 		}
 	}
-	*e = newEnv
+	e.environ = newEnv
+}
+
+// Allow removes all keys that are not present in the input list
+func (e *Environment) Allow(keys ...string) {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	e.allow(keys...)
 }
 
 // Environ returns the []string required for exec.Cmd.Env
 func (e *Environment) Environ() []string {
-	return []string(*e)
+	e.mu.RLock()
+	defer e.mu.RUnlock()
+	return append([]string(nil), e.environ...)
 }
 
 // Copy returns a copy of the Environment so that independent changes may be made.
 func (e *Environment) Copy() *Environment {
-	envCopy := Environment(make([]string, len(*e)))
-	for i, envVar := range *e {
-		envCopy[i] = envVar
+	e.mu.RLock()
+	defer e.mu.RUnlock()
+	envCopy := Environment{
+		environ: make([]string, len(e.environ)),
+	}
+	for i, envVar := range e.environ {
+		envCopy.environ[i] = envVar
 	}
 	return &envCopy
 }
@@ -178,6 +228,8 @@ func (e *Environment) AppendFromKati(filename string) error {
 
 // Helper function for AppendFromKati. Accepts an io.Reader to make testing easier.
 func (e *Environment) appendFromKati(reader io.Reader) error {
+	e.mu.Lock()
+	defer e.mu.Unlock()
 	scanner := bufio.NewScanner(reader)
 	for scanner.Scan() {
 		text := strings.TrimSpace(scanner.Text())
@@ -202,7 +254,7 @@ func (e *Environment) appendFromKati(reader io.Reader) error {
 			}
 
 			// Actually unset it.
-			e.Unset(str)
+			e.unset(str)
 		} else if cmd[0] == "export" {
 			key, value, ok := decodeKeyValue(cmd[1])
 			if !ok {
@@ -219,7 +271,7 @@ func (e *Environment) appendFromKati(reader io.Reader) error {
 			}
 
 			// Actually set it.
-			e.Set(key, value)
+			e.set(key, value)
 		} else {
 			return fmt.Errorf("Unknown kati environment command: %q", text)
 		}

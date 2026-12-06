@@ -20,32 +20,20 @@ package shared
 import (
 	"encoding/json"
 	"fmt"
-	"io/ioutil"
+	"os"
+	"regexp"
 	"sort"
+	"strings"
 )
 
-type envFileEntry struct{ Key, Value string }
-type envFileData []envFileEntry
+type EnvFileData struct {
+	IsTest  bool              `json:"-"`
+	Allowed []string          `json:"allowed,omitempty"`
+	Entries map[string]string `json:"entries,omitempty"`
+}
 
-// Serializes the given environment variable name/value map into JSON formatted bytes by converting
-// to envFileEntry values and marshaling them.
-//
-// e.g. OUT_DIR = "out"
-// is converted to:
-//
-//	{
-//	    "Key": "OUT_DIR",
-//	    "Value": "out",
-//	},
-func EnvFileContents(envDeps map[string]string) ([]byte, error) {
-	contents := make(envFileData, 0, len(envDeps))
-	for key, value := range envDeps {
-		contents = append(contents, envFileEntry{key, value})
-	}
-
-	sort.Sort(contents)
-
-	data, err := json.MarshalIndent(contents, "", "    ")
+func (e *EnvFileData) JSON() ([]byte, error) {
+	data, err := json.MarshalIndent(e, "", "    ")
 	if err != nil {
 		return nil, err
 	}
@@ -55,29 +43,43 @@ func EnvFileContents(envDeps map[string]string) ([]byte, error) {
 	return data, nil
 }
 
+// Common environment variables that the build system must not use.
+var DeniedEnv = regexp.MustCompile(
+	"^(?:(?:" + strings.Join([]string{
+		"ANDROID_BUILD_TOP",
+		"BASH_FUNC_.*",
+		"DISPLAY",
+		"EDITOR",
+		"GIT_EDITOR",
+		"HOME",
+		"LANG",
+		"PATH",
+		"PWD",
+		"PYTHONDONTWRITEBYTECODE",
+		"PYTHONPATH",
+		"SHELL",
+		"TOP",
+		"USER",
+		"USERNAME",
+		"XDG_.*",
+	}, ")|(?:") + "))$",
+)
+
 // Reads and deserializes a Soong environment file located at the given file
 // path to determine its staleness. If any environment variable values have
 // changed, it prints and returns changed environment variable values and
 // returns true.
 // Failing to read or parse the file also causes it to return true.
 func StaleEnvFile(filepath string, getenv func(string) string) (isStale bool,
-	changedEnvironmentVariable []string, err error) {
-	data, err := ioutil.ReadFile(filepath)
-	if err != nil {
-		return true, nil, err
-	}
+	changedEnvironmentVariable []string, changedDetailed []string, err error) {
 
-	var contents envFileData
-
-	err = json.Unmarshal(data, &contents)
+	contents, err := EnvFromFile(filepath)
 	if err != nil {
-		return true, nil, err
+		return true, nil, nil, err
 	}
 
 	var changed []string
-	for _, entry := range contents {
-		key := entry.Key
-		old := entry.Value
+	for key, old := range contents.Entries {
 		cur := getenv(key)
 		if old != cur {
 			changed = append(changed, fmt.Sprintf("%s (%q -> %q)", key, old, cur))
@@ -85,50 +87,32 @@ func StaleEnvFile(filepath string, getenv func(string) string) (isStale bool,
 		}
 	}
 
+	sort.Strings(changed)
+	sort.Strings(changedEnvironmentVariable)
+
 	if len(changed) > 0 {
 		fmt.Printf("environment variables changed value:\n")
 		for _, s := range changed {
 			fmt.Printf("   %s\n", s)
 		}
-		return true, changedEnvironmentVariable, nil
+		return true, changedEnvironmentVariable, changed, nil
 	}
 
-	return false, nil, nil
+	return false, nil, nil, nil
 }
 
-// Deserializes and environment serialized by EnvFileContents() and returns it
-// as a map[string]string.
-func EnvFromFile(envFile string) (map[string]string, error) {
-	result := make(map[string]string)
-	data, err := ioutil.ReadFile(envFile)
+// Deserializes an EnvFileData from a json file.
+func EnvFromFile(envFile string) (EnvFileData, error) {
+	data, err := os.ReadFile(envFile)
 	if err != nil {
-		return result, err
+		return EnvFileData{}, err
 	}
 
-	var contents envFileData
+	var contents EnvFileData
 	err = json.Unmarshal(data, &contents)
 	if err != nil {
-		return result, err
+		return EnvFileData{}, err
 	}
 
-	for _, entry := range contents {
-		result[entry.Key] = entry.Value
-	}
-
-	return result, nil
+	return contents, nil
 }
-
-// Implements sort.Interface so that we can use sort.Sort on envFileData arrays.
-func (e envFileData) Len() int {
-	return len(e)
-}
-
-func (e envFileData) Less(i, j int) bool {
-	return e[i].Key < e[j].Key
-}
-
-func (e envFileData) Swap(i, j int) {
-	e[i], e[j] = e[j], e[i]
-}
-
-var _ sort.Interface = envFileData{}

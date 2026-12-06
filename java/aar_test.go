@@ -15,6 +15,7 @@
 package java
 
 import (
+	"strings"
 	"testing"
 
 	"android/soong/android"
@@ -206,4 +207,35 @@ func TestAndroidLibraryManifests(t *testing.T) {
 
 	android.AssertStringEquals(t, "foo relative output path",
 		"foo.jar", fooOutputPaths[0].Rel())
+}
+
+func TestAarImportExports(t *testing.T) {
+	t.Parallel()
+	result := android.GroupFixturePreparers(
+		PrepareForTestWithJavaDefaultModules,
+	).RunTestWithBp(t, `
+		android_library_import {
+			name: "aar-import",
+			aars: ["aary.aar"],
+			static_libs: ["foo"],
+			exported_static_libs: ["foo"],
+		}
+		java_library {
+			name: "foo",
+			srcs: ["a.java"],
+			sdk_version: "current",
+		}
+	`)
+
+	aarImport := result.ModuleForTests(t, "aar-import", "android_common").Module()
+
+	info, ok := android.OtherModuleProvider(result.TestContext, aarImport, JavaInfoProvider)
+	if !ok {
+		t.Fatalf("expected JavaInfoProvider on aar-import")
+	}
+
+	exportedJars := info.ExportedLocalHeaderJars.ToList()
+	if len(exportedJars) != 1 || !strings.Contains(exportedJars[0].String(), "foo") {
+		t.Errorf("expected 1 exported jar containing \"foo\", but got %v", exportedJars)
+	}
 }

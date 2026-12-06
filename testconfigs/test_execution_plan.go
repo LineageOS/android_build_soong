@@ -35,10 +35,10 @@ type TestExecutionPlan struct {
 // @auto-generate: gob
 type TestExecutionPlanProperties struct {
 	// List of tests that should be kicked off.
-	Tests []ModuleProperties
+	Tests []ModuleProperties `json:"tests,omitempty"`
 
 	// List of arguments to be utilized for this execution plan.
-	Args []string
+	Args []string `json:"args,omitempty"`
 
 	// The metadata values associated the test execution plan.
 	TestExecutionPlanMetadataProperties
@@ -47,7 +47,7 @@ type TestExecutionPlanProperties struct {
 // @auto-generate: gob
 type TestExecutionPlanMetadataProperties struct {
 	// List of source code files that is noted for test coverage.
-	Code_under_test []string
+	Code_under_test []string `json:"code_under_test,omitempty"`
 }
 
 func (metadata *TestExecutionPlanMetadataProperties) IsEmpty() bool {
@@ -57,16 +57,16 @@ func (metadata *TestExecutionPlanMetadataProperties) IsEmpty() bool {
 // @auto-generate: gob
 type ModuleProperties struct {
 	// Name of the module under testing.
-	Module string
+	Module string `json:"module,omitempty"`
 
 	// List of the subsets within the module that should be tested.
-	Include []string
+	Include []string `json:"include,omitempty"`
 
 	// List of the subsets within the module that should not be tested.
-	Exclude []string
+	Exclude []string `json:"exclude,omitempty"`
 
 	// List of arguments specific to this module under testing.
-	Module_args []string
+	Module_args []string `json:"module_args,omitempty"`
 }
 
 func (plan *TestExecutionPlanProperties) Validate(ctx android.ModuleContext) {
@@ -116,7 +116,7 @@ func (plan *TestExecutionPlanProperties) IsEmpty() bool {
 // @auto-generate: gob
 type TestExecutionPlanInlinable struct {
 	TestExecutionPlanProperties
-	Name string
+	Name string `json:"name,omitempty"`
 }
 
 var TestExecutionPlanProvider = blueprint.NewProvider[TestExecutionPlanProperties]()

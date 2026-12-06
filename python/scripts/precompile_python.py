@@ -14,6 +14,7 @@
 # limitations under the License.
 
 import argparse
+import io
 import py_compile
 import os
 import sys
@@ -21,6 +22,7 @@ import shutil
 import tempfile
 import zipfile
 
+from contextlib import redirect_stdout, redirect_stderr
 
 def process_one_file(name, infile, outzip):
     # Create a ZipInfo instance with a fixed date to ensure a deterministic output.
@@ -55,6 +57,7 @@ def process_one_file(name, infile, outzip):
 
 def main():
     parser = argparse.ArgumentParser()
+    parser.add_argument('--warn', action='store_true', help='Normally, any output from the python compiler will be treated as an error. Passing --warn will downgrade it to a warning.')
     parser.add_argument('src_zip')
     parser.add_argument('dst_zip')
     args = parser.parse_args()
@@ -65,7 +68,18 @@ def main():
             for name in inzip.namelist():
                 with inzip.open(name, mode='r') as inzipf:
                     try:
-                        process_one_file(name, inzipf, outzip)
+                        # py_compile prints warnings to stdout, and doesn't have any
+                        # other way to report them. Treat prints to stdout as errors
+                        # to implement warnings as errors
+                        output = io.StringIO()
+                        with redirect_stdout(output), redirect_stderr(output):
+                            process_one_file(name, inzipf, outzip)
+                        output = output.getvalue()
+                        if output:
+                            if args.warn:
+                                print(output, file=sys.stderr, end='')
+                            else:
+                                errors.append(output)
                     except py_compile.PyCompileError as e:
                         errors.append(e)
 

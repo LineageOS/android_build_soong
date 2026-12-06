@@ -29,7 +29,9 @@ var archVariants = map[ArchType][]string{
 		"armv8-7a",
 		"armv9-a",
 		"armv9-2a",
+		"armv9-2a-sme2-nosve-sme",
 		"armv9-3a",
+		"armv9-3a-nomops",
 		"armv9-4a",
 	},
 	X86: {
@@ -112,6 +114,7 @@ var cpuVariants = map[ArchType][]string{
 		"exynos-m1",
 		"exynos-m2",
 		"oryon",
+		"c1-pro",
 	},
 	X86:    {},
 	X86_64: {},
@@ -126,6 +129,7 @@ var archFeatures = map[ArchType][]string{
 	Arm64: {
 		"branchprot",
 		"dotprod",
+		"nomops",
 	},
 	X86: {
 		"ssse3",
@@ -180,6 +184,10 @@ var androidArchFeatureMap = map[ArchType]map[string][]string{
 			"dotprod",
 		},
 		"armv9-2a": {
+			"branchprot",
+			"dotprod",
+		},
+		"armv9-2a-sme2-nosve-sme": {
 			"branchprot",
 			"dotprod",
 		},

@@ -64,6 +64,10 @@ type ImageInterface interface {
 	// recovery partition).
 	RecoveryVariantNeeded(ctx ImageInterfaceContext) bool
 
+	// OtaRecoveryRamdiskVariantNeeded should return true if the module needs a ota_recovery variant (installed on the
+	// ota_recovery partition).
+	OtaRecoveryRamdiskVariantNeeded(ctx ImageInterfaceContext) bool
+
 	// ExtraImageVariations should return a list of the additional variations needed for the module.  After the
 	// variants are created the SetImageVariation method will be called on each newly created variant with the
 	// its variation.
@@ -90,6 +94,12 @@ const (
 
 	// RecoveryVariation means a module to be installed to recovery image.
 	RecoveryVariation string = "recovery"
+
+	// OtaRecoveryRamdiskVariation means a module to be installed to ota_recovery image.
+	OtaRecoveryRamdiskVariation string = "ota_recovery_ramdisk"
+
+	// OtaRecoveryDlkmVariation means a module to be installed to ota_recovery_dlkm image.
+	OtaRecoveryDlkmVariation string = "ota_recovery_dlkm"
 
 	// RamdiskVariation means a module to be installed to ramdisk image.
 	RamdiskVariation string = "ramdisk"
@@ -183,6 +193,10 @@ func getImageVariations(ctx ImageInterfaceContext) []string {
 		variations = append(variations, RecoveryVariation)
 	}
 
+	if m.OtaRecoveryRamdiskVariantNeeded(ctx) {
+		variations = append(variations, OtaRecoveryRamdiskVariation)
+	}
+
 	extraVariations := m.ExtraImageVariations(ctx)
 	variations = append(variations, extraVariations...)
 
@@ -194,15 +208,6 @@ func getImageVariations(ctx ImageInterfaceContext) []string {
 }
 
 func (imageTransitionMutator) splitAll(ctx BaseModuleContext) bool {
-	if p := GetEmbeddedPrebuilt(ctx.Module()); p != nil {
-		return true
-	}
-	// Hack for source with prebuilts.
-	// image mutator runs before some of the prebuilt mutators, so use
-	// naming convention for now.
-	if ctx.OtherModuleExists("prebuilt_" + ctx.Module().Name()) {
-		return true
-	}
 	if ctx.Module().SplitAllImageVariants() {
 		return true
 	}
@@ -249,6 +254,10 @@ func (imageTransitionMutator) OutgoingTransition(ctx OutgoingTransitionContext, 
 			return VendorRamdiskVariation
 		} else if partition.PartitionType() == DebugRamdiskVariation {
 			return DebugRamdiskVariation
+		} else if partition.PartitionType() == OtaRecoveryRamdiskVariation {
+			return OtaRecoveryRamdiskVariation
+		} else if partition.PartitionType() == OtaRecoveryDlkmVariation {
+			return OtaRecoveryDlkmVariation
 		} else {
 			return CoreVariation // default "" variation
 		}
@@ -281,11 +290,9 @@ func (imageTransitionMutator) IncomingTransition(ctx IncomingTransitionContext, 
 		// other image variations, and for core modules to depend on vendor modules if they set vendor: true
 		// and so only have a single vendor variation.  These existing violations will be cleaned up incrementally,
 		// and the fallback conditions tightened to prevent backsliding.
-		if ctx.Config().GetBuildFlagBool("RELEASE_SOONG_FIX_IMAGE_VARIANT_FALLBACK") {
-			// Disable the fallback from vendor to the core variation.
-			if incomingVariation == "vendor" && variations[0] == CoreVariation {
-				return incomingVariation
-			}
+		// Disable the fallback from vendor variation.
+		if incomingVariation == "vendor" {
+			return incomingVariation
 		}
 		return variations[0]
 	}

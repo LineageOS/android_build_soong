@@ -65,6 +65,13 @@ type BaseModuleContext interface {
 	// would add a dependency on with the same arguments.
 	OtherModuleDependencyVariantExists(variations []blueprint.Variation, name string) bool
 
+	// OtherModuleDependencyExactVariantExists returns true if a module with the
+	// specified name and variant exists. The variant must match the given
+	// variations. It must also match all the non-local variations of the current
+	// module. It works similar to OtherModuleDependencyVariantExists but doesn't
+	// apply transitions when finding the variant.
+	OtherModuleDependencyExactVariantExists(variations []blueprint.Variation, name string) bool
+
 	// OtherModuleFarDependencyVariantExists returns true if a module with the
 	// specified name and variant exists. The variant must match the given
 	// variations, but not the non-local variations of the current module. In
@@ -246,6 +253,10 @@ func (b *baseModuleContext) OtherModuleSubDir(m ModuleOrProxy) string {
 func (b *baseModuleContext) OtherModuleExists(name string) bool { return b.bp.OtherModuleExists(name) }
 func (b *baseModuleContext) OtherModuleDependencyVariantExists(variations []blueprint.Variation, name string) bool {
 	return b.bp.OtherModuleDependencyVariantExists(variations, name)
+}
+
+func (b *baseModuleContext) OtherModuleDependencyExactVariantExists(variations []blueprint.Variation, name string) bool {
+	return b.bp.OtherModuleDependencyExactVariantExists(variations, name)
 }
 func (b *baseModuleContext) OtherModuleFarDependencyVariantExists(variations []blueprint.Variation, name string) bool {
 	return b.bp.OtherModuleFarDependencyVariantExists(variations, name)

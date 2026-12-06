@@ -16,17 +16,14 @@ package build
 
 import (
 	"fmt"
-	"io/ioutil"
 	"os"
 	"path/filepath"
 	"runtime"
 	"strings"
 	"testing"
-
-	"android/soong/ui/logger"
 )
 
-func TestDumpRBEMetrics(t *testing.T) {
+func TestReproxyMetrics(t *testing.T) {
 	// RBE is only supported on linux.
 	if runtime.GOOS != "linux" {
 		t.Skip("RBE is only supported on linux")
@@ -54,11 +51,11 @@ func TestDumpRBEMetrics(t *testing.T) {
 			tmpDir := t.TempDir()
 
 			rbeBootstrapCmd := filepath.Join(tmpDir, bootstrapCmd)
-			if err := ioutil.WriteFile(rbeBootstrapCmd, []byte(rbeBootstrapProgram), 0755); err != nil {
+			if err := os.WriteFile(rbeBootstrapCmd, []byte(rbeBootstrapProgram), 0755); err != nil {
 				t.Fatalf("failed to create a fake bootstrap command file %s: %v", rbeBootstrapCmd, err)
 			}
 
-			env := Environment(tt.env)
+			env := Environment{environ: tt.env}
 			env.Set("OUT_DIR", tmpDir)
 			env.Set("RBE_DIR", tmpDir)
 			env.Set("RBE_output_dir", tmpDir)
@@ -68,7 +65,15 @@ func TestDumpRBEMetrics(t *testing.T) {
 			}}
 
 			rbeMetricsFilename := filepath.Join(tmpDir, rbeMetricsPBFilename)
-			DumpRBEMetrics(ctx, config, rbeMetricsFilename)
+			if config.StartReproxy() {
+				d := startReproxy(ctx, config)
+				if err := d.ensureRunning(config); err != nil {
+					t.Fatalf("failed to start reproxy: %v", err)
+				}
+				if err := <-d.stop(); err != nil {
+					t.Fatalf("failed to stop reproxy: %v", err)
+				}
+			}
 
 			// Validate that the rbe metrics file exists if RBE is enabled.
 			if _, err := os.Stat(rbeMetricsFilename); err == nil {
@@ -86,7 +91,7 @@ func TestDumpRBEMetrics(t *testing.T) {
 	}
 }
 
-func TestDumpRBEMetricsErrors(t *testing.T) {
+func TestReproxyShutdownErrors(t *testing.T) {
 	// RBE is only supported on linux.
 	if runtime.GOOS != "linux" {
 		t.Skip("RBE is only supported on linux")
@@ -97,24 +102,17 @@ func TestDumpRBEMetricsErrors(t *testing.T) {
 		bootstrapProgram string
 		expectedErr      string
 	}{{
-		description:      "stopRBE failed",
-		bootstrapProgram: "#!/bin/bash\nexit 1\n",
+		description:      "reproxy shutdown failed",
+		bootstrapProgram: "#!/bin/bash\nif [ \"$1\" = \"-shutdown\" ]; then exit 1; fi\n",
 		expectedErr:      "shutdown failed",
 	}}
 
 	for _, tt := range tests {
 		t.Run(tt.description, func(t *testing.T) {
-			defer logger.Recover(func(err error) {
-				got := err.Error()
-				if !strings.Contains(got, tt.expectedErr) {
-					t.Errorf("got %q, want %q to be contained in error", got, tt.expectedErr)
-				}
-			})
-
 			tmpDir := t.TempDir()
 
 			rbeBootstrapCmd := filepath.Join(tmpDir, bootstrapCmd)
-			if err := ioutil.WriteFile(rbeBootstrapCmd, []byte(tt.bootstrapProgram), 0755); err != nil {
+			if err := os.WriteFile(rbeBootstrapCmd, []byte(tt.bootstrapProgram), 0755); err != nil {
 				t.Fatalf("failed to create a fake bootstrap command file %s: %v", rbeBootstrapCmd, err)
 			}
 
@@ -127,11 +125,19 @@ func TestDumpRBEMetricsErrors(t *testing.T) {
 				environ: env,
 			}}
 
-			rbeMetricsFilename := filepath.Join(tmpDir, rbeMetricsPBFilename)
-			DumpRBEMetrics(ctx, config, rbeMetricsFilename)
-			t.Errorf("got nil, expecting %q as a failure", tt.expectedErr)
+			d := startReproxy(ctx, config)
+			if err := d.ensureRunning(config); err != nil {
+				t.Fatalf("unexpected start error: %v", err)
+			}
+			err := <-d.stop()
+			if err == nil {
+				t.Fatalf("expected error containing %q, got nil", tt.expectedErr)
+			}
+			if !strings.Contains(err.Error(), tt.expectedErr) {
+				t.Errorf("got %q, want %q to be contained in error", err.Error(), tt.expectedErr)
+			}
 		})
 	}
 }
 
-var rbeBootstrapProgram = fmt.Sprintf("#!/bin/bash\necho 1 > $RBE_output_dir/%s\n", rbeMetricsPBFilename)
+var rbeBootstrapProgram = fmt.Sprintf("#!/bin/bash\nif [ \"$1\" = \"-shutdown\" ]; then echo 1 > $RBE_output_dir/%s; fi\n", rbeMetricsPBFilename)

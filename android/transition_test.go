@@ -14,10 +14,14 @@
 
 package android
 
-import "testing"
+import (
+	"github.com/google/blueprint"
+	"testing"
+)
 
 type testTransitionMutator struct {
 	split              func(ctx BaseModuleContext) []string
+	splitOnDemand      func(ctx BaseModuleContext) []string
 	outgoingTransition func(ctx OutgoingTransitionContext, sourceVariation string) string
 	incomingTransition func(ctx IncomingTransitionContext, incomingVariation string) string
 	mutate             func(ctx BottomUpMutatorContext, variation string)
@@ -31,6 +35,9 @@ func (t *testTransitionMutator) Split(ctx BaseModuleContext) []string {
 }
 
 func (t *testTransitionMutator) SplitOnDemand(ctx BaseModuleContext) []string {
+	if t.splitOnDemand != nil {
+		return t.splitOnDemand(ctx)
+	}
 	return nil
 }
 
@@ -162,5 +169,76 @@ func TestTransitionMutatorInFinalDeps(t *testing.T) {
 		FixtureWithRootAndroidBp(`test {name: "foo"}`),
 	).
 		ExtendWithErrorHandler(FixtureExpectsOneErrorPattern("not allowed in FinalDepsMutators")).
+		RunTest(t)
+}
+
+type testInfo struct {
+	ownerModule string
+}
+
+var testProvider = blueprint.NewMutatorProvider[testInfo]("set_provider")
+
+// This test checks that `bar` does not use information from its deps `baz`
+// to determine its variant selection for its reverse dep `foo`.
+func TestNoAccessToDepsForVariantResolution(t *testing.T) {
+	GroupFixturePreparers(
+		FixtureRegisterWithContext(func(ctx RegistrationContext) {
+			ctx.PostDepsMutators(func(ctx RegisterMutatorsContext) {
+				ctx.BottomUp("deps_mutator_1", func(ctx BottomUpMutatorContext) {
+					if ctx.ModuleName() == "bar" {
+						ctx.AddDependency(ctx.Module(), nil, "baz")
+					}
+				})
+				ctx.BottomUp("set_provider", func(ctx BottomUpMutatorContext) {
+					SetProvider(ctx, testProvider, testInfo{
+						ownerModule: ctx.ModuleName(),
+					})
+				})
+				ctx.BottomUp("mutate_using_deps", func(ctx BottomUpMutatorContext) {
+					ctx.VisitDirectDepsProxy(func(child ModuleProxy) {
+						provider, _ := OtherModuleProvider(ctx, child, testProvider)
+						parent, _ := ctx.Module().(*mutatorTestModule)
+						parent.mutatedProp = provider.ownerModule
+					})
+				})
+				ctx.Transition("transition", &testTransitionMutator{
+					split: func(ctx BaseModuleContext) []string {
+						return []string{"1", "2"}
+					},
+					splitOnDemand: func(ctx BaseModuleContext) []string {
+						return []string{"3"}
+					},
+					incomingTransition: func(ctx IncomingTransitionContext, incomingVariation string) string {
+						m, _ := ctx.Module().(*mutatorTestModule)
+						if m.mutatedProp != "" {
+							return "2"
+						} else {
+							return "1"
+						}
+						return incomingVariation
+					},
+				})
+				ctx.BottomUp("deps_mutator_2", func(ctx BottomUpMutatorContext) {
+					if ctx.ModuleName() == "foo" {
+						ctx.AddDependency(ctx.Module(), nil, "bar")
+					}
+				})
+			})
+
+			ctx.RegisterModuleType("test", mutatorTestModuleFactory)
+		}),
+		FixtureWithRootAndroidBp(`
+test {
+    name: "foo",
+}
+test {
+    name: "bar",
+}
+test {
+    name: "baz",
+}
+`),
+	).
+		ExtendWithErrorHandler(FixtureExpectsOneErrorPattern("Detected usage of direct dependency providers in determining variant of module")).
 		RunTest(t)
 }

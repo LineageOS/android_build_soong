@@ -340,12 +340,13 @@ func (c *Cmd) wrapSandbox() {
 		sandboxArgs = append(sandboxArgs, "-B", c.distDirArg())
 	}
 
-	if c.Sandbox.AllowBuildBrokenUsesNetwork {
-		if c.config.BuildBrokenUsesNetwork() {
-			c.ctx.Printf("AllowBuildBrokenUsesNetwork: %v", c.Sandbox.AllowBuildBrokenUsesNetwork)
-			c.ctx.Printf("BuildBrokenUsesNetwork: %v", c.config.BuildBrokenUsesNetwork())
-			sandboxArgs = append(sandboxArgs, "-N")
-		}
+	if c.config.Environment().IsEnvTrue("SOONG_SISO_NETWORK") && c.config.NinjaCommand() == NINJA_SISO {
+		// We are delegating control of the networking jail to Siso.
+		sandboxArgs = append(sandboxArgs, "-N")
+	} else if c.Sandbox.AllowBuildBrokenUsesNetwork && c.config.BuildBrokenUsesNetwork() {
+		c.ctx.Printf("AllowBuildBrokenUsesNetwork: %v", c.Sandbox.AllowBuildBrokenUsesNetwork)
+		c.ctx.Printf("BuildBrokenUsesNetwork: %v", c.config.BuildBrokenUsesNetwork())
+		sandboxArgs = append(sandboxArgs, "-N")
 	} else if dlv, _ := c.config.Environment().Get("SOONG_DELVE"); dlv != "" {
 		// The debugger is enabled and soong_build will pause until a remote delve process connects, allow
 		// network connections.
@@ -365,7 +366,7 @@ func (c *Cmd) wrapSandbox() {
 	c.Args = append(sandboxArgs, c.Args[1:]...)
 	c.Path = nsjailPath
 
-	env := Environment(c.Env)
+	env := Environment{environ: c.Env}
 	if _, hasUser := env.Get("USER"); hasUser {
 		env.Set("USER", "nobody")
 	}

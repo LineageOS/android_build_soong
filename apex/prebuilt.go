@@ -135,14 +135,17 @@ type PrebuiltCommonProperties struct {
 	Overrides []string
 
 	// List of bootclasspath fragments inside this prebuilt APEX bundle and for which this APEX
-	// bundle will create an APEX variant.
+	// bundle will create an APEX variant. Fragments need to exist only when the prebuilt is active.
 	Exported_bootclasspath_fragments proptools.Configurable[[]string]
 
 	// List of systemserverclasspath fragments inside this prebuilt APEX bundle and for which this
-	// APEX bundle will create an APEX variant.
+	// APEX bundle will create an APEX variant. Fragments need to exist only when the prebuilt is
+	// active.
 	Exported_systemserverclasspath_fragments proptools.Configurable[[]string]
 
-	// Path to the .prebuilt_info file of the prebuilt apex.
+	// Path to the .prebuilt_info file of the prebuilt apex. The file needs to exist only when the
+	// prebuilt is active.
+	//
 	// In case of mainline modules, the .prebuilt_info file contains the build_id that was used to
 	// generate the prebuilt.
 	Prebuilt_info *string `android:"path"`
@@ -216,6 +219,18 @@ func (p *prebuiltCommon) initApexFilesForAndroidMk(ctx android.ModuleContext) {
 
 func (p *prebuiltCommon) DepsMutator(ctx android.BottomUpMutatorContext) {
 	p.Dexpreopter.DepsMutator(ctx)
+	ctx.AddHostToolDependencies(
+		"deapexer",
+		"debugfs",
+		"dep_fixer",
+		"fsck.erofs",
+		"htmlnotice",
+		"sbox",
+		"soong_zip",
+		"textnotice",
+		"xmlnotice",
+		"zipsync",
+	)
 }
 
 // If this prebuilt has system server jar, create the rules to dexpreopt it and install it alongside the prebuilt apex
@@ -233,13 +248,20 @@ func (p *prebuiltCommon) dexpreoptSystemServerJars(ctx android.ModuleContext, di
 	dc := dexpreopt.GetGlobalConfig(ctx)
 	systemServerJarList := dc.AllApexSystemServerJars(ctx)
 
+	var allSymbols android.RuleBuilderInstalls
 	for i := 0; i < systemServerJarList.Len(); i++ {
 		sscpApex := systemServerJarList.Apex(i)
 		sscpJar := systemServerJarList.Jar(i)
 		if apexName != sscpApex {
 			continue
 		}
-		p.Dexpreopter.DexpreoptPrebuiltApexSystemServerJars(ctx, sscpJar, di)
+		symbols := p.Dexpreopter.DexpreoptPrebuiltApexSystemServerJars(ctx, sscpJar, di)
+		allSymbols = append(allSymbols, symbols...)
+	}
+	if len(allSymbols) > 0 {
+		android.SetProvider(ctx, java.LegacyDexoptSymbolsProvider, java.LegacyDexoptSymbolsInfo{
+			Installs: allSymbols,
+		})
 	}
 }
 
@@ -322,13 +344,21 @@ func (p *prebuiltCommon) prebuiltApexContentsDeps(ctx android.BottomUpMutatorCon
 
 	for _, dep := range p.prebuiltCommonProperties.Exported_bootclasspath_fragments.GetOrDefault(ctx, nil) {
 		prebuiltDep := android.PrebuiltNameFromSource(dep)
-		ctx.AddDependency(module, exportedBootclasspathFragmentTag, prebuiltDep)
-		ctx.AddDependency(module, fragmentInApexTag, prebuiltDep)
+		// The following dependencies are not optional when prebuilts are in use, but allow them to not
+		// exist when building from source. We'll check them later with validatePrebuiltModuleDeps if it
+		// turns out prebuilts are active.
+		if ctx.OtherModuleExists(prebuiltDep) {
+			ctx.AddDependency(module, exportedBootclasspathFragmentTag, prebuiltDep)
+			ctx.AddDependency(module, fragmentInApexTag, prebuiltDep)
+		}
 	}
 
 	for _, dep := range p.prebuiltCommonProperties.Exported_systemserverclasspath_fragments.GetOrDefault(ctx, nil) {
 		prebuiltDep := android.PrebuiltNameFromSource(dep)
-		ctx.AddDependency(module, exportedSystemserverclasspathFragmentTag, prebuiltDep)
+		// Another dependency that is optional only when building from source.
+		if ctx.OtherModuleExists(prebuiltDep) {
+			ctx.AddDependency(module, exportedSystemserverclasspathFragmentTag, prebuiltDep)
+		}
 	}
 }
 
@@ -386,7 +416,8 @@ type Prebuilt struct {
 }
 
 type ApexFileProperties struct {
-	// the path to the prebuilt .apex file to import.
+	// The path to the prebuilt .apex file to import. The file needs to exist only when the prebuilt
+	// is active.
 	//
 	// This cannot be marked as `android:"arch_variant"` because the `prebuilt_apex` is only mutated
 	// for android_common. That is so that it will have the same arch variant as, and so be compatible
@@ -650,6 +681,34 @@ func (p *prebuiltCommon) providePrebuiltInfo(ctx android.ModuleContext) {
 	android.SetProvider(ctx, android.PrebuiltJsonInfoProvider, info)
 }
 
+// Validate that the dependencies we may have skipped in prebuiltApexContentsDeps actually are
+// present. Only to be called if prebuilts are active (p.Prebuilt().UsePrebuilt() returns true).
+func (p *prebuiltCommon) validatePrebuiltModuleDeps(ctx android.ModuleContext) {
+	validate := func(deps []string, expectedTag blueprint.DependencyTag) {
+		for _, dep := range deps {
+			prebuiltDep := android.PrebuiltNameFromSource(dep)
+			depMod := ctx.GetDirectDepProxyWithTag(prebuiltDep, expectedTag)
+
+			if depMod.IsNil() {
+				// Unlike in prebuiltApexContentsDeps, the prebuilt_rename mutator has run and may have
+				// renamed the module to drop the "prebuilt_" prefix, so we need to check without too.
+				depMod = ctx.GetDirectDepProxyWithTag(dep, expectedTag)
+			}
+
+			if depMod.IsNil() {
+				if ctx.Config().AllowMissingDependencies() {
+					ctx.AddMissingDependencies([]string{prebuiltDep})
+				} else {
+					ctx.ModuleErrorf("Missing dependency %q of %q when prebuilts are in use", dep, p.Name())
+				}
+			}
+		}
+	}
+
+	validate(p.prebuiltCommonProperties.Exported_bootclasspath_fragments.GetOrDefault(ctx, nil), exportedBootclasspathFragmentTag)
+	validate(p.prebuiltCommonProperties.Exported_systemserverclasspath_fragments.GetOrDefault(ctx, nil), exportedSystemserverclasspathFragmentTag)
+}
+
 // Uses an object provided by its deps to validate that the contents of bcpf have been added to the global
 // PRODUCT_APEX_BOOT_JARS
 // This validation will only run on the apex which is active for this product/release_config
@@ -662,6 +721,14 @@ func validateApexClasspathFragments(ctx android.ModuleContext) {
 }
 
 func (p *Prebuilt) GenerateAndroidBuildActions(ctx android.ModuleContext) {
+	if !p.Prebuilt().UsePrebuilt() {
+		p.HideFromMake()
+		p.SkipInstall()
+		return
+	}
+
+	p.validatePrebuiltModuleDeps(ctx)
+
 	// Validate contents of classpath fragments
 	if !p.IsHideFromMake() {
 		validateApexClasspathFragments(ctx)
@@ -722,6 +789,10 @@ func (p *Prebuilt) GenerateAndroidBuildActions(ctx android.ModuleContext) {
 	ctx.SetOutputFiles(android.Paths{p.outputApex}, "")
 
 	android.SetProvider(ctx, filesystem.ApexKeyPathInfoProvider, filesystem.ApexKeyPathInfo{p.apexKeysPath})
+
+	android.SetProvider(ctx, android.PrebuiltSourceInfoProvider, android.PrebuiltSourceInfo{
+		Srcs: android.Paths{p.inputApex},
+	})
 
 	ctx.ComplianceMetadataInfo().SetPrebuiltSrc(ctx, prebuiltApex)
 }
@@ -829,7 +900,8 @@ type ApexSet struct {
 }
 
 type ApexExtractorProperties struct {
-	// the .apks file path that contains prebuilt apex files to be extracted.
+	// the .apks file path that contains prebuilt apex files to be extracted. The file needs to exist
+	// only when the prebuilt is active.
 	Set *string `android:"path"`
 
 	Sanitized struct {
@@ -886,7 +958,8 @@ func (a *ApexSet) HasSanitizedSource(sanitizer string) bool {
 
 var _ android.SanitizedPrebuilt = (*ApexSet)(nil)
 
-// prebuilt_apex imports an `.apex` file into the build graph as if it was built with apex.
+// apex_set extracts and imports an APEX from an `.apks` file (APEX set) into the build graph as if
+// it was built with apex.
 func apexSetFactory() android.Module {
 	module := &ApexSet{}
 	module.AddProperties(&module.properties)
@@ -925,6 +998,14 @@ func (a *ApexSet) ApexTransitionMutatorMutate(ctx android.BottomUpMutatorContext
 }
 
 func (a *ApexSet) GenerateAndroidBuildActions(ctx android.ModuleContext) {
+	if !a.Prebuilt().UsePrebuilt() {
+		a.HideFromMake()
+		a.SkipInstall()
+		return
+	}
+
+	a.validatePrebuiltModuleDeps(ctx)
+
 	// Validate contents of classpath fragments
 	if !a.IsHideFromMake() {
 		validateApexClasspathFragments(ctx)

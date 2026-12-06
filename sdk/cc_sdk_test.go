@@ -31,6 +31,7 @@ var ccTestFs = android.MockFS{
 	"libfoo.so":                       nil,
 	"aidl/foo/bar/Test.aidl":          nil,
 	"some/where/stubslib.map.txt":     nil,
+	"build/soong/cc/config/integer_overflow_blocklist.txt": nil,
 }
 
 // Adds a native bridge target to the configured list of targets.

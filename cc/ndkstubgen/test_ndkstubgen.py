@@ -177,7 +177,7 @@ class ArtlessDenylistGeneratorTest(unittest.TestCase):
                                                         version_file,
                                                         blocked_symbol_list_file,
                                                         self.filter,
-                                                        'libfoo.map.txt')
+                                                        'libfoo')
 
         versions = [
             symbolfile.Version('VERSION_1', None, Tags(), [
@@ -208,7 +208,7 @@ class ArtlessDenylistGeneratorTest(unittest.TestCase):
         self.assertEqual(expected_src, src_file.getvalue())
 
         expected_blocked = textwrap.dedent("""\
-            # libfoo.map.txt
+            # libfoo
             foo
         """)
         self.assertEqual(expected_blocked, blocked_symbol_list_file.getvalue())
@@ -603,6 +603,51 @@ class IntegrationTest(unittest.TestCase):
                     foo;
                     bar;
                     baz;
+            };
+        """)
+        self.assertEqual(expected_version, version_file.getvalue())
+
+    def test_integration_with_llndk_deprecated(self) -> None:
+        # Test 3 cases for llndk-deprecated API level compared to target API level (35):
+        # 1. Deprecated in earlier version (34 < 35): Should be OMITTED from stub
+        # 2. Deprecated in same version (35 == 35): Should be OMITTED from stub
+        # 3. Deprecated in later version (36 > 35): Should be INCLUDED in stub
+        input_file = io.StringIO(textwrap.dedent("""\
+            LIBFOO {
+                global:
+                    sym_dep_earlier; # llndk-deprecated=34
+                    sym_dep_same;    # llndk-deprecated=35
+                    sym_dep_later;   # llndk-deprecated=36
+                    sym_active;      # llndk
+            };
+        """))
+        f = copy(self.filter)
+        f.llndk = True
+        f.api = 35
+        parser = symbolfile.SymbolFileParser(input_file, {}, f)
+        versions = parser.parse()
+
+        src_file = io.StringIO()
+        version_file = io.StringIO()
+        symbol_list_file = io.StringIO()
+
+        generator = ndkstubgen.Generator(src_file,
+                                         version_file, symbol_list_file, f)
+        generator.write(versions)
+
+        # Expected: sym_dep_earlier and sym_dep_same are omitted.
+        # sym_dep_later and sym_active are included.
+        expected_src = textwrap.dedent("""\
+            void sym_dep_later() {}
+            void sym_active() {}
+        """)
+        self.assertEqual(expected_src, src_file.getvalue())
+
+        expected_version = textwrap.dedent("""\
+            LIBFOO {
+                global:
+                    sym_dep_later;
+                    sym_active;
             };
         """)
         self.assertEqual(expected_version, version_file.getvalue())

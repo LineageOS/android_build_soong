@@ -37,6 +37,10 @@ func PrebuiltTzswFactory() android.Module {
 	return module
 }
 
+func (p *prebuiltTzsw) DepsMutator(ctx android.BottomUpMutatorContext) {
+	ctx.AddHostToolDependencies("sbox", "avbtool")
+}
+
 func (p *prebuiltTzsw) GenerateAndroidBuildActions(ctx android.ModuleContext) {
 	if p.properties.Src == nil {
 		ctx.PropertyErrorf("src", "Source cannot be empty")
@@ -52,12 +56,12 @@ func (p *prebuiltTzsw) GenerateAndroidBuildActions(ctx android.ModuleContext) {
 
 func (p *prebuiltTzsw) avbAddHash(ctx android.ModuleContext, src android.Path) android.Path {
 	vbmetaIntermediates := android.PathForModuleOut(ctx, "vbmeta")
-	builder := android.NewRuleBuilder(pctx, ctx).SandboxDisabled().Sbox(
+	builder := android.NewRuleBuilder(pctx, ctx).Sbox(
 		vbmetaIntermediates,
 		android.PathForModuleOut(ctx, "vbmeta.textproto"),
 	)
 	output := vbmetaIntermediates.Join(ctx, "tzsw_vbfooted.img")
-	builder.Command().Text("cp").Input(src).Output(output)
+	builder.Command().BuiltTool("cp").Input(src).Output(output)
 
 	cmd := builder.Command()
 	cmd.BuiltTool("avbtool").
@@ -65,7 +69,11 @@ func (p *prebuiltTzsw) avbAddHash(ctx android.ModuleContext, src android.Path) a
 		FlagWithOutput("--image ", output).
 		FlagWithArg("--partition_name ", "tzsw").
 		Textf(`--salt $(sha256sum "%s" "%s" | cut -d " " -f 1 | tr -d '\n')`, cmd.PathForInput(ctx.Config().BuildNumberFile(ctx)), cmd.PathForInput(ctx.Config().BuildDateFile(ctx))).
-		OrderOnly(ctx.Config().BuildNumberFile(ctx)).OrderOnly(ctx.Config().BuildDateFile(ctx))
+		OrderOnly(ctx.Config().BuildNumberFile(ctx)).OrderOnly(ctx.Config().BuildDateFile(ctx)).
+		ImplicitBuiltTool("sha256sum").
+		ImplicitBuiltTool("cut").
+		ImplicitBuiltTool("tr").
+		ImplicitBuiltTool("stat")
 
 	vbmetaPaddingSize := 64*1024 + 4096
 	cmd.Textf("--partition_size $(( %d + (( $(stat -c %%s %s) - 1) / 4096 + 1) * 4096 ))", vbmetaPaddingSize, cmd.PathForInput(src))

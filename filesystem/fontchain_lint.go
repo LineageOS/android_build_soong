@@ -28,17 +28,28 @@ func (a *androidDevice) fontchainLint(ctx android.ModuleContext) {
 	}
 
 	fsInfoMap := a.getFsInfos(ctx)
-	systemPartitionStagingDir, partitionOutput, ok := partitionStagingPath(ctx, fsInfoMap, "system")
+	info, ok := partitionStagingInfo(ctx, fsInfoMap, "system")
 	if !ok {
 		return
 	}
 
 	outputFile := android.PathForModuleOut(ctx, "fontchain_lint.timestamp")
 
-	rule := android.NewRuleBuilder(pctx, ctx).SandboxDisabled()
-	rule.Command().Text("rm -f").Output(outputFile)
-	rule.Command().BuiltTool("fontchain_linter").Text(systemPartitionStagingDir.String()).Text(checkEmoji).Input(android.PathForSource(ctx, "external/unicode")).Implicit(partitionOutput)
-	rule.Command().Text("touch").Output(outputFile)
+	rule := android.NewRuleBuilder(pctx, ctx)
+	rule.Command().BuiltTool("rm").Flag("-f").Output(outputFile)
+	cmd := rule.Command().BuiltTool("fontchain_linter").
+		Text(info.RebasedDir.String()).
+		Text(checkEmoji).
+		Input(android.PathForSource(ctx, "external/unicode"))
+	// We must depend on rootDir (the parent staging directory) instead of
+	// stagingDir (the rebased subdirectory). In Siso, a directory output
+	// owns its entire tree, so we cannot declare both the parent and the
+	// subdirectory as separate outputs in filesystem.go. Since other rules
+	// (like dexopt merger) require rootDir, filesystem.go only outputs
+	// rootDir, and we must match that dependency here. Mounting rootDir
+	// will automatically mount stagingDir inside the sandbox.
+	cmd.ImplicitDirectory(info.RootDir)
+	rule.Command().BuiltTool("touch").Output(outputFile)
 
 	rule.Build("running_fontchain_lint", "running fontchain lint")
 

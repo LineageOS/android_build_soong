@@ -15,6 +15,7 @@
 package java
 
 import (
+	"strings"
 	"testing"
 )
 
@@ -34,7 +35,7 @@ func TestNoPlugin(t *testing.T) {
 		t.Errorf("expected turbine to be enabled")
 	}
 
-	if javac.Args["processsorpath"] != "" {
+	if javac.Args["processorpath"] != "" {
 		t.Errorf("want empty processorpath, got %q", javac.Args["processorpath"])
 	}
 
@@ -68,18 +69,30 @@ func TestPlugin(t *testing.T) {
 		t.Errorf("expected turbine to be enabled")
 	}
 
+	turbineApt := ctx.ModuleForTests(t, "foo", "android_common").Description("turbine apt")
+
 	bar := ctx.ModuleForTests(t, "bar", buildOS+"_common").Rule("javac").Output.String()
 
-	if !inList(bar, javac.Implicits.Strings()) {
-		t.Errorf("foo implicits %v does not contain %q", javac.Implicits.Strings(), bar)
+	if !inList(bar, turbineApt.Implicits.Strings()) {
+		t.Errorf("foo implicits %v does not contain %q", turbineApt.Implicits.Strings(), bar)
 	}
 
-	if javac.Args["processorpath"] != "-processorpath "+bar {
-		t.Errorf("foo processorpath %q != '-processorpath %s'", javac.Args["processorpath"], bar)
+	expectedProcessorPath := "--processorpath " + bar
+	if !strings.Contains(turbineApt.Args["turbineFlags"], expectedProcessorPath) {
+		t.Errorf("expected turbine-apt processorpath %q, got %q", expectedProcessorPath, turbineApt.Args["turbineFlags"])
 	}
 
-	if javac.Args["processor"] != "-processor com.bar" {
-		t.Errorf("foo processor %q != '-processor com.bar'", javac.Args["processor"])
+	expectedProcessor := "--processors com.bar"
+	if !strings.Contains(turbineApt.Args["turbineFlags"], expectedProcessor) {
+		t.Errorf("expected turbine-apt processor %q, got %q", expectedProcessor, turbineApt.Args["turbineFlags"])
+	}
+
+	if javac.Args["processorpath"] != "" {
+		t.Errorf("want empty processorpath, got %q", javac.Args["processorpath"])
+	}
+
+	if javac.Args["processor"] != "-proc:none" {
+		t.Errorf("want '-proc:none' argument, got %q", javac.Args["processor"])
 	}
 }
 
@@ -105,21 +118,33 @@ func TestPluginGeneratesApi(t *testing.T) {
 	javac := ctx.ModuleForTests(t, "foo", "android_common").Rule("javac")
 	turbine := ctx.ModuleForTests(t, "foo", "android_common").MaybeRule("turbine")
 
-	if turbine.Rule != nil {
-		t.Errorf("expected turbine to be disabled")
+	if turbine.Rule == nil {
+		t.Errorf("expected turbine to be enabled")
 	}
+
+	turbineApt := ctx.ModuleForTests(t, "foo", "android_common").Description("turbine apt")
 
 	bar := ctx.ModuleForTests(t, "bar", buildOS+"_common").Rule("javac").Output.String()
 
-	if !inList(bar, javac.Implicits.Strings()) {
-		t.Errorf("foo implicits %v does not contain %q", javac.Implicits.Strings(), bar)
+	if !inList(bar, turbineApt.Implicits.Strings()) {
+		t.Errorf("foo implicits %v does not contain %q", turbineApt.Implicits.Strings(), bar)
 	}
 
-	if javac.Args["processorpath"] != "-processorpath "+bar {
-		t.Errorf("foo processorpath %q != '-processorpath %s'", javac.Args["processorpath"], bar)
+	expectedProcessorPath := "--processorpath " + bar
+	if !strings.Contains(turbineApt.Args["turbineFlags"], expectedProcessorPath) {
+		t.Errorf("expected turbine-apt processorpath %q, got %q", expectedProcessorPath, turbineApt.Args["turbineFlags"])
 	}
 
-	if javac.Args["processor"] != "-processor com.bar" {
-		t.Errorf("foo processor %q != '-processor com.bar'", javac.Args["processor"])
+	expectedProcessor := "--processors com.bar"
+	if !strings.Contains(turbineApt.Args["turbineFlags"], expectedProcessor) {
+		t.Errorf("expected turbine-apt processor %q, got %q", expectedProcessor, turbineApt.Args["turbineFlags"])
+	}
+
+	if javac.Args["processorpath"] != "" {
+		t.Errorf("want empty processorpath, got %q", javac.Args["processorpath"])
+	}
+
+	if javac.Args["processor"] != "-proc:none" {
+		t.Errorf("want '-proc:none' argument, got %q", javac.Args["processor"])
 	}
 }

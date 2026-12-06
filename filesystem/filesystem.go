@@ -16,9 +16,11 @@ package filesystem
 
 import (
 	"crypto/sha256"
+	"encoding/json"
 	"fmt"
 	"io"
 	"path/filepath"
+	"regexp"
 	"slices"
 	"sort"
 	"strconv"
@@ -26,6 +28,8 @@ import (
 
 	"android/soong/android"
 	"android/soong/cc"
+	"android/soong/dexpreopt"
+	"android/soong/fsverity"
 	"android/soong/java"
 	"android/soong/linkerconfig"
 
@@ -42,7 +46,6 @@ func init() {
 	registerBuildComponents(android.InitRegistrationContext)
 	registerMutators(android.InitRegistrationContext)
 	pctx.HostBinToolVariable("fileslist", "fileslist")
-	pctx.HostBinToolVariable("fs_config", "fs_config")
 	pctx.HostBinToolVariable("SoongZipCmd", "soong_zip")
 	pctx.HostBinToolVariable("check_radio_versions", "check_radio_versions")
 }
@@ -51,12 +54,22 @@ func registerBuildComponents(ctx android.RegistrationContext) {
 	ctx.RegisterModuleType("android_filesystem", FilesystemFactory)
 	ctx.RegisterModuleType("android_filesystem_defaults", filesystemDefaultsFactory)
 	ctx.RegisterModuleType("android_system_image", SystemImageFactory)
+	ctx.RegisterModuleType("android_filesystem_prebuilt", PrebuiltFilesystemFactory)
 	ctx.RegisterModuleType("avb_add_hash_footer", avbAddHashFooterFactory)
 	ctx.RegisterModuleType("avb_add_hash_footer_defaults", avbAddHashFooterDefaultsFactory)
 	ctx.RegisterModuleType("avb_gen_vbmeta_image", avbGenVbmetaImageFactory)
 	ctx.RegisterModuleType("avb_gen_vbmeta_image_defaults", avbGenVbmetaImageDefaultsFactory)
 	ctx.RegisterModuleType("bootimg", BootimgFactory)
 	ctx.RegisterModuleType("raw_binary", rawBinaryFactory)
+	ctx.RegisterModuleType("system_other_dex2oat", SystemOtherDex2oatImageFactory)
+	ctx.RegisterModuleType("android_filesystem_dexopt_merger", DexoptMergerFactory)
+	ctx.RegisterModuleType("android_system_other_image", SystemOtherImageFactory)
+	ctx.RegisterModuleType("ramdisk_16k_image", Ramdisk16kImgFactory)
+	ctx.RegisterModuleType("prebuilt_tzsw", PrebuiltTzswFactory)
+	ctx.RegisterModuleType("desktop_image", DesktopImageFactory)
+	ctx.RegisterModuleType("desktop_recovery_image", DesktopRecoveryImageFactory)
+	ctx.RegisterModuleType("desktop_insecure_recovery_image", DesktopInsecureRecoveryImageFactory)
+	ctx.RegisterModuleType("desktop_provision_image", DesktopProvisionImageFactory)
 }
 
 func registerMutators(ctx android.RegistrationContext) {
@@ -66,30 +79,23 @@ func registerMutators(ctx android.RegistrationContext) {
 }
 
 var (
+	textFileProcessor = pctx.HostTool("soong_text_file_processor")
+	fsConfig          = pctx.HostTool("fs_config")
+
 	// Remember to add referenced files to implicits!
 	textFileProcessorRule = pctx.AndroidStaticRule("text_file_processing", blueprint.RuleParams{
-		Command:         "build/soong/scripts/text_file_processor.py $in $out",
-		CommandDeps:     []string{"build/soong/scripts/text_file_processor.py"},
-		SandboxDisabled: true,
+		Command2: blueprint.NewCommand(textFileProcessor, " $in $out"),
 	})
 
-	// Remember to add the output image file as an implicit dependency!
-	installedFilesJsonRule = pctx.AndroidStaticRule("installed_files_json", blueprint.RuleParams{
-		Command:         `${fileslist} ${rootDir} > ${out}`,
-		CommandDeps:     []string{"${fileslist}"},
-		SandboxDisabled: true,
-	}, "rootDir")
-
-	installedFilesTxtRule = pctx.AndroidStaticRule("installed_files_txt", blueprint.RuleParams{
-		Command:         `build/make/tools/fileslist_util.py -c ${in} > ${out}`,
-		CommandDeps:     []string{"build/make/tools/fileslist_util.py"},
-		SandboxDisabled: true,
-	})
 	fsConfigRule = pctx.AndroidStaticRule("fs_config_rule", blueprint.RuleParams{
-		Command:         `(cd ${rootDir}; find . -type d | sed 's,$$,/,'; find . \! -type d) | cut -c 3- | sort | sed 's,^,${prefix},' | ${fs_config} -C -D ${rootDir} -R "${prefix}" > ${out}`,
-		CommandDeps:     []string{"${fs_config}"},
-		SandboxDisabled: true,
-	}, "rootDir", "prefix")
+		Command2: blueprint.NewCommand(
+			`CUR_DIR=$$(pwd); (cd ${rootDir}; $$CUR_DIR/`, android.Find, ` . -type d | $$CUR_DIR/`, android.Sed, ` 's,$$,/,'; $$CUR_DIR/`, android.Find, ` . \! -type d) | `,
+			android.Cut, ` -c 3- | `,
+			android.Sort, ` | `,
+			android.Sed, ` 's,^,${prefix},' | `,
+			fsConfig, ` -C -D ${productOut} -R "${prefix}" > ${out}`,
+		),
+	}, "rootDir", "prefix", "productOut")
 	zipFiles = pctx.AndroidStaticRule("SnapshotZipFiles", blueprint.RuleParams{
 		Command:         `${SoongZipCmd}  -r $out.rsp -o $out`,
 		CommandDeps:     []string{"${SoongZipCmd}"},
@@ -122,12 +128,15 @@ type filesystem struct {
 
 	selinuxFc android.Path
 	avbKey    android.Path
+	rootDir   android.WritableDirectoryPath
 
-	overriddenModulesPackagingSpecs map[string]depset.DepSet[android.PackagingSpec]
+	microdroidVendorRootDigest android.Path
+
+	erofsCompressHints android.Path
 }
 
 type filesystemBuilder interface {
-	BuildLinkerConfigFile(ctx android.ModuleContext, builder *android.RuleBuilder, rebasedDir android.OutputPath, fullInstallPaths *[]FullInstallPathInfo, platformGeneratedFiles *[]string)
+	BuildLinkerConfigFile(ctx android.ModuleContext, builder *android.RuleBuilder, rebasedDir android.WritableDirectoryPath, fullInstallPaths *[]FullInstallPathInfo, platformGeneratedFiles *[]string)
 	// Function that filters PackagingSpec in PackagingBase.GatherPackagingSpecs()
 	FilterPackagingSpec(spec android.PackagingSpec) bool
 	// Function that modifies PackagingSpec in PackagingBase.GatherPackagingSpecs() to customize.
@@ -138,10 +147,6 @@ type filesystemBuilder interface {
 	// Function to check if the filesystem should not use `vintf_fragments` property,
 	// but use `vintf_fragment` module type instead
 	ShouldUseVintfFragmentModuleOnly() bool
-
-	// Function to filter overridden modules' transtive packaging specs DepSet in
-	// PackagingBase.GatherPackagingSpecs()
-	FilterOverriddenModulesTransitivePackagingSpecs(depset.DepSet[android.PackagingSpec]) depset.DepSet[android.PackagingSpec]
 }
 
 var _ filesystemBuilder = (*filesystem)(nil)
@@ -189,6 +194,10 @@ type FilesystemProperties struct {
 	// Name of the partition stored in vbmeta desc. Defaults to the name of this module.
 	Partition_name *string
 
+	// File containing the root digest of the microdroid vendor image, added
+	// as an AVB property if set. Only available for vendor.img.
+	Microdroid_vendor_root_digest *string
+
 	// Type of the filesystem. Currently, ext4, erofs, cpio, and compressed_cpio are supported. Default
 	// is ext4.
 	Type proptools.Configurable[string]
@@ -196,6 +205,9 @@ type FilesystemProperties struct {
 	// Identifies which partition this is for //visibility:any_system_image (and others) visibility
 	// checks, and will be used in the future for API surface checks.
 	Partition_type *string
+
+	// The source_group module that defines the allowed projects for this filesystem.
+	Source_group *string
 
 	// file_contexts file to make image. Currently, only ext4 is supported. These file contexts
 	// will be compiled with sefcontext_compile
@@ -241,7 +253,7 @@ type FilesystemProperties struct {
 	// Install aconfig_flags.pb file for the modules installed in this partition.
 	Gen_aconfig_flags_pb *bool
 
-	Fsverity fsverityProperties
+	Fsverity fsverity.FsverityProperties
 
 	// If this property is set to true, the filesystem will call ctx.UncheckedModule(), causing
 	// it to not be built on checkbuilds. Used for the automatic migration from make to soong
@@ -301,12 +313,19 @@ type FilesystemProperties struct {
 	// Name to use as `--ramdisk_name` when included as a fragment in a bootimg.
 	Ramdisk_fragment_name *string
 
-	// Name of android_prebuilt_system_module. This is only for experiment as of now and must not be
-	// used for any release.
-	Prebuilt_module_name *string
-
+	// Type to use as `--ramdisk_type` when included as a fragment in a bootimg.
+	Ramdisk_fragment_type *string
 	// Whether to run the host_init_verifier check for this module. Defaults to true.
 	Enable_host_init_verifier_check *bool
+
+	// Name of android_filesystem_prebuilt module. The output of the filesystem module is replaced
+	// by the prebuilt module. This is set by either PRODUCT_SYSTEM_PREBUILT_MODULE or
+	// PRODUCT_SYSTEM_EXT_PREBUILT_MODULE and cannot be set manually otherwise.
+	Prebuilt_module_name *string `blueprint:"mutated"`
+
+	// Skip building the image. This is set for autogenerated partitions when
+	// USE_BUILD_TIME_DEXOPT=true, and cannot be set manually otherwise.
+	Skip_packaging *bool `blueprint:"mutated"`
 }
 
 type AndroidFilesystemDeps struct {
@@ -331,6 +350,8 @@ type ErofsProperties struct {
 	Block_size *int64
 
 	Enable_dedupe *bool
+
+	Enable_fragments *bool
 }
 
 // Additional properties required to generate f2fs FS partitions.
@@ -406,6 +427,18 @@ var interPartitionDependencyTag = interPartitionDepTag{}
 
 var interPartitionInstallDependencyTag = interPartitionDepTag{}
 
+type microdroidVendorDepTagStruct struct {
+	blueprint.BaseDependencyTag
+}
+
+var microdroidVendorDepTag = microdroidVendorDepTagStruct{}
+
+type sourceGroupDepTagStruct struct {
+	blueprint.BaseDependencyTag
+}
+
+var sourceGroupDependencyTag = sourceGroupDepTagStruct{}
+
 func (t interPartitionDepTag) IncludeVintfs() bool {
 	return false
 }
@@ -463,12 +496,52 @@ func (f *filesystem) DepsMutator(ctx android.BottomUpMutatorContext) {
 	for _, partition := range f.properties.Include_files_of {
 		ctx.AddDependency(ctx.Module(), interPartitionInstallDependencyTag, partition)
 	}
-	// TODO: remove this once android_filesystem_prebuilt is fully implemented.
-	if f.properties.Prebuilt_module_name != nil {
-		ctx.AddDependency(ctx.Module(), android.PrebuiltDepTag, proptools.String(f.properties.Prebuilt_module_name))
+	if prebuilt := proptools.String(f.properties.Prebuilt_module_name); prebuilt != "" {
+		ctx.AddDependency(ctx.Module(), android.PrebuiltDepTag, prebuilt)
 	}
 
-	ctx.AddHostToolDependencies("conv_linker_config")
+	if f.properties.Microdroid_vendor_root_digest != nil {
+		if f.partitionName() != "vendor" {
+			ctx.PropertyErrorf("microdroid_vendor_root_digest", "Can only be set for vendor partition")
+		}
+		depName := proptools.String(f.properties.Microdroid_vendor_root_digest)
+		if m := android.SrcIsModule(depName); m != "" {
+			ctx.AddFarVariationDependencies(ctx.Config().AndroidFirstDeviceTarget.Variations(), microdroidVendorDepTag, m)
+		}
+	}
+
+	if proptools.Bool(f.properties.Gen_aconfig_flags_pb) {
+		ctx.AddHostToolDependencies("aconfig")
+	}
+
+	ctx.AddHostToolDependencies(
+		"apexd_host",
+		"avb_openssl",
+		"avbtool",
+		"build_image",
+		"checkvintf",
+		"conv_linker_config",
+		"fec",
+		"fileslist",
+		"host_init_verifier",
+		"lz4",
+		"merge_sysconfig",
+		"mkbootfs",
+		"sbox",
+		"sefcontext_compile",
+		"soong_zip",
+		"zipsync",
+	)
+	if f.properties.Fsverity.Inputs.GetOrDefault(ctx, nil) != nil {
+		ctx.AddHostToolDependencies("aapt2", "apksigner", "fsverity_metadata_generator", "fsverity_manifest_generator", "fsverity")
+	}
+	if f.properties.Source_group != nil {
+		ctx.AddFarVariationDependencies(nil, sourceGroupDependencyTag, *f.properties.Source_group)
+	}
+
+	if fst := f.fsType(ctx); fst == vfatType || fst == vfat12Type || fst == vfat16Type || fst == vfat32Type {
+		ctx.AddHostToolDependencies("mtools")
+	}
 }
 
 type fsType int
@@ -477,8 +550,13 @@ const (
 	ext4Type fsType = iota
 	erofsType
 	f2fsType
+	vfatType
+	vfat12Type
+	vfat16Type
+	vfat32Type
 	compressedCpioType
 	cpioType // uncompressed
+	rawType
 	unknown
 )
 
@@ -496,6 +574,16 @@ func (t fsType) String() string {
 		return "erofs"
 	case f2fsType:
 		return "f2fs"
+	case rawType:
+		return "raw"
+	case vfatType:
+		return "vfat"
+	case vfat12Type:
+		return "vfat:12"
+	case vfat16Type:
+		return "vfat:16"
+	case vfat32Type:
+		return "vfat:32"
 	}
 	panic(fmt.Errorf("unsupported fs type %d", t))
 }
@@ -525,15 +613,15 @@ type FilesystemInfo struct {
 	// The root staging directory used to build the output filesystem. If consuming this, make sure
 	// to add a dependency on the Output file, as you cannot add dependencies on directories
 	// in ninja.
-	RootDir android.OutputPath
+	RootDir android.WritableDirectoryPath
 	// Extra root directories that are also built into the partition. Currently only used for
 	// including the recovery partition files into the vendor_boot image.
-	ExtraRootDirs android.Paths
+	ExtraRootDirs android.WritableDirectoryPaths
 	// The rebased staging directory used to build the output filesystem. If consuming this, make
 	// sure to add a dependency on the Output file, as you cannot add dependencies on directories
 	// in ninja. In many cases this is the same as RootDir, only in the system partition is it
 	// different. There, it points to the "system" sub-directory of RootDir.
-	RebasedDir android.OutputPath
+	RebasedDir android.WritableDirectoryPath
 	// Name of the module that produced this FilesystemInfo origionally. (though it may be
 	// re-exported by super images or boot images)
 	ModuleName string
@@ -553,6 +641,7 @@ type FilesystemInfo struct {
 	// Path to compress hints file for erofs filesystems
 	// This will be nil for other fileystems like ext4
 	ErofsCompressHints android.Path
+	ErofsCompressor    string
 
 	SelinuxFc android.Path
 
@@ -579,7 +668,14 @@ type FilesystemInfo struct {
 	// Results of check_vintf
 	checkVintfLog android.Path
 
+	// Zip file containing the source files used for build-time dexopt (e.g., boot image jars, profiles, properties).
+	DexoptSourceZip android.Path
+
+	RootDirTimestamp android.Path
+
 	Prebuilt bool
+
+	PlatformGeneratedFiles []string
 }
 
 // FullInstallPathInfo contains information about the "full install" paths of all the files
@@ -616,7 +712,7 @@ type FilesystemDefaultsInfo struct{}
 
 var FilesystemDefaultsInfoProvider = blueprint.NewProvider[FilesystemDefaultsInfo]()
 
-func GetFsTypeFromString(ctx android.EarlyModuleContext, typeStr string) fsType {
+func GetFsTypeFromString(ctx any, typeStr string) fsType {
 	switch typeStr {
 	case "ext4":
 		return ext4Type
@@ -624,20 +720,32 @@ func GetFsTypeFromString(ctx android.EarlyModuleContext, typeStr string) fsType 
 		return erofsType
 	case "f2fs":
 		return f2fsType
+	case "vfat":
+		return vfatType
+	case "vfat:12":
+		return vfat12Type
+	case "vfat:16":
+		return vfat16Type
+	case "vfat:32":
+		return vfat32Type
 	case "compressed_cpio":
 		return compressedCpioType
 	case "cpio":
 		return cpioType
+	case "raw":
+		return rawType
 	default:
 		return unknown
 	}
 }
 
-func (f *filesystem) fsType(ctx android.ModuleContext) fsType {
-	typeStr := f.properties.Type.GetOrDefault(ctx, "ext4")
+func (f *filesystem) fsType(ctx android.ConfigurableEvaluatorContext) fsType {
+	typeStr := f.properties.Type.GetOrDefault(f.ConfigurableEvaluator(ctx), "ext4")
 	fsType := GetFsTypeFromString(ctx, typeStr)
 	if fsType == unknown {
-		ctx.PropertyErrorf("type", "%q not supported", typeStr)
+		if mctx, ok := ctx.(android.ModuleContext); ok {
+			mctx.PropertyErrorf("type", "%q not supported", typeStr)
+		}
 	}
 	return fsType
 }
@@ -694,26 +802,8 @@ func (f *filesystem) ModifyPackagingSpec(ps *android.PackagingSpec) {
 	}
 }
 
-func (f *filesystem) FilterOverriddenModulesTransitivePackagingSpecs(transitivePackagingSpecs depset.DepSet[android.PackagingSpec]) depset.DepSet[android.PackagingSpec] {
-
-	// We cannot naively set minus all depset of overridden modules, as that might lead to
-	// removing transitive deps that are referenced by other modules. Instead, find whether
-	// the owner of the transitive packaging specs match any of the modules listed in
-	// `overridden_deps` and then perform set minus on the discovered overridden transitive deps.
-	var overriddenModulesForDepSet []string
-	for _, ps := range transitivePackagingSpecs.ToList() {
-		if _, ok := f.overriddenModulesPackagingSpecs[ps.Owner()]; ok {
-			overriddenModulesForDepSet = append(overriddenModulesForDepSet, ps.Owner())
-		}
-	}
-
-	for _, overriddenModuleName := range overriddenModulesForDepSet {
-		transitivePackagingSpecs = transitivePackagingSpecs.SetMinus(f.overriddenModulesPackagingSpecs[overriddenModuleName])
-	}
-	return transitivePackagingSpecs
-}
-
-func buildInstalledFiles(ctx android.ModuleContext, partition string, rootDir android.Path, image android.Path) InstalledFilesStruct {
+// buildInstalledFiles generates both the JSON and TXT format lists of all files installed in the partition staging directory, optionally excluding specified subdirectories.
+func buildInstalledFiles(ctx android.ModuleContext, partition string, rootDir android.WritableDirectoryPath, rebasedDir android.WritableDirectoryPath, excludeDirs ...string) InstalledFilesStruct {
 	fileName := "installed-files"
 	if len(partition) > 0 {
 		fileName += fmt.Sprintf("-%s", partition)
@@ -721,22 +811,26 @@ func buildInstalledFiles(ctx android.ModuleContext, partition string, rootDir an
 	txt := android.PathForModuleOut(ctx, fmt.Sprintf("%s.txt", fileName))
 	json := android.PathForModuleOut(ctx, fmt.Sprintf("%s.json", fileName))
 
-	ctx.Build(pctx, android.BuildParams{
-		Rule:        installedFilesJsonRule,
-		Implicit:    image,
-		Output:      json,
-		Description: "Installed file list json",
-		Args: map[string]string{
-			"rootDir": rootDir.String(),
-		},
-	})
+	jsonBuilder := android.NewRuleBuilder(pctx, ctx)
+	jsonBuilder.Command().
+		BuiltTool("fileslist").
+		FlagForEachArg("-exclude-dir ", excludeDirs).
+		Text(rebasedDir.String()).
+		ImplicitDirectory(rootDir).
+		Text(">").
+		Output(json)
+	jsonBuilder.Build("installed_files_json_"+fileName, "Installed file list json "+fileName)
 
-	ctx.Build(pctx, android.BuildParams{
-		Rule:        installedFilesTxtRule,
-		Input:       json,
-		Output:      txt,
-		Description: "Installed file list txt",
-	})
+	pyScript := android.PathForSource(ctx, "build/make/tools/fileslist_util.py")
+	txtBuilder := android.NewRuleBuilder(pctx, ctx)
+	txtBuilder.Command().
+		PrebuiltBuildTool(ctx, "py3-cmd").
+		Input(pyScript).
+		Flag("-c").
+		Input(json).
+		Text(">").
+		Output(txt)
+	txtBuilder.Build("installed_files_txt_"+fileName, "Installed file list txt "+fileName)
 
 	return InstalledFilesStruct{
 		Txt:  txt,
@@ -756,13 +850,6 @@ func (f *filesystem) updateAvbInFsInfo(ctx android.ModuleContext, fsInfo *Filesy
 	}
 }
 
-func (f *filesystem) gatherOverriddenModulesPackagingSpecs(ctx android.ModuleContext) {
-	f.overriddenModulesPackagingSpecs = make(map[string]depset.DepSet[android.PackagingSpec])
-	ctx.VisitDirectDepsProxyWithTag(android.OverriddenModuleDepTag, func(proxy android.ModuleProxy) {
-		f.overriddenModulesPackagingSpecs[proxy.Name()] = android.GetInstallFiles(ctx, proxy).TransitivePackagingSpecs
-	})
-}
-
 func (f *filesystem) GenerateAndroidBuildActions(ctx android.ModuleContext) {
 	validatePartitionType(ctx, f)
 	if f.filesystemBuilder.ShouldUseVintfFragmentModuleOnly() {
@@ -773,17 +860,53 @@ func (f *filesystem) GenerateAndroidBuildActions(ctx android.ModuleContext) {
 		ctx.PropertyErrorf("include_files_of", "include_files_of is only supported for cpio and compressed cpio filesystem types.")
 	}
 
-	rootDir := android.PathForModuleOut(ctx, f.rootDirString()).OutputPath
-	rebasedDir := rootDir
+	// stagingDir is the actual output directory generated by the assembly step.
+	// rebasedDir is the subdirectory where files are nested, which matches the base directory if specified.
+	// We track both separately because Ninja/Siso dependencies must be declared on the exact output
+	// directory (stagingDir) to prevent dangling rules, while file listing utilities (like fileslist)
+	// must scan the nested target directory (rebasedDir).
+	stagingDir := android.PathForModuleOutDir(ctx, f.rootDirString())
+	rebasedDir := stagingDir
 	if f.properties.Base_dir != nil {
-		rebasedDir = rootDir.Join(ctx, *f.properties.Base_dir)
+		rebasedDir = stagingDir.Join(ctx, *f.properties.Base_dir)
 	}
-	builder := android.NewRuleBuilder(pctx, ctx).SandboxDisabled()
+	builder := android.NewRuleBuilder(pctx, ctx)
 
 	// Wipe the root dir to get rid of leftover files from prior builds
-	builder.Command().Textf("rm -rf %s && mkdir -p %s", rootDir, rootDir)
-	f.gatherOverriddenModulesPackagingSpecs(ctx)
+	builder.Command().BuiltTool("rm").Flag("-rf").Text(stagingDir.String())
+	builder.Command().BuiltTool("mkdir").Flag("-p").Text(stagingDir.String())
 	specs := f.gatherFilteredPackagingSpecs(ctx)
+
+	if f.properties.Source_group != nil {
+		validationSpecs := f.gatherSpecsIncludingApex(ctx)
+		found := false
+		ctx.VisitDirectDepsProxyWithTag(sourceGroupDependencyTag, func(depProxy android.ModuleProxy) {
+			if info, ok := android.OtherModuleProvider(ctx, depProxy, sourceGroupInfoProvider); ok {
+				found = true
+				verifyImageBoundary(ctx, validationSpecs, info)
+			}
+		})
+		if !found {
+			ctx.ModuleErrorf("source_group module %q not found or does not provide sourceGroupInfoProvider", *f.properties.Source_group)
+		}
+	}
+
+	var sysconfigInputs android.Paths
+	// We currently restrict the merging feature to preinstalled-packages-*.xml allowlist
+	// files rather than all sysconfig XML files.
+	mergedFilename := "preinstalled-packages-merged-" + f.PartitionType() + ".xml"
+	for _, specRel := range android.SortedKeys(specs) {
+		spec := specs[specRel]
+		relPath := spec.RelPathInPackage()
+		if relPath == "etc/sysconfig/"+mergedFilename {
+			ctx.ModuleErrorf("Naming collision detected! The module '%s' is attempting to install a file with the exact name of our merged output: %s. Please choose a different name.", spec.Owner(), relPath)
+			return
+		}
+		if strings.HasPrefix(relPath, "etc/sysconfig/preinstalled-packages-") && strings.HasSuffix(relPath, ".xml") {
+			sysconfigInputs = append(sysconfigInputs, spec.SrcPath())
+			delete(specs, specRel)
+		}
+	}
 
 	var fullInstallPaths []FullInstallPathInfo
 	for _, specRel := range android.SortedKeys(specs) {
@@ -797,23 +920,49 @@ func (f *filesystem) GenerateAndroidBuildActions(ctx android.ModuleContext) {
 	}
 
 	platformGeneratedFiles := []string{}
-	f.entries = f.copyPackagingSpecs(ctx, builder, specs, rootDir, rebasedDir)
+	f.entries = f.copyPackagingSpecs(ctx, builder, specs, stagingDir, rebasedDir)
 	f.verifyGenericConfig(ctx)
-	f.buildNonDepsFiles(ctx, builder, rootDir, rebasedDir, &fullInstallPaths, &platformGeneratedFiles)
-	f.buildFsverityMetadataFiles(ctx, builder, specs, rootDir, rebasedDir, &fullInstallPaths, &platformGeneratedFiles)
+	f.buildNonDepsFiles(ctx, builder, stagingDir, rebasedDir, &fullInstallPaths, &platformGeneratedFiles)
+	f.buildFsverityMetadataFiles(ctx, builder, specs, stagingDir, rebasedDir, &fullInstallPaths, &platformGeneratedFiles)
 	f.buildEventLogtagsFile(ctx, builder, rebasedDir, &fullInstallPaths, &platformGeneratedFiles)
+	f.buildSysconfigFiles(ctx, builder, rebasedDir, sysconfigInputs, &fullInstallPaths, &platformGeneratedFiles)
 	f.buildAconfigFlagsFiles(ctx, builder, specs, rebasedDir, &fullInstallPaths, &platformGeneratedFiles)
+
+	if f.shouldUseBuildTimeDexopt(ctx) {
+		f.buildDexpreoptExcludeList(ctx, builder, specs, rebasedDir, &fullInstallPaths, &platformGeneratedFiles)
+	}
+
 	f.filesystemBuilder.BuildLinkerConfigFile(ctx, builder, rebasedDir, &fullInstallPaths, &platformGeneratedFiles)
 	f.assembleVintfs(ctx, builder, rebasedDir, &fullInstallPaths, &platformGeneratedFiles)
 	checkVintfLog := f.checkVintf(ctx, rebasedDir)
-	// Assemeble the staging dir and output a timestamp
-	builder.Command().Text("touch").Output(f.fileystemStagingDirTimestamp(ctx))
+
+	if f.properties.Microdroid_vendor_root_digest != nil {
+		depName := proptools.String(f.properties.Microdroid_vendor_root_digest)
+		if m := android.SrcIsModule(depName); m != "" {
+			ctx.VisitDirectDepsProxyWithTag(microdroidVendorDepTag, func(m android.ModuleProxy) {
+				f.microdroidVendorRootDigest = android.OutputFileForModule(ctx, m, "")
+			})
+		} else {
+			f.microdroidVendorRootDigest = android.PathForModuleSrc(ctx, depName)
+		}
+	}
+
+	// Assemble the staging dir and output a timestamp.
+	// We use the root staging directory (stagingDir/root for recovery partition) as the
+	// ImplicitDirectoryOutput, matching fsInfo.RootDir exactly. This is required for
+	// sandboxing so that the build engine can link the producer and consumer directories
+	// and mount the staging files successfully inside the container.
+	dirOutput := stagingDir
+	if f.partitionName() == "recovery" {
+		dirOutput = stagingDir.Join(ctx, "root")
+	}
+	builder.Command().BuiltTool("touch").Output(f.fileystemStagingDirTimestamp(ctx)).ImplicitDirectoryOutput(dirOutput)
 	builder.Build("assemble_filesystem_staging_dir", fmt.Sprintf("Assemble filesystem staging dir %s", f.BaseModuleName()))
 
 	// Create a new rule builder for build_image
 	f.installDir = android.PathForModuleInstall(ctx, "etc")
 
-	// TODO: remove this once android_system_image_prebuilt is fully implemented.
+	// If system or system_ext prebuilt modules are used, replace the output and the filesystem info.
 	usePrebuilt := false
 	var prebuiltInfo FilesystemInfo
 	ctx.VisitDirectDepsProxyWithTag(android.PrebuiltDepTag, func(m android.ModuleProxy) {
@@ -829,38 +978,54 @@ func (f *filesystem) GenerateAndroidBuildActions(ctx android.ModuleContext) {
 		}
 	})
 
-	builder = android.NewRuleBuilder(pctx, ctx).SandboxDisabled()
+	builder = android.NewRuleBuilder(pctx, ctx)
 	var buildImagePropFile android.Path
 	var buildImagePropFileDeps android.Paths
-	var extraRootDirs android.Paths
+	var extraRootDirs android.WritableDirectoryPaths
 	var propFileForMiscInfo android.Path
 
+	// For recovery partitions, the actual ramdisk root files are nested inside a "root/"
+	// subdirectory under the staging directory (to separate them from other recovery metadata).
+	// We rebase rootDir and rebasedDir to stagingDir/root so that packaging and file list tools
+	// only process the actual ramdisk payload.
+	rootDir := stagingDir
+	if f.partitionName() == "recovery" {
+		rootDir = stagingDir.Join(ctx, "root")
+		rebasedDir = rootDir
+	}
+	f.rootDir = rootDir
+
+	configFile := f.generateFilesystemConfig(ctx, rootDir, rebasedDir)
+
 	switch f.fsType(ctx) {
-	case ext4Type, erofsType, f2fsType:
+	case ext4Type, erofsType, f2fsType, vfatType, vfat12Type, vfat16Type, vfat32Type:
 		buildImagePropFile, buildImagePropFileDeps = f.buildPropFile(ctx)
 		propFileForMiscInfo = f.buildPropFileForMiscInfo(ctx)
-		// TODO: remove this once android_system_image_prebuilt correctly implements prop files.
 		if !usePrebuilt {
 			output := android.PathForModuleOut(ctx, f.installFileName())
-			f.buildImageUsingBuildImage(ctx, builder, buildImageParams{rootDir, buildImagePropFile, buildImagePropFileDeps, output})
+			if !proptools.Bool(f.properties.Skip_packaging) {
+				f.buildImageUsingBuildImage(ctx, builder, buildImageParams{rootDir, buildImagePropFile, buildImagePropFileDeps, output})
+			} else {
+				// Create an empty file if packaging is skipped
+				ctx.Build(pctx, android.BuildParams{
+					Rule:   android.TouchRule,
+					Output: output,
+				})
+			}
 			f.output = output
 		} else {
 			f.output = prebuiltInfo.Output
 		}
 	case compressedCpioType:
-		f.output, extraRootDirs = f.buildCpioImage(ctx, builder, rootDir, true)
+		f.output, extraRootDirs = f.buildCpioImage(ctx, builder, rootDir, configFile, true)
 	case cpioType:
-		f.output, extraRootDirs = f.buildCpioImage(ctx, builder, rootDir, false)
+		f.output, extraRootDirs = f.buildCpioImage(ctx, builder, rootDir, configFile, false)
 	default:
 		return
 	}
 
 	ctx.InstallFile(f.installDir, f.installFileName(), f.output)
 	ctx.SetOutputFiles([]android.Path{f.output}, "")
-
-	if f.partitionName() == "recovery" {
-		rootDir = rootDir.Join(ctx, "root")
-	}
 
 	fileListFile := android.PathForModuleOut(ctx, "fileList")
 	android.WriteFileRule(ctx, fileListFile, f.installedFilesList())
@@ -877,38 +1042,94 @@ func (f *filesystem) GenerateAndroidBuildActions(ctx android.ModuleContext) {
 		partitionNameForInstalledFiles = f.partitionName()
 	}
 
-	var erofsCompressHints android.Path
 	if v := f.properties.Erofs.Compress_hints.Get(ctx); v.IsPresent() {
-		erofsCompressHints = android.PathForModuleSrc(ctx, v.Get())
+		f.erofsCompressHints = android.PathForModuleSrc(ctx, v.Get())
+	}
+
+	var erofsCompressor string
+	if v := f.properties.Erofs.Compressor.Get(ctx); v.IsPresent() {
+		erofsCompressor = v.Get()
 	}
 
 	var installedFilesStructList []InstalledFilesStruct
 	if !usePrebuilt {
-		installedFilesStructList = []InstalledFilesStruct{buildInstalledFiles(ctx, partitionNameForInstalledFiles, rebasedDir, f.output)}
+		installedFilesStructList = []InstalledFilesStruct{buildInstalledFiles(ctx, partitionNameForInstalledFiles, rootDir, rebasedDir)}
 		if f.partitionName() == "system" {
-			rootDirForInstalledFiles := android.PathForModuleOut(ctx, "root_for_installed_files", "root")
-			copyToRootTimestamp := android.PathForModuleOut(ctx, "root_copy_timestamp")
-
-			builder := android.NewRuleBuilder(pctx, ctx).SandboxDisabled()
-			builder.Command().Text("touch").Text(copyToRootTimestamp.String())
-			builder.Command().Text("rm -rf").Text(rootDirForInstalledFiles.String())
-			builder.Command().Text("mkdir -p").Text(rootDirForInstalledFiles.String())
-			builder.Command().
-				Text("rsync").
-				Flag("-a").
-				Flag("--checksum").
-				Flag("--exclude='system/'").
-				Text(rootDir.String() + "/").
-				Text(rootDirForInstalledFiles.String()).
-				Implicit(f.output).
-				ImplicitOutput(copyToRootTimestamp)
-			builder.Build("system_root_dir", "Construct system partition root dir")
-
-			installedFilesStructList = append(installedFilesStructList, buildInstalledFiles(ctx, "root", rootDirForInstalledFiles, copyToRootTimestamp))
+			// For system partition, also list files in root directory (excluding the system/ subdirectory which is already listed separately).
+			installedFilesStructList = append(installedFilesStructList, buildInstalledFiles(ctx, "root", stagingDir, stagingDir, "system"))
 		}
 	} else {
-		// TODO: remove this once android_system_image_prebuilt correctly implements FilesystemInfo.
 		rootDir = prebuiltInfo.RootDir
+		rebasedDir = prebuiltInfo.RebasedDir
+	}
+
+	var dexoptSourceZip android.Path
+	if f.shouldUseBuildTimeDexopt(ctx) {
+		if usePrebuilt {
+			dexoptSourceZip = prebuiltInfo.DexoptSourceZip
+		} else {
+			sboxDir := android.PathForModuleOut(ctx, "dexopt_source_sbox")
+			zip := sboxDir.Join(ctx, "dexopt_source.zip")
+
+			dexoptFiles := make(map[string]android.Path)
+			sourceFiles := make(map[string]android.Path)
+
+			for _, info := range fullInstallPaths {
+				if info.IsDir || info.SourcePath == nil {
+					continue
+				}
+				rel := android.Rel(ctx, info.FullInstallPath.PartitionDir(), info.FullInstallPath.String())
+				sourceFiles[rel] = info.SourcePath
+			}
+
+			dexoptFilesRegex := regexp.MustCompile(`^(` +
+				`(app|priv-app)/.*\.apk|` + // Apps
+				`.*\.(jar|prof|vdex|oat|art|prop)|` + // Binaries/Metadata
+				`apex/.*\.(apex|capex)|` + // Apex
+				`etc/(permissions/.*\.xml|sysconfig/.*\.xml|classpaths/.*\.pb|dexpreopt_config\.json)` + // Etc
+				`)$`)
+			for _, info := range fullInstallPaths {
+				if info.IsDir {
+					continue
+				}
+				rel := android.Rel(ctx, info.FullInstallPath.PartitionDir(), info.FullInstallPath.String())
+				if !dexoptFilesRegex.MatchString(rel) {
+					continue
+				}
+
+				if info.SourcePath != nil {
+					dexoptFiles[rel] = info.SourcePath
+				} else if info.SymlinkTarget != "" {
+					if filepath.IsAbs(info.SymlinkTarget) {
+						fmt.Printf("WARNING: absolute symlink %q pointing to %q is not supported, skipping\n", rel, info.SymlinkTarget)
+						continue
+					}
+					target := filepath.Join(filepath.Dir(rel), info.SymlinkTarget)
+					if strings.HasPrefix(target, "../") || target == ".." {
+						ctx.PropertyErrorf("packaging", "symlink %q pointing to %q escapes the partition directory", rel, info.SymlinkTarget)
+						continue
+					}
+					if sourcePath, ok := sourceFiles[target]; ok {
+						dexoptFiles[rel] = sourcePath
+					}
+				}
+			}
+
+			zipBuilder := android.NewRuleBuilder(pctx, ctx).Sbox(sboxDir, android.PathForModuleOut(ctx, "dexopt_source.textproto"))
+			zipBuilder.Restat()
+			zipBuilderCmd := zipBuilder.Command().
+				BuiltTool("soong_zip").
+				Flag("-write_if_changed").
+				FlagWithOutput("-o ", zip)
+
+			for _, zipPath := range android.SortedKeys(dexoptFiles) {
+				zipBuilderCmd.FlagWithArg("-e ", zipPath).FlagWithInput("-f ", dexoptFiles[zipPath])
+			}
+
+			zipBuilder.Build("dexopt_source_zip", "Create dexopt source zip")
+
+			dexoptSourceZip = zip
+		}
 	}
 
 	fsInfo := FilesystemInfo{
@@ -928,22 +1149,26 @@ func (f *filesystem) GenerateAndroidBuildActions(ctx android.ModuleContext) {
 			installedFilesStructList,
 			includeFilesInstalledFiles(ctx),
 		),
-		ErofsCompressHints: erofsCompressHints,
+		ErofsCompressHints: f.erofsCompressHints,
+		ErofsCompressor:    erofsCompressor,
 		SelinuxFc:          f.selinuxFc,
-		FilesystemConfig:   f.generateFilesystemConfig(ctx, rootDir, rebasedDir),
+		FilesystemConfig:   configFile,
 		Owners: depset.New(
 			depset.POSTORDER,
 			f.gatherOwners(specs),
 			f.gatherSubPartitionOwners(ctx),
 		),
-		HasFsverity:         f.properties.Fsverity.Inputs.GetOrDefault(ctx, nil) != nil,
-		PropFileForMiscInfo: propFileForMiscInfo,
-		PartitionSize:       f.properties.Partition_size,
-		PartitionName:       f.partitionName(),
-		HasOrIsRecovery:     f.hasOrIsRecovery(ctx),
-		NoFlashall:          proptools.Bool(f.properties.No_flashall),
-		checkVintfLog:       checkVintfLog,
-		Prebuilt:            usePrebuilt,
+		HasFsverity:            f.properties.Fsverity.Inputs.GetOrDefault(ctx, nil) != nil,
+		PropFileForMiscInfo:    propFileForMiscInfo,
+		PartitionSize:          f.properties.Partition_size,
+		PartitionName:          f.partitionName(),
+		HasOrIsRecovery:        f.hasOrIsRecovery(ctx),
+		NoFlashall:             proptools.Bool(f.properties.No_flashall),
+		checkVintfLog:          checkVintfLog,
+		DexoptSourceZip:        dexoptSourceZip,
+		RootDirTimestamp:       f.fileystemStagingDirTimestamp(ctx),
+		Prebuilt:               usePrebuilt,
+		PlatformGeneratedFiles: platformGeneratedFiles,
 	}
 	f.updateAvbInFsInfo(ctx, &fsInfo)
 
@@ -957,6 +1182,7 @@ func (f *filesystem) GenerateAndroidBuildActions(ctx android.ModuleContext) {
 		android.SetProvider(ctx, ramdiskFragmentInfoProvider, ramdiskFragmentInfo{
 			Output:       f.OutputPath(),
 			Ramdisk_name: proptools.String(f.properties.Ramdisk_fragment_name),
+			Ramdisk_type: proptools.String(f.properties.Ramdisk_fragment_type),
 			RootDir:      rootDir,
 		})
 	}
@@ -977,7 +1203,7 @@ func (f *filesystem) GenerateAndroidBuildActions(ctx android.ModuleContext) {
 	kernelModuleSrcDestPairs := []string{}
 	ctx.VisitDirectDepsProxy(func(dep android.ModuleProxy) {
 		if pkmi, ok := android.OtherModuleProvider(ctx, dep, android.PrebuiltKernelModulesComplianceMetadataProvider); ok {
-			for i, _ := range pkmi.Srcs {
+			for i := range pkmi.Srcs {
 				kernelModuleSrcDestPairs = append(kernelModuleSrcDestPairs, pkmi.Srcs[i]+"::"+pkmi.Dests[i])
 			}
 		}
@@ -985,30 +1211,200 @@ func (f *filesystem) GenerateAndroidBuildActions(ctx android.ModuleContext) {
 	complianceMetadataInfo.SetKernelModuleCopyFiles(kernelModuleSrcDestPairs)
 }
 
+func (f *filesystem) shouldUseBuildTimeDexopt(ctx android.ModuleContext) bool {
+	if !ctx.Config().UseBuildTimeDexopt() {
+		return false
+	}
+
+	switch f.partitionName() {
+	case "system", "system_ext", "product", "vendor", "odm":
+		return true
+	default:
+		return false
+	}
+}
+
+func (f *filesystem) buildDexpreoptExcludeList(
+	ctx android.ModuleContext,
+	builder *android.RuleBuilder,
+	specs map[string]android.PackagingSpec,
+	dir android.WritableDirectoryPath,
+	fullInstallPaths *[]FullInstallPathInfo,
+	platformGeneratedFiles *[]string,
+) {
+	var excluded []string
+	var stayInPartition []string
+
+	type packagedModuleKey struct {
+		name       string
+		isPrebuilt bool
+	}
+
+	// We only care about modules that are actually packaged in this filesystem
+	packagedModules := make(map[packagedModuleKey]bool)
+	packagedPathsByModule := make(map[packagedModuleKey][]string)
+	for _, ps := range specs {
+		owner := android.RemoveOptionalPrebuiltPrefix(ps.Owner())
+		key := packagedModuleKey{
+			name:       owner,
+			isPrebuilt: ps.Prebuilt(),
+		}
+		packagedModules[key] = true
+		packagedPathsByModule[key] = append(packagedPathsByModule[key], ps.RelPathInPackage())
+	}
+
+	// Use WalkDeps to find all transitive modules and check those that are packaged.
+	ctx.WalkDepsProxy(func(child, parent android.ModuleProxy) bool {
+		name := android.RemoveOptionalPrebuiltPrefix(child.Name())
+		isPrebuilt := android.IsModulePrebuilt(ctx, child)
+		key := packagedModuleKey{name, isPrebuilt}
+
+		if !packagedModules[key] {
+			return true
+		}
+
+		if info, ok := android.OtherModuleProvider(ctx, child, java.DexpreoptInfoProvider); ok {
+			if info.InstallFileName != "" {
+				for _, relPath := range packagedPathsByModule[key] {
+					if filepath.Base(relPath) == info.InstallFileName {
+						// e.g. "priv-app/DocumentsUIGoogle/DocumentsUIGoogle.apk"
+						if info.DexpreoptDisabled {
+							excluded = append(excluded, relPath)
+						} else if !info.OdexOnSystemOther {
+							stayInPartition = append(stayInPartition, relPath)
+						}
+					}
+				}
+			}
+		}
+		return true
+	})
+
+	global := dexpreopt.GetGlobalConfig(ctx)
+	var speedApps []string
+
+	addModuleToSpeedApps := func(app string) {
+		key := packagedModuleKey{name: app, isPrebuilt: false}
+		prebuiltKey := packagedModuleKey{name: app, isPrebuilt: true}
+		for _, relPath := range packagedPathsByModule[key] {
+			speedApps = append(speedApps, relPath)
+		}
+		for _, relPath := range packagedPathsByModule[prebuiltKey] {
+			speedApps = append(speedApps, relPath)
+		}
+	}
+
+	for _, app := range global.SpeedApps {
+		addModuleToSpeedApps(app)
+	}
+	for _, app := range global.SystemServerApps {
+		addModuleToSpeedApps(app)
+	}
+
+	if len(excluded) == 0 && len(stayInPartition) == 0 && len(speedApps) == 0 {
+		return
+	}
+
+	type Config struct {
+		Excluded        []string `json:"excluded,omitempty"`
+		StayInPartition []string `json:"stay_in_partition,omitempty"`
+		SpeedApps       []string `json:"speed_apps,omitempty"`
+	}
+
+	cfg := Config{
+		Excluded:        android.FirstUniqueStrings(excluded),
+		StayInPartition: android.FirstUniqueStrings(stayInPartition),
+		SpeedApps:       android.FirstUniqueStrings(speedApps),
+	}
+	slices.Sort(cfg.Excluded)
+	slices.Sort(cfg.StayInPartition)
+	slices.Sort(cfg.SpeedApps)
+
+	data, err := json.MarshalIndent(cfg, "", "  ")
+	if err != nil {
+		ctx.ModuleErrorf("failed to marshal JSON: %v", err)
+		return
+	}
+
+	configFile := android.PathForModuleOut(ctx, "dexpreopt_config.json")
+	android.WriteFileRule(ctx, configFile, string(data))
+
+	installEtcDir := dir.Join(ctx, "etc")
+	installConfigPath := installEtcDir.JoinFile(ctx, "dexpreopt_config.json")
+	builder.Command().BuiltTool("mkdir").Flag("-p").Text(installEtcDir.String())
+	builder.Command().BuiltTool("cp").Input(configFile).Text(installConfigPath.String())
+
+	partition := f.PartitionType()
+	fullInstallPath := android.PathForModuleInPartitionInstall(ctx, partition).Join(ctx, "etc/dexpreopt_config.json")
+	*fullInstallPaths = append(*fullInstallPaths, FullInstallPathInfo{
+		FullInstallPath: fullInstallPath,
+		SourcePath:      configFile,
+	})
+	f.appendToEntry(ctx, installConfigPath)
+	*platformGeneratedFiles = append(*platformGeneratedFiles, fullInstallPath.String())
+}
+
 func (f *filesystem) fileystemStagingDirTimestamp(ctx android.ModuleContext) android.WritablePath {
 	return android.PathForModuleOut(ctx, "staging_dir.timestamp")
 }
 
-func (f *filesystem) generateFilesystemConfig(ctx android.ModuleContext, rootDir android.Path, rebasedDir android.Path) android.Path {
+type fsConfigParams struct {
+	// The directory path to scan in the shell command (may point to a rebased subdirectory like "system/system").
+	rootDir string
+	// The top-level staging directory output used as a DirectoryImplicit for action sandboxing.
+	stagingDir          android.DirectoryPath
+	prefix              string
+	productOut          string
+	stagingDirTimestamp android.Path
+	output              android.WritablePath
+}
+
+func buildFsConfig(ctx android.ModuleContext, params fsConfigParams) {
+	ctx.Build(pctx, android.BuildParams{
+		Rule:               fsConfigRule,
+		Implicit:           params.stagingDirTimestamp,
+		DirectoryImplicits: android.DirectoryPaths{params.stagingDir},
+		Output:             params.output,
+		Args: map[string]string{
+			"rootDir":    params.rootDir,
+			"prefix":     params.prefix,
+			"productOut": params.productOut,
+		},
+	})
+}
+
+func (f *filesystem) generateFilesystemConfig(ctx android.ModuleContext, rootDir android.WritableDirectoryPath, rebasedDir android.WritableDirectoryPath) android.Path {
+	out := android.PathForModuleOut(ctx, "filesystem_config.txt")
 	rootDirString := rootDir.String()
 	prefix := f.partitionName() + "/"
 	if f.partitionName() == "system" {
 		rootDirString = rebasedDir.String()
 	}
-	if f.partitionName() == "ramdisk" || f.partitionName() == "recovery" {
-		// Hardcoded to match make behavior.
-		// https://cs.android.com/android/_/android/platform/build/+/2a0ef42a432d4da00201e8eb7697dcaa68fd2389:core/Makefile;l=6957-6962;drc=9ea8ad9232cef4d0a24d70133b1b9d2ce2defe5f;bpv=1;bpt=0
+	fsType := f.fsType(ctx)
+	// CPIO archives (ramdisks) are built using mkbootfs, which scans the staging
+	// directory from its root. Consequently, the paths it sees internally do not
+	// have a partition prefix. We use an empty prefix here to ensure the config
+	// rules match the files processed by mkbootfs.
+	if fsType == cpioType || fsType == compressedCpioType {
 		prefix = ""
 	}
-	out := android.PathForModuleOut(ctx, "filesystem_config.txt")
-	ctx.Build(pctx, android.BuildParams{
-		Rule:   fsConfigRule,
-		Input:  f.fileystemStagingDirTimestamp(ctx), // assemble the staging directory
-		Output: out,
-		Args: map[string]string{
-			"rootDir": rootDirString,
-			"prefix":  prefix,
-		},
+
+	// The host fs_config tool automatically strips trailing "/system" from productOut
+	// (-D flag) when locating config files. However, it does not strip other partition
+	// directory names (e.g. "/vendor" or "/product"). Therefore, for non-system
+	// partitions, productOut must point to the parent of rebasedDir.
+	productOut := rebasedDir.String()
+	if f.partitionName() != "system" {
+		productOut = filepath.Dir(productOut)
+	}
+
+	buildFsConfig(ctx, fsConfigParams{
+		rootDir:             rootDirString,
+		stagingDir:          rootDir,
+		prefix:              prefix,
+		productOut:          productOut,
+		stagingDirTimestamp: f.fileystemStagingDirTimestamp(ctx),
+		output:              out,
 	})
 	return out
 }
@@ -1114,8 +1510,8 @@ func validatePartitionType(ctx android.ModuleContext, p partition) {
 func (f *filesystem) buildNonDepsFiles(
 	ctx android.ModuleContext,
 	builder *android.RuleBuilder,
-	rootDir android.OutputPath,
-	rebasedDir android.OutputPath,
+	rootDir android.WritableDirectoryPath,
+	rebasedDir android.WritableDirectoryPath,
 	fullInstallPaths *[]FullInstallPathInfo,
 	platformGeneratedFiles *[]string,
 ) {
@@ -1133,7 +1529,7 @@ func (f *filesystem) buildNonDepsFiles(
 	// create dirs and symlinks
 	for _, dir := range f.properties.Dirs.GetOrDefault(ctx, nil) {
 		// OutputPath.Join verifies dir
-		builder.Command().Text("mkdir -p").Text(rootDir.Join(ctx, dir).String())
+		builder.Command().BuiltTool("mkdir").Flag("-p").Text(rootDir.Join(ctx, dir).String())
 		// Only add the fullInstallPath logic for files in the rebased dir. The root dir
 		// is harder to install to.
 		if strings.HasPrefix(dir, rebasedPrefix) {
@@ -1159,10 +1555,10 @@ func (f *filesystem) buildNonDepsFiles(
 		}
 
 		// OutputPath.Join verifies name. don't need to verify target.
-		dst := rootDir.Join(ctx, name)
+		dst := rootDir.JoinFile(ctx, name)
 		builder.Command().Textf("(! [ -e %s -o -L %s ] || (echo \"%s already exists from an earlier stage of the build\" && exit 1))", dst, dst, dst)
-		builder.Command().Text("mkdir -p").Text(filepath.Dir(dst.String()))
-		builder.Command().Text("ln -sf").Text(proptools.ShellEscape(target)).Text(dst.String())
+		builder.Command().BuiltTool("mkdir").Flag("-p").Text(filepath.Dir(dst.String()))
+		builder.Command().BuiltTool("ln").Flag("-sf").Text(proptools.ShellEscape(target)).Text(dst.String())
 		f.appendToEntry(ctx, dst)
 		// Add the fullInstallPath logic for files in the rebased dir, and for non-rebased files in "system" partition
 		// the fullInstallPath is changed to "root" which aligns to the behavior in Make.
@@ -1190,12 +1586,12 @@ func (f *filesystem) buildNonDepsFiles(
 
 	// https://cs.android.com/android/platform/superproject/main/+/main:build/make/core/Makefile;l=2835;drc=b186569ef00ff2f2a1fab28aedc75ebc32bcd67b
 	if f.partitionName() == "recovery" {
-		builder.Command().Text("mkdir -p").Text(rootDir.Join(ctx, "root/linkerconfig").String())
-		builder.Command().Text("touch").Text(rootDir.Join(ctx, "root/linkerconfig/ld.config.txt").String())
+		builder.Command().BuiltTool("mkdir").Flag("-p").Text(rootDir.Join(ctx, "root/linkerconfig").String())
+		builder.Command().BuiltTool("touch").Text(rootDir.JoinFile(ctx, "root/linkerconfig/ld.config.txt").String())
 	}
 }
 
-func (f *filesystem) copyPackagingSpecs(ctx android.ModuleContext, builder *android.RuleBuilder, specs map[string]android.PackagingSpec, rootDir, rebasedDir android.WritablePath) []string {
+func (f *filesystem) copyPackagingSpecs(ctx android.ModuleContext, builder *android.RuleBuilder, specs map[string]android.PackagingSpec, rootDir, rebasedDir android.WritableDirectoryPath) []string {
 	rootDirSpecs := make(map[string]android.PackagingSpec)
 	rebasedDirSpecs := make(map[string]android.PackagingSpec)
 
@@ -1207,7 +1603,7 @@ func (f *filesystem) copyPackagingSpecs(ctx android.ModuleContext, builder *andr
 		}
 	}
 
-	dirsToSpecs := make(map[android.WritablePath]map[string]android.PackagingSpec)
+	dirsToSpecs := make(map[android.WritableDirectoryPath]map[string]android.PackagingSpec)
 	dirsToSpecs[rootDir] = rootDirSpecs
 	dirsToSpecs[rebasedDir] = rebasedDirSpecs
 
@@ -1254,6 +1650,10 @@ func (f *filesystem) verifyGenericConfig(ctx android.ModuleContext) {
 	}
 
 	ctx.WalkDepsProxy(func(child, parent android.ModuleProxy) bool {
+		depTag := ctx.OtherModuleDependencyTag(child)
+		if depTag == sourceGroupDependencyTag {
+			return false
+		}
 		moduleName := child.Name()
 		if visitedModules[moduleName] {
 			return false
@@ -1267,7 +1667,6 @@ func (f *filesystem) verifyGenericConfig(ctx android.ModuleContext) {
 
 		// Dynamic dependencies can be installed in a non-system partition
 		isDynamicDependency := false
-		depTag := ctx.OtherModuleDependencyTag(child)
 		if java.IsOptionalUsesLibraryDepTag(depTag) || java.IsLibDepTag(depTag) || java.IsTraceReferencesDepTag(depTag) || cc.IsSharedDepTag(depTag) {
 			isDynamicDependency = true
 		}
@@ -1306,7 +1705,7 @@ func (f *filesystem) verifyGenericConfig(ctx android.ModuleContext) {
 
 type buildImageParams struct {
 	// inputs
-	rootDir  android.OutputPath
+	rootDir  android.WritableDirectoryPath
 	propFile android.Path
 	toolDeps android.Paths
 	// outputs
@@ -1328,33 +1727,35 @@ func (f *filesystem) buildImageUsingBuildImage(
 			FlagWithArg("--out_system=", params.rootDir.String())
 	}
 
-	// Most of the time, if build_image were to call a host tool, it accepts the path to the
-	// host tool in a field in the prop file. However, it doesn't have that option for fec, which
-	// it expects to just be on the PATH. Add fec to the PATH.
-	fec := ctx.Config().HostToolPath(ctx, "fec")
-	pathToolDirs := []string{filepath.Dir(fec.String())}
-
-	builder.Command().
-		Textf("PATH=%s:$PATH", strings.Join(pathToolDirs, ":")).
+	hostToolDir := ctx.Config().HostToolDir()
+	cmd := builder.Command().
+		Textf("PATH=%s:$PATH", hostToolDir).
 		BuiltTool("build_image").
 		Text(params.rootDir.String()). // input directory
 		Input(params.propFile).
 		Implicits(params.toolDeps).
-		Implicit(fec).
 		Implicit(f.fileystemStagingDirTimestamp(ctx)). // assemble the staging directory
+		ImplicitDirectory(params.rootDir).
+		ImplicitBuiltTool("du").
+		ImplicitBuiltTool("fec").
+		ImplicitBuiltTool("find").
 		Output(params.output).
 		Text(params.rootDir.String()) // directory where to find fs_config_files|dirs
+
+	if proptools.Bool(f.properties.Use_avb) {
+		cmd.ImplicitBuiltTool("openssl")
+	}
 
 	if f.properties.Partition_size != nil {
 		assertMaxImageSize(builder, params.output, *f.properties.Partition_size, false)
 	}
 
 	// rootDir is not deleted. Might be useful for quick inspection.
-	builder.Build("build_"+params.output.String(), fmt.Sprintf("Creating filesystem %s", f.BaseModuleName()))
+	builder.Build("build_cpio_image", fmt.Sprintf("Creating filesystem %s", f.BaseModuleName()))
 }
 
 func (f *filesystem) buildFileContexts(ctx android.ModuleContext) android.Path {
-	builder := android.NewRuleBuilder(pctx, ctx).SandboxDisabled()
+	builder := android.NewRuleBuilder(pctx, ctx)
 	fcBin := android.PathForModuleOut(ctx, "file_contexts.bin")
 	builder.Command().BuiltTool("sefcontext_compile").
 		FlagWithOutput("-o ", fcBin).
@@ -1379,6 +1780,7 @@ var ro_mount_points = []string{
 
 func (f *filesystem) buildPropFile(ctx android.ModuleContext) (android.Path, android.Paths) {
 	var deps android.Paths
+	var propFileDeps android.Paths
 	var lines []string
 	addStr := func(name string, value string) {
 		lines = append(lines, fmt.Sprintf("%s=%s", name, value))
@@ -1388,13 +1790,18 @@ func (f *filesystem) buildPropFile(ctx android.ModuleContext) (android.Path, and
 		deps = append(deps, path)
 	}
 
-	addStr("fs_type", f.fsType(ctx).String())
+	fst := f.fsType(ctx)
+	addStr("fs_type", fst.String())
 	addStr("mount_point", proptools.StringDefault(f.properties.Mount_point, "/"))
 	addStr("use_dynamic_partition_size", "true")
-	addPath("ext_mkuserimg", ctx.Config().HostToolPath(ctx, "mkuserimg_mke2fs"))
-	// b/177813163 deps of the host tools have to be added. Remove this.
-	for _, t := range []string{"mke2fs", "e2fsdroid", "tune2fs"} {
-		deps = append(deps, ctx.Config().HostToolPath(ctx, t))
+	if fst == ext4Type {
+		addPath("ext_mkuserimg", ctx.Config().HostToolPath(ctx, "mkuserimg_mke2fs"))
+		// b/177813163 deps of the host tools have to be added. Remove this.
+		for _, t := range []string{"mke2fs", "e2fsdroid", "tune2fs"} {
+			deps = append(deps, ctx.Config().HostToolPath(ctx, t))
+		}
+	} else if fst == vfatType || fst == vfat12Type || fst == vfat16Type || fst == vfat32Type {
+		addPath("mtools", ctx.Config().HostToolPath(ctx, "mtools"))
 	}
 
 	if proptools.Bool(f.properties.Use_avb) {
@@ -1410,6 +1817,7 @@ func (f *filesystem) buildPropFile(ctx android.ModuleContext) (android.Path, and
 		avbAddHashTreeFooterArgs, avbAddHashTreeFooterDeps := f.getAvbAddHashtreeFooterArgs(ctx)
 		addStr("avb_add_hashtree_footer_args", avbAddHashTreeFooterArgs)
 		deps = append(deps, avbAddHashTreeFooterDeps...)
+		propFileDeps = append(propFileDeps, avbAddHashTreeFooterDeps...)
 	}
 
 	if f.properties.File_contexts != nil && f.properties.Precompiled_file_contexts != nil {
@@ -1441,7 +1849,6 @@ func (f *filesystem) buildPropFile(ctx android.ModuleContext) (android.Path, and
 		addStr("disable_sparse", "true")
 	}
 
-	fst := f.fsType(ctx)
 	switch fst {
 	case erofsType:
 		// Add erofs properties
@@ -1465,6 +1872,10 @@ func (f *filesystem) buildPropFile(ctx android.ModuleContext) (android.Path, and
 
 		if proptools.Bool(f.properties.Erofs.Enable_dedupe) {
 			addStr("erofs_enable_dedupe", "true")
+		}
+
+		if proptools.Bool(f.properties.Erofs.Enable_fragments) {
+			addStr("erofs_enable_fragments", "true")
 		}
 
 	case f2fsType:
@@ -1523,9 +1934,10 @@ func (f *filesystem) buildPropFile(ctx android.ModuleContext) (android.Path, and
 	android.WriteFileRule(ctx, propFilePreProcessing, strings.Join(lines, "\n"))
 	propFile := android.PathForModuleOut(ctx, "prop")
 	ctx.Build(pctx, android.BuildParams{
-		Rule:   textFileProcessorRule,
-		Input:  propFilePreProcessing,
-		Output: propFile,
+		Rule:      textFileProcessorRule,
+		Input:     propFilePreProcessing,
+		Implicits: propFileDeps,
+		Output:    propFile,
 	})
 	return propFile, deps
 }
@@ -1539,6 +1951,7 @@ func (f *filesystem) buildPropFileForMiscInfo(ctx android.ModuleContext) android
 
 	addStr("use_dynamic_partition_size", "true")
 	addStr("ext_mkuserimg", "mkuserimg_mke2fs")
+	addStr("mtools", "mtools")
 
 	addStr("building_"+f.partitionName()+"_image", "true")
 	addStr(f.partitionName()+"_fs_type", f.fsType(ctx).String())
@@ -1587,6 +2000,9 @@ func (f *filesystem) buildPropFileForMiscInfo(ctx android.ModuleContext) android
 		}
 		if proptools.Bool(f.properties.Erofs.Enable_dedupe) {
 			addStr("erofs_enable_dedupe", "true")
+		}
+		if proptools.Bool(f.properties.Erofs.Enable_fragments) {
+			addStr("erofs_enable_fragments", "true")
 		}
 
 	case f2fsType:
@@ -1669,6 +2085,10 @@ func (f *filesystem) getAvbAddHashtreeFooterArgs(ctx android.ModuleContext) (str
 	} else if android.InList(f.partitionName(), []string{"system", "system_ext", "product"}) {
 		avb_add_hashtree_footer_args += fmt.Sprintf(" --prop com.android.build.%s.security_patch:%s", f.partitionName(), ctx.Config().PlatformSecurityPatch())
 	}
+	if f.microdroidVendorRootDigest != nil {
+		avb_add_hashtree_footer_args += fmt.Sprintf(" --prop_from_file com.android.build.microdroid-vendor.root_digest:%s", f.microdroidVendorRootDigest)
+		deps = append(deps, f.microdroidVendorRootDigest)
+	}
 	return avb_add_hashtree_footer_args, deps
 }
 
@@ -1694,7 +2114,7 @@ func (f *filesystem) checkFsTypePropertyError(ctx android.ModuleContext, t fsTyp
 	}
 }
 
-func includeFilesRootDir(ctx android.ModuleContext) (rootDirs android.Paths, partitions android.Paths) {
+func includeFilesRootDir(ctx android.ModuleContext) (rootDirs android.WritableDirectoryPaths, partitions android.Paths) {
 	ctx.VisitDirectDepsProxyWithTag(interPartitionInstallDependencyTag, func(m android.ModuleProxy) {
 		if fsProvider, ok := android.OtherModuleProvider(ctx, m, FilesystemProvider); ok {
 			rootDirs = append(rootDirs, fsProvider.RootDir)
@@ -1732,9 +2152,10 @@ func (f *filesystem) hasOrIsRecovery(ctx android.ModuleContext) bool {
 func (f *filesystem) buildCpioImage(
 	ctx android.ModuleContext,
 	builder *android.RuleBuilder,
-	rootDir android.OutputPath,
+	rootDir android.WritableDirectoryPath,
+	configFile android.Path,
 	compressed bool,
-) (android.Path, android.Paths) {
+) (android.Path, android.WritableDirectoryPaths) {
 	if proptools.Bool(f.properties.Use_avb) {
 		ctx.PropertyErrorf("use_avb", "signing compresed cpio image using avbtool is not supported."+
 			"Consider adding this to bootimg module and signing the entire boot image.")
@@ -1749,7 +2170,9 @@ func (f *filesystem) buildCpioImage(
 	output := android.PathForModuleOut(ctx, f.installFileName())
 	cmd := builder.Command().
 		BuiltTool("mkbootfs").
+		FlagWithInput("-f ", configFile).
 		Implicit(f.fileystemStagingDirTimestamp(ctx)).
+		ImplicitDirectory(rootDir).
 		Text(rootDir.String()) // input directory
 
 	for i := range len(rootDirs) {
@@ -1797,12 +2220,15 @@ var validPartitions = []string{
 	"vendor_ramdisk-test-harness",
 	"debug_ramdisk",
 	"test_harness_ramdisk",
+	"ota_recovery_ramdisk",
+	"ota_recovery_dlkm",
+	"android_esp",
 }
 
 func (f *filesystem) buildEventLogtagsFile(
 	ctx android.ModuleContext,
 	builder *android.RuleBuilder,
-	rebasedDir android.OutputPath,
+	rebasedDir android.WritableDirectoryPath,
 	fullInstallPaths *[]FullInstallPathInfo,
 	platformGeneratedFiles *[]string,
 ) {
@@ -1811,9 +2237,9 @@ func (f *filesystem) buildEventLogtagsFile(
 	}
 
 	etcPath := rebasedDir.Join(ctx, "etc")
-	eventLogtagsPath := etcPath.Join(ctx, "event-log-tags")
-	builder.Command().Text("mkdir").Flag("-p").Text(etcPath.String())
-	builder.Command().Text("cp").Input(android.MergedLogtagsPath(ctx)).Text(eventLogtagsPath.String())
+	eventLogtagsPath := etcPath.JoinFile(ctx, "event-log-tags")
+	builder.Command().BuiltTool("mkdir").Flag("-p").Text(etcPath.String())
+	builder.Command().BuiltTool("cp").Input(android.MergedLogtagsPath(ctx)).Text(eventLogtagsPath.String())
 
 	installPath := android.PathForModuleInPartitionInstall(ctx, f.PartitionType(), "etc", "event-log-tags")
 	*fullInstallPaths = append(*fullInstallPaths, FullInstallPathInfo{
@@ -1824,11 +2250,55 @@ func (f *filesystem) buildEventLogtagsFile(
 	f.appendToEntry(ctx, eventLogtagsPath)
 	*platformGeneratedFiles = append(*platformGeneratedFiles, installPath.String())
 }
+func (f *filesystem) buildSysconfigFiles(
+	ctx android.ModuleContext,
+	builder *android.RuleBuilder,
+	rebasedDir android.WritableDirectoryPath,
+	sysconfigInputs android.Paths,
+	fullInstallPaths *[]FullInstallPathInfo,
+	platformGeneratedFiles *[]string,
+) {
+	if len(sysconfigInputs) == 0 {
+		return
+	}
+
+	etcSysconfigPath := rebasedDir.Join(ctx, "etc", "sysconfig")
+	builder.Command().BuiltTool("mkdir").Flag("-p").Text(etcSysconfigPath.String())
+
+	// We currently restrict the merging feature to preinstalled-packages-*.xml allowlist
+	// files rather than all sysconfig XML files.
+	filename := "preinstalled-packages-merged-" + f.PartitionType() + ".xml"
+	outputPath := etcSysconfigPath.JoinFile(ctx, filename)
+
+	// To satisfy Siso's strict directory tree ownership rules (which forbid declaring file
+	// outputs inside a parent directory output like the staging directory) and to prevent
+	// Soong's static dependency check (dangling rules check) from failing:
+	// 1. We run merge_sysconfig to output to a private intermediateOutput file outside staging.
+	// 2. We copy intermediateOutput to the staging path (outputPath) as raw text/commands,
+	//    avoiding declaring outputPath as a Siso output.
+	// 3. We point downstream installation rules (fullInstallPaths) to read from intermediateOutput
+	//    so Siso has a valid declared target for the dependency chain.
+	intermediateOutput := android.PathForModuleOut(ctx, "sysconfig", filename)
+	builder.Command().
+		BuiltTool("merge_sysconfig").
+		Output(intermediateOutput).
+		Inputs(sysconfigInputs)
+	builder.Command().BuiltTool("cp").Input(intermediateOutput).Text(outputPath.String())
+
+	installPath := android.PathForModuleInPartitionInstall(ctx, f.PartitionType(), "etc", "sysconfig", filename)
+	*fullInstallPaths = append(*fullInstallPaths, FullInstallPathInfo{
+		FullInstallPath: installPath,
+		SourcePath:      intermediateOutput,
+	})
+
+	f.appendToEntry(ctx, outputPath)
+	*platformGeneratedFiles = append(*platformGeneratedFiles, installPath.String())
+}
 
 func (f *filesystem) BuildLinkerConfigFile(
 	ctx android.ModuleContext,
 	builder *android.RuleBuilder,
-	rebasedDir android.OutputPath,
+	rebasedDir android.WritableDirectoryPath,
 	fullInstallPaths *[]FullInstallPathInfo,
 	platformGeneratedFiles *[]string,
 ) {
@@ -1839,8 +2309,10 @@ func (f *filesystem) BuildLinkerConfigFile(
 	provideModules, _ := f.getLibsForLinkerConfig(ctx)
 	intermediateOutput := android.PathForModuleOut(ctx, "linker.config.pb")
 	linkerconfig.BuildLinkerConfig(ctx, android.PathsForModuleSrc(ctx, f.properties.Linker_config.Linker_config_srcs), provideModules, nil, intermediateOutput)
-	output := rebasedDir.Join(ctx, "etc", "linker.config.pb")
-	builder.Command().Text("cp").Input(intermediateOutput).Output(output)
+	output := rebasedDir.JoinFile(ctx, "etc", "linker.config.pb")
+	// Copy to staging directory without declaring output to prevent Siso directory ownership conflicts
+	// (see detailed explanation in buildSysconfigFiles above).
+	builder.Command().BuiltTool("cp").Input(intermediateOutput).Text(output.String())
 
 	installPath := android.PathForModuleInPartitionInstall(ctx, f.PartitionType(), "etc", "linker.config.pb")
 	*fullInstallPaths = append(*fullInstallPaths, FullInstallPathInfo{
@@ -1858,7 +2330,7 @@ func (f *filesystem) BuildLinkerConfigFile(
 func (f *filesystem) assembleVintfs(
 	ctx android.ModuleContext,
 	builder *android.RuleBuilder,
-	rebasedDir android.OutputPath,
+	rebasedDir android.WritableDirectoryPath,
 	fullInstallPaths *[]FullInstallPathInfo,
 	platformGeneratedFiles *[]string,
 ) {
@@ -1870,9 +2342,11 @@ func (f *filesystem) assembleVintfs(
 	if f.PartitionType() == "recovery" {
 		// https://cs.android.com/android/_/android/platform/build/+/045a3d6a3e359633a14853a5a5e1e4f2a11cbdae:core/base_rules.mk;l=562;drc=41cada8d4e9b91386d9b691c4ae485425ef6a62e;bpv=1;bpt=0
 		pathPrefix = "root/system" // vintf manifests are not installed in root.
+	} else if f.PartitionType() == "ota_recovery_ramdisk" {
+		pathPrefix = "system"
 	}
 	vintfInStagingDir := rebasedDir.Join(ctx, pathPrefix, "etc", "vintf", "manifest")
-	builder.Command().Text("mkdir").Flag("-p").Text(vintfInStagingDir.String())
+	builder.Command().BuiltTool("mkdir").Flag("-p").Text(vintfInStagingDir.String())
 
 	for _, vintf := range f.UniqueVintfFragmentsPaths {
 		soongAssembledVintf := android.PathForModuleOut(ctx, "assemble_vintf", vintf.Base())
@@ -1881,8 +2355,10 @@ func (f *filesystem) assembleVintfs(
 			Input:  vintf,
 			Output: soongAssembledVintf,
 		})
-		soongAssembledVintfInStagingDir := vintfInStagingDir.Join(ctx, vintf.Base())
-		builder.Command().Text("cp").Input(soongAssembledVintf).Output(soongAssembledVintfInStagingDir)
+		soongAssembledVintfInStagingDir := vintfInStagingDir.JoinFile(ctx, vintf.Base())
+		// Copy to staging directory without declaring output to prevent Siso directory ownership conflicts
+		// (see detailed explanation in buildSysconfigFiles above).
+		builder.Command().BuiltTool("cp").Input(soongAssembledVintf).Text(soongAssembledVintfInStagingDir.String())
 		f.appendToEntry(ctx, soongAssembledVintfInStagingDir)
 
 		installPath := android.PathForModuleInPartitionInstall(ctx, f.PartitionType(), pathPrefix, "etc", "vintf", "manifest", vintf.Base())
@@ -1912,7 +2388,7 @@ var _ android.AndroidMkEntriesProvider = (*filesystem)(nil)
 
 // Implements android.AndroidMkEntriesProvider
 func (f *filesystem) AndroidMkEntries() []android.AndroidMkEntries {
-	return []android.AndroidMkEntries{android.AndroidMkEntries{
+	return []android.AndroidMkEntries{{
 		Class:      "ETC",
 		OutputFile: android.OptionalPathForPath(f.output),
 		ExtraEntries: []android.AndroidMkExtraEntriesFunc{
@@ -1927,6 +2403,9 @@ func (f *filesystem) AndroidMkEntries() []android.AndroidMkEntries {
 				}
 				entries.SetString("LOCAL_FILESYSTEM_AVB_ALGORITHM", proptools.StringDefault(f.properties.Avb_algorithm, "SHA256_RSA4096"))
 				entries.SetBoolIfTrue(fmt.Sprintf("BOARD_%s_IMAGE_NO_FLASHALL", strings.ToUpper(f.Name())), proptools.Bool(f.properties.No_flashall))
+				if f.erofsCompressHints != nil {
+					entries.SetString("LOCAL_FILESYSTEM_EROFS_COMPRESS_HINTS", f.erofsCompressHints.String())
+				}
 			},
 		},
 	}}
@@ -1956,11 +2435,24 @@ func (f *filesystem) SignedOutputPath() android.Path {
 	return nil
 }
 
-// Filter the result of GatherPackagingSpecs to discard items targeting outside "system" partition.
-// Note that "apex" module installs its contents to "apex"(fake partition) as well
-// for symbol lookup by imitating "activated" paths.
+// Gather packaging specs for this filesystem, filtering them using the partition-specific
+// FilterPackagingSpec (which also filters out explicitly overridden modules) and modifying
+// them using ModifyPackagingSpec.
 func (f *filesystem) gatherFilteredPackagingSpecs(ctx android.ModuleContext) map[string]android.PackagingSpec {
-	return f.PackagingBase.GatherPackagingSpecsWithFilterAndModifier(ctx, f.filesystemBuilder.FilterOverriddenModulesTransitivePackagingSpecs, f.filesystemBuilder.FilterPackagingSpec, f.filesystemBuilder.ModifyPackagingSpec)
+	return f.PackagingBase.GatherPackagingSpecsWithFilterAndModifier(ctx, f.filesystemBuilder.FilterPackagingSpec, f.filesystemBuilder.ModifyPackagingSpec)
+}
+
+// gatherSpecsIncludingApex gathers all packaging specs including APEX modules without filtering them out.
+// This is used by image boundary verification (VerifyImageBoundary) to ensure APEX modules and their
+// contents are fully evaluated against allowed source groups.
+func (f *filesystem) gatherSpecsIncludingApex(ctx android.ModuleContext) map[string]android.PackagingSpec {
+	filter := func(ps android.PackagingSpec) bool {
+		if ps.SkipInstall() {
+			return false
+		}
+		return true
+	}
+	return f.PackagingBase.GatherPackagingSpecsWithFilterAndModifier(ctx, filter, f.filesystemBuilder.ModifyPackagingSpec)
 }
 
 func (f *filesystem) gatherOwners(specs map[string]android.PackagingSpec) []InstalledModuleInfo {
@@ -1996,7 +2488,7 @@ func (f *filesystem) systemOtherFiles(ctx android.ModuleContext) map[string]andr
 		spec.SetRelPathInPackage(strings.TrimPrefix(spec.RelPathInPackage(), "system_other/"))
 		spec.SetPartition("system_other")
 	}
-	return f.PackagingBase.GatherPackagingSpecsWithFilterAndModifier(ctx, nil, filter, modifier)
+	return f.PackagingBase.GatherPackagingSpecsWithFilterAndModifier(ctx, filter, modifier)
 }
 
 func sha1sum(values []string) string {
@@ -2119,6 +2611,8 @@ func assertMaxImageSize(builder *android.RuleBuilder, image android.Path, maxSiz
 		`fi`,
 		image, maxSize)
 	cmd.Implicit(image)
+	cmd.ImplicitBuiltTool("stat")
+	cmd.ImplicitBuiltTool("tr")
 }
 
 // addAutogeneratedRroDeps walks the transitive closure of vendor and product partitions.
@@ -2179,13 +2673,13 @@ func addAutogeneratedRroDeps(ctx android.BottomUpMutatorContext) {
 		}
 		if apexInfo, ok := android.OtherModuleProvider(ctx, child, android.ApexInfoProvider); !ok || apexInfo.ApexVariationName == "" {
 			if vendorOverlay := overlayModuleName(child, "vendor"); ctx.OtherModuleExists(vendorOverlay) && thisPartition == "vendor" {
-				ctx.AddFarVariationDependencies(nil, dependencyTagWithVisibilityEnforcementBypass, vendorOverlay)
+				ctx.AddFarVariationDependencies(ctx.Config().AndroidFirstDeviceTarget.Variations(), dependencyTagWithVisibilityEnforcementBypass, vendorOverlay)
 			}
 			if productOverlay := overlayModuleName(child, "product"); ctx.OtherModuleExists(productOverlay) && thisPartition == "product" {
-				ctx.AddFarVariationDependencies(nil, dependencyTagWithVisibilityEnforcementBypass, productOverlay)
+				ctx.AddFarVariationDependencies(ctx.Config().AndroidFirstDeviceTarget.Variations(), dependencyTagWithVisibilityEnforcementBypass, productOverlay)
 			}
 			if productCharacteristics := productCharacteristicsOverlayModuleName(child); ctx.OtherModuleExists(productCharacteristics) && thisPartition == "product" {
-				ctx.AddFarVariationDependencies(nil, dependencyTagWithVisibilityEnforcementBypass, productCharacteristics)
+				ctx.AddFarVariationDependencies(ctx.Config().AndroidFirstDeviceTarget.Variations(), dependencyTagWithVisibilityEnforcementBypass, productCharacteristics)
 			}
 		}
 
@@ -2208,38 +2702,40 @@ func setCommonFilesystemInfo(ctx android.ModuleContext, m Filesystem) {
 }
 
 // Runs checkvintf on the staging directory of the filesystem.
-func (f *filesystem) checkVintf(ctx android.ModuleContext, rebasedDir android.OutputPath) android.Path {
+func (f *filesystem) checkVintf(ctx android.ModuleContext, rebasedDir android.WritableDirectoryPath) android.Path {
 	if !proptools.Bool(f.properties.Check_vintf) {
 		return nil
 	}
 	checkVintfLog := android.PathForModuleOut(ctx, "vintf", "check_vintf_"+f.PartitionType()+".log")
 	extractedApexDir := android.PathForModuleOut(ctx, "vintf", "apex_extracted")
 
-	builder := android.NewRuleBuilder(pctx, ctx).SandboxDisabled()
-	// Use apexd_host to extract the apexes of this partition to an intermediate location.
-	// This intermediate location will be subsequently used by checkvintf.
-	cmd := builder.Command()
-	cmd.Textf("rm -rf %s", checkVintfLog).
-		Textf("rm -rf %s && mkdir -p %s && ", extractedApexDir.String(), extractedApexDir.String()).
+	builder := android.NewRuleBuilder(pctx, ctx)
+	builder.Command().BuiltTool("rm").Flag("-rf").Text(checkVintfLog.String())
+	builder.Command().BuiltTool("rm").Flag("-rf").Text(extractedApexDir.String())
+	builder.Command().BuiltTool("mkdir").Flag("-p").Text(extractedApexDir.String())
+
+	rootDir := android.PathForModuleOutDir(ctx, f.PartitionType())
+	builder.Command().
 		BuiltTool("apexd_host").
 		FlagWithArg(fmt.Sprintf(" --%s_path ", f.PartitionType()), rebasedDir.String()).
-		FlagWithArg(" --apex_path ", extractedApexDir.String())
+		FlagWithArg(" --apex_path ", extractedApexDir.String()).
+		ImplicitDirectory(rootDir)
 
 	if f.PartitionType() == "system" {
-		cmd.Textf(" && ").
-			BuiltTool("checkvintf").
+		cmd := builder.Command()
+		cmd.BuiltTool("checkvintf").
 			Flag("--check-one").
 			Implicit(f.fileystemStagingDirTimestamp(ctx)).
 			FlagWithArg("--dirmap ", fmt.Sprintf("/system:%s", rebasedDir.String())).
 			FlagWithArg("--dirmap ", fmt.Sprintf("/apex:%s", extractedApexDir.String())).
 			FlagWithOutput(">> ", checkVintfLog).
 			Flag("2>&1 ").
-			Textf(" || ( cat %s && exit 1 ); ", checkVintfLog.String())
+			Text(" || ( ").BuiltTool("cat").Text(checkVintfLog.String()).Text(" && exit 1 ); ")
 	} else {
 		// checkvintf against each device sku
 		for _, vendorSku := range deviceSkusForCheckVintf(ctx) {
-			cmd.Textf(" && ").
-				BuiltTool("checkvintf").
+			cmd := builder.Command()
+			cmd.BuiltTool("checkvintf").
 				Flag("--check-one").
 				Implicit(f.fileystemStagingDirTimestamp(ctx)).
 				FlagWithArg("--dirmap ", fmt.Sprintf("/vendor:%s", rebasedDir.String())).
@@ -2247,7 +2743,7 @@ func (f *filesystem) checkVintf(ctx android.ModuleContext, rebasedDir android.Ou
 				FlagWithArg("--property ", "ro.boot.product.vendor.sku="+vendorSku).
 				FlagWithOutput(">> ", checkVintfLog).
 				Flag("2>&1 ").
-				Textf(" || ( cat %s && exit 1 ); ", checkVintfLog.String())
+				Text(" || ( ").BuiltTool("cat").Text(checkVintfLog.String()).Text(" && exit 1 ); ")
 		}
 	}
 
@@ -2277,4 +2773,51 @@ func odmSkusForCheckVintf(ctx android.ModuleContext) []string {
 		return []string{""}
 	}
 	return ctx.Config().OdmManifestSkus()
+}
+
+type PartitionStagingInfo struct {
+	RebasedDir android.WritableDirectoryPath
+	RootDir    android.WritableDirectoryPath
+	Output     android.Path
+}
+
+// partitionStagingInfo returns the staging info (rebased staging directory path, root directory path,
+// and output target path) for the given partition type. If the partition is optional
+// and not built, it returns the corresponding subdirectory in its parent partition
+// (e.g. system/product if product is not built).
+func partitionStagingInfo(ctx android.ModuleContext, partitions map[string]FilesystemInfo,
+	partitionType string) (PartitionStagingInfo, bool) {
+
+	fsInfo, ok := partitions[partitionType]
+
+	if ok {
+		return PartitionStagingInfo{
+			RebasedDir: fsInfo.RebasedDir,
+			RootDir:    fsInfo.RootDir,
+			Output:     fsInfo.Output,
+		}, true
+	}
+
+	switch partitionType {
+	case "odm":
+		if vendorFsInfo, ok := partitions["vendor"]; ok {
+			partitionStagingDir := vendorFsInfo.RebasedDir.Join(ctx, partitionType)
+			return PartitionStagingInfo{
+				RebasedDir: partitionStagingDir,
+				RootDir:    vendorFsInfo.RootDir,
+				Output:     vendorFsInfo.Output,
+			}, true
+		}
+	case "product", "system_ext":
+		if systemFsInfo, ok := partitions["system"]; ok {
+			partitionStagingDir := systemFsInfo.RebasedDir.Join(ctx, partitionType)
+			return PartitionStagingInfo{
+				RebasedDir: partitionStagingDir,
+				RootDir:    systemFsInfo.RootDir,
+				Output:     systemFsInfo.Output,
+			}, true
+		}
+	}
+
+	return PartitionStagingInfo{}, false
 }

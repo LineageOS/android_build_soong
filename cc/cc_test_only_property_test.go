@@ -27,7 +27,10 @@ import (
 
 func TestTestOnlyProvider(t *testing.T) {
 	t.Parallel()
-	ctx := prepareForCcTest.RunTestWithBp(t, `
+	ctx := android.GroupFixturePreparers(
+		prepareForCcTest,
+		PrepareForAsanTest,
+	).RunTestWithBp(t, `
                 // These should be test-only
                 cc_fuzz { name: "cc-fuzz" }
                 cc_test { name: "cc-test", gtest:false }
@@ -76,6 +79,7 @@ func TestTestOnlyInTeamsProto(t *testing.T) {
 	ctx := android.GroupFixturePreparers(
 		android.PrepareForTestWithTeamBuildComponents,
 		prepareForCcTest,
+		PrepareForAsanTest,
 		android.FixtureRegisterWithContext(func(ctx android.RegistrationContext) {
 			ctx.RegisterParallelSingletonType("all_teams", android.AllTeamsFactory)
 		}),

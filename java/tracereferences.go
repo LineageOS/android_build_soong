@@ -20,21 +20,24 @@ import (
 	"github.com/google/blueprint"
 )
 
+var traceReferencesCmd = pctx.HostTool("tracereferences")
+
 var traceReferences = pctx.AndroidStaticRule("traceReferences",
 	blueprint.RuleParams{
-		Command: `${config.TraceReferencesCmd} ` +
+		Command2: blueprint.NewCommand(
+			`PATH=${config.JavaToolchain}:$$PATH `,
+			traceReferencesCmd,
 			// Note that we suppress missing def errors, as we're only interested
 			// in the direct deps between the sources and target.
-			`--map-diagnostics:MissingDefinitionsDiagnostic error none ` +
-			`--keep-rules ` +
-			`--output ${out} ` +
-			`--target ${in} ` +
+			` --map-diagnostics:MissingDefinitionsDiagnostic error none `,
+			`--keep-rules `,
+			`--output ${out} `,
+			`--target ${in} `,
 			// `--source` and `--lib` are already prepended to each
 			// jar reference in the sources and libs joined string args.
-			`${sources} ` +
+			`${sources} `,
 			`${libs}`,
-		CommandDeps:     []string{"${config.TraceReferencesCmd}"},
-		SandboxDisabled: true,
+		),
 	}, "sources", "libs")
 
 // Generates keep rules in output corresponding to any references from sources

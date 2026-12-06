@@ -79,14 +79,17 @@ func TestTidyFlagsWarningsAsErrors(t *testing.T) {
 		})
 	}
 	for _, test := range testCases {
+		fixture := prepareForCcTest
 		if test.errorMsg != "" {
-			testCcError(t, test.errorMsg, test.bp)
-			continue
+			fixture = fixture.ExtendWithErrorHandler(android.FixtureExpectsAtLeastOneErrorMatchingPattern(test.errorMsg))
 		}
 		variant := "android_arm64_armv8-a_shared"
-		ctx := testCc(t, test.bp)
+		result := fixture.RunTestWithBp(t, test.bp)
 		t.Run("caseTidyFlags", func(t *testing.T) {
-			flags := ctx.ModuleForTests(t, test.libName, variant).Rule("clangTidy").Args["tidyFlags"]
+			if test.errorMsg != "" {
+				return
+			}
+			flags := result.ModuleForTests(t, test.libName, variant).Rule("clangTidy").Args["tidyFlags"]
 			for _, flag := range test.flags {
 				if !strings.Contains(flags, flag) {
 					t.Errorf("tidyFlags %v for %s does not contain %s.", flags, test.libName, flag)
@@ -257,7 +260,7 @@ func TestWithGeneratedCode(t *testing.T) {
 		cc_library_shared {
 			name: "libfoo",
 			srcs: ["foo_1.y", "foo_2.yy", "foo_3.l", "foo_4.ll", "foo_5.proto",
-			       "foo_6.aidl", "foo_7.rscript", "foo_8.fs", "foo_9.sysprop",
+			       "foo_6.aidl", "foo_9.sysprop",
 			       "foo_src.cpp"],
 			tidy: true,
 		}`

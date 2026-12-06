@@ -6,6 +6,7 @@ cc_library_static {
     name: "libbuildversion",
     host_supported: true,
     recovery_available: true,
+    ota_recovery_ramdisk_available: true,
     srcs: ["libbuildversion.cpp"],
     export_include_dirs: ["include"],
     cflags: ["-fvisibility=hidden"],

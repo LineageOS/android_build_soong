@@ -18,6 +18,7 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"sync"
 	"time"
@@ -58,7 +59,7 @@ func UpdateBuildIdDir(path string) error {
 	}
 
 	// Collect build-id -> file mapping from ELF files in the symbols directory.
-	concurrency := 8
+	concurrency := runtime.NumCPU()
 	done := make(chan error)
 	buildIdToFile := make(map[string]string)
 	var mu sync.Mutex

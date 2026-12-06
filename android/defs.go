@@ -18,7 +18,6 @@ import (
 	"fmt"
 	"path/filepath"
 	"strings"
-	"unicode"
 
 	"github.com/google/blueprint"
 	"github.com/google/blueprint/proptools"
@@ -61,16 +60,6 @@ var (
 		},
 		"cpFlags", "extraCmds")
 
-	// A copy rule wrapped with bash.
-	CpWithBash = pctx.AndroidStaticRule("CpWithBash",
-		blueprint.RuleParams{
-			Command2: blueprint.NewCommand(
-				"/bin/bash -c \"rm -f $out && cp $cpFlags $cpPreserveSymlinks $in $out$extraCmds\""),
-			Description:     "cp $out",
-			SandboxDisabled: true,
-		},
-		"cpFlags", "extraCmds")
-
 	// A copy rule that doesn't preserve symlinks.
 	CpNoPreserveSymlink = pctx.AndroidStaticRule("CpNoPreserveSymlink",
 		blueprint.RuleParams{
@@ -97,15 +86,6 @@ var (
 		},
 		"cpFlags", "extraCmds")
 
-	// A copy executable rule wrapped with bash
-	CpExecutableWithBash = pctx.AndroidStaticRule("CpExecutableWithBash",
-		blueprint.RuleParams{
-			Command2: blueprint.NewCommand(
-				"/bin/bash -c \"(", Rm, " -f $out && ", Cp, " $cpFlags $cpPreserveSymlinks $in $out ) && (", Chmod, " +x $out$extraCmds )\""),
-			Description: "cp $out",
-		},
-		"cpFlags", "extraCmds")
-
 	// A timestamp touch rule.
 	TouchRule = pctx.AndroidStaticRule("TouchRule",
 		blueprint.RuleParams{
@@ -119,16 +99,6 @@ var (
 			Command2: blueprint.NewCommand(
 				Rm, " -f $out && ", Ln, " -f -s $fromPath $out"),
 			Description: "symlink $out",
-		},
-		"fromPath")
-
-	// A symlink rule wrapped with bash
-	SymlinkWithBash = pctx.AndroidStaticRule("SymlinkWithBash",
-		blueprint.RuleParams{
-			Command2: blueprint.NewCommand(
-				"/bin/bash -c \"", Rm, " -f $out && ", Ln, " -sfn $fromPath $out\""),
-			Description:     "symlink $out",
-			SandboxDisabled: true,
 		},
 		"fromPath")
 
@@ -174,8 +144,7 @@ var (
 
 	MergeZipsRule = pctx.AndroidStaticRule("MergeZips",
 		blueprint.RuleParams{
-			Command2:        blueprint.NewCommand(MergeZips, " -s $out $in"),
-			SandboxDisabled: true,
+			Command2: blueprint.NewCommand(MergeZips, " -s $out $in"),
 		})
 
 	AssembleVintfRule = pctx.StaticRule("AssembleVintfRule", blueprint.RuleParams{
@@ -199,16 +168,18 @@ var (
 
 	// Used for processes that need significant RAM to ensure there are not too many running in parallel.
 	highmemPool = blueprint.NewBuiltinPool("highmem_pool")
+
+	// Used for processes that need somewhat significant RAM to ensure there are not too many running in parallel.
+	midmemPool = blueprint.NewBuiltinPool("midmem_pool")
 )
 
 var (
 	initToyboxTool = func(name string) func(PathContext) blueprint.HostToolParams {
 		return func(pc PathContext) blueprint.HostToolParams {
-			varName := string(unicode.ToUpper(rune(name[0]))) + name[1:]
-			depsName := varName + "-deps"
 			return blueprint.HostToolParams{
+				Name:  name,
 				Value: fmt.Sprintf("prebuilts/build-tools/path/%s/%s", pc.Config().PrebuiltOS(), name),
-				Deps:  []string{depsName},
+				Deps:  toyboxToolDeps(pc, name).Strings(),
 			}
 		}
 	}
@@ -228,6 +199,7 @@ var (
 	Echo      = pctx.HostToolFunc(initToyboxTool("echo"))
 	Egrep     = pctx.HostToolFunc(initToyboxTool("egrep"))
 	Env       = pctx.HostToolFunc(initToyboxTool("env"))
+	Expr      = pctx.HostToolFunc(initToyboxTool("expr"))
 	File      = pctx.HostToolFunc(initToyboxTool("file"))
 	Find      = pctx.HostToolFunc(initToyboxTool("find"))
 	Getconf   = pctx.HostToolFunc(initToyboxTool("getconf"))
@@ -288,6 +260,49 @@ var (
 	CpIfChanged     = pctx.HostTool("cp_if_changed")
 	Zip2zip         = pctx.HostTool("zip2zip")
 
+	bashHostToolFunc = func(isSh bool) func(ctx PathContext) blueprint.HostToolParams {
+		symlinkName := "bash"
+		if isSh {
+			symlinkName = "sh"
+		}
+		return func(ctx PathContext) blueprint.HostToolParams {
+			switch ctx.Config().PrebuiltOS() {
+			case "linux-x86":
+				return blueprint.HostToolParams{
+					Value: "prebuilts/build-tools/path/linux-x86/" + symlinkName,
+					Deps: []string{
+						"prebuilts/build-tools/path/linux-x86/" + symlinkName,
+						"prebuilts/build-tools/linux-x86/bin/bash",
+						"prebuilts/build-tools/linux-x86/lib64/libc++.so",
+					},
+				}
+			case "linux-arm64":
+				return blueprint.HostToolParams{
+					Value: "prebuilts/build-tools/path/linux-arm64/" + symlinkName,
+					Deps: []string{
+						"prebuilts/build-tools/path/linux-arm64/" + symlinkName,
+						"prebuilts/build-tools/linux-arm64/bin/bash",
+						// Statically linked, no libc++.so
+					},
+				}
+			case "darwin-x86":
+				return blueprint.HostToolParams{
+					Value: "prebuilts/build-tools/path/darwin-x86/" + symlinkName,
+					Deps: []string{
+						"prebuilts/build-tools/path/darwin-x86/" + symlinkName,
+						"prebuilts/build-tools/darwin-x86/bin/bash",
+						"prebuilts/build-tools/darwin-x86/lib64/libc++.dylib",
+					},
+				}
+			default:
+				panic("No bash prebuilt for " + ctx.Config().PrebuiltOS())
+			}
+		}
+	}
+
+	Bash = pctx.HostToolFunc(bashHostToolFunc(false))
+	Sh   = pctx.HostToolFunc(bashHostToolFunc(true))
+
 	// prebuiltSymlinkHostTool returns a function that resolves a host tool symlink
 	// and its underlying real binary, ensuring both are added to the Ninja dependencies.
 	prebuiltSymlinkHostTool = func(symlinkName, realBinName string) func(ctx PathContext) blueprint.HostToolParams {
@@ -296,6 +311,7 @@ var (
 			realBin := ctx.Config().PrebuiltBuildTool(ctx, realBinName).String()
 
 			return blueprint.HostToolParams{
+				Name:  symlinkName,
 				Value: symlink,
 				Deps:  []string{symlink, realBin},
 			}
@@ -303,77 +319,115 @@ var (
 	}
 
 	Awk     = pctx.HostToolFunc(prebuiltSymlinkHostTool("awk", "one-true-awk"))
+	Python  = pctx.HostToolFunc(prebuiltSymlinkHostTool("python", "py3-cmd"))
 	Python3 = pctx.HostToolFunc(prebuiltSymlinkHostTool("python3", "py3-cmd"))
 	ZipInfo = pctx.HostToolFunc(prebuiltSymlinkHostTool("zipinfo", "ziptool"))
+	Openssl = pctx.HostToolFunc(prebuiltSymlinkHostTool("openssl", "openssl"))
+	Bzip2   = pctx.HostToolFunc(prebuiltSymlinkHostTool("bzip2", "bzip2"))
+	Xz      = pctx.HostToolFunc(prebuiltSymlinkHostTool("xz", "xz"))
+	Xzcat   = pctx.HostToolFunc(prebuiltSymlinkHostTool("xzcat", "xz"))
+	Diff    = pctx.HostToolFunc(prebuiltSymlinkHostTool("diff", "diff"))
 )
 
-var commonToyboxSymlinks = map[string]struct{}{
-	"basename":  {},
-	"cat":       {},
-	"chmod":     {},
-	"cmp":       {},
-	"comm":      {},
-	"cp":        {},
-	"cut":       {},
-	"date":      {},
-	"dd":        {},
-	"dirname":   {},
-	"dos2unix":  {},
-	"du":        {},
-	"echo":      {},
-	"egrep":     {},
-	"env":       {},
-	"file":      {},
-	"find":      {},
-	"getconf":   {},
-	"getopt":    {},
-	"grep":      {},
-	"gzip":      {},
-	"head":      {},
-	"id":        {},
-	"install":   {},
-	"ln":        {},
-	"ls":        {},
-	"md5sum":    {},
-	"mkdir":     {},
-	"mktemp":    {},
-	"mv":        {},
-	"nl":        {},
-	"od":        {},
-	"paste":     {},
-	"patch":     {},
-	"printf":    {},
-	"pwd":       {},
-	"readlink":  {},
-	"realpath":  {},
-	"rm":        {},
-	"rmdir":     {},
-	"sed":       {},
-	"seq":       {},
-	"setsid":    {},
-	"sha1sum":   {},
-	"sha256sum": {},
-	"sha512sum": {},
-	"sleep":     {},
-	"sort":      {},
-	"stat":      {},
-	"tail":      {},
-	"tar":       {},
-	"tee":       {},
-	"test":      {},
-	"timeout":   {},
-	"touch":     {},
-	"tr":        {},
-	"true":      {},
-	"truncate":  {},
-	"uname":     {},
-	"uniq":      {},
-	"unix2dos":  {},
-	"wc":        {},
-	"which":     {},
-	"whoami":    {},
-	"xargs":     {},
-	"xxd":       {},
+var commonToyboxSymlinks = map[string]blueprint.HostTool{
+	"basename":  Basename,
+	"cat":       Cat,
+	"chmod":     Chmod,
+	"cmp":       Cmp,
+	"comm":      Comm,
+	"cp":        Cp,
+	"cut":       Cut,
+	"date":      Date,
+	"dd":        Dd,
+	"dirname":   Dirname,
+	"dos2unix":  Dos2unix,
+	"du":        Du,
+	"echo":      Echo,
+	"egrep":     Egrep,
+	"env":       Env,
+	"expr":      Expr,
+	"file":      File,
+	"find":      Find,
+	"getconf":   Getconf,
+	"getopt":    Getopt,
+	"grep":      Grep,
+	"gzip":      Gzip,
+	"head":      Head,
+	"id":        Id,
+	"install":   Install,
+	"ln":        Ln,
+	"ls":        Ls,
+	"md5sum":    Md5sum,
+	"mkdir":     Mkdir,
+	"mktemp":    Mktemp,
+	"mv":        Mv,
+	"nl":        Nl,
+	"od":        Od,
+	"paste":     Paste,
+	"patch":     Patch,
+	"printf":    Printf,
+	"pwd":       Pwd,
+	"readlink":  Readlink,
+	"realpath":  Realpath,
+	"rm":        Rm,
+	"rmdir":     Rmdir,
+	"sed":       Sed,
+	"seq":       Seq,
+	"setsid":    Setsid,
+	"sha1sum":   Sha1sum,
+	"sha256sum": Sha256sum,
+	"sha512sum": Sha512sum,
+	"sleep":     Sleep,
+	"sort":      Sort,
+	"stat":      Stat,
+	"tail":      Tail,
+	"tar":       Tar,
+	"tee":       Tee,
+	"test":      Test,
+	"timeout":   Timeout,
+	"touch":     Touch,
+	"tr":        Tr,
+	"true":      True,
+	"truncate":  Truncate,
+	"uname":     Uname,
+	"uniq":      Uniq,
+	"unix2dos":  Unix2dos,
+	"wc":        Wc,
+	"which":     Which,
+	"whoami":    Whoami,
+	"xargs":     Xargs,
+	"xxd":       Xxd,
+}
+
+var specialHostTools = map[string]blueprint.HostTool{
+	"awk":     Awk,
+	"bash":    Bash,
+	"bzip2":   Bzip2,
+	"diff":    Diff,
+	"openssl": Openssl,
+	"python":  Python,
+	"python3": Python3,
+	"sh":      Sh,
+	"xz":      Xz,
+	"xzcat":   Xzcat,
+	"zipinfo": ZipInfo,
+}
+
+func RegisterSpecialHostTool(name string, tool blueprint.HostTool) {
+	specialHostTools[name] = tool
+}
+
+// Returns a blueprint.HostTool for one of several "special" tools that
+// are not source-built modules. Currently this is the toybox tools,
+// JDK tools, andsome path interposer tools.
+func GetSpecialHostTool(toolName string) (blueprint.HostTool, bool) {
+	if t, ok := commonToyboxSymlinks[toolName]; ok {
+		return t, true
+	}
+	if t, ok := specialHostTools[toolName]; ok {
+		return t, true
+	}
+	return blueprint.HostTool{}, false
 }
 
 func init() {
@@ -384,8 +438,6 @@ func init() {
 	})
 
 	pctx.SourcePathVariable("toybox", "prebuilts/build-tools/${HostPrebuiltTag}/bin/toybox")
-
-	InitRegistrationContext.RegisterParallelSingletonType("toybox_phonies_singleton", toyboxPhoniesSingletonFactory)
 }
 
 // CopyFileRule creates a ninja rule to copy path to outPath.
@@ -436,23 +488,26 @@ func DepfileVerifierRule(ctx ModuleContext, outPath WritablePath, depfile Path, 
 	})
 }
 
-type toyboxPhoniesSingleton struct{}
-
-func toyboxPhoniesSingletonFactory() Singleton {
-	return &toyboxPhoniesSingleton{}
+func toyboxToolDeps(ctx PathContext, name string) Paths {
+	binary := PathForSource(ctx, fmt.Sprintf("prebuilts/build-tools/%s/bin/toybox", ctx.Config().PrebuiltOS()))
+	symlink := PathForSource(ctx, fmt.Sprintf("prebuilts/build-tools/path/%s/%s", ctx.Config().PrebuiltOS(), name))
+	deps := Paths{symlink, binary}
+	if ctx.Config().PrebuiltOSIsMusl() {
+		libcMusl := PathForSource(ctx, fmt.Sprintf("prebuilts/build-tools/%s/lib64/libc_musl.so", ctx.Config().PrebuiltOS()))
+		deps = append(deps, libcMusl)
+	}
+	return deps
 }
 
-// Generate the phonies for the deps in a singleton, as blueprint currently doesn't have
-// a way to create phonies from the init() function.
-func (t *toyboxPhoniesSingleton) GenerateBuildActions(ctx SingletonContext) {
-	for _, name := range SortedKeys(commonToyboxSymlinks) {
-		varName := string(unicode.ToUpper(rune(name[0]))) + name[1:]
-		binary := PathForSource(ctx, fmt.Sprintf("prebuilts/build-tools/%s/bin/toybox", ctx.Config().PrebuiltOS()))
-		symlink := PathForSource(ctx, fmt.Sprintf("prebuilts/build-tools/path/%s/%s", ctx.Config().PrebuiltOS(), name))
-		ctx.Build(pctx, BuildParams{
-			Rule:   blueprint.Phony,
-			Output: PathForPhony(ctx, varName+"-deps"),
-			Inputs: []Path{binary, symlink},
-		})
-	}
+var allToyboxToolDepsOnceKey = NewOnceKey("allToyboxToolDepsOnceKey")
+
+// AllToyboxToolDeps returns all toybox tools and their dependencies.
+func AllToyboxToolDeps(ctx PathContext) Paths {
+	return ctx.Config().Once(allToyboxToolDepsOnceKey, func() interface{} {
+		var deps Paths
+		for _, name := range SortedKeys(commonToyboxSymlinks) {
+			deps = append(deps, toyboxToolDeps(ctx, name)...)
+		}
+		return FirstUniquePaths(deps)
+	}).(Paths)
 }

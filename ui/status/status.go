@@ -113,6 +113,9 @@ type Counts struct {
 	// with FinishAction.
 	FinishedActions int
 
+	// FailedActions are the number of actions that have failed.
+	FailedActions int
+
 	EstimatedTime time.Time
 }
 
@@ -300,6 +303,9 @@ func (s *Status) finishAction(result ActionResult) {
 
 	s.counts.RunningActions -= 1
 	s.counts.FinishedActions += 1
+	if result.Error != nil {
+		s.counts.FailedActions += 1
+	}
 
 	for _, o := range s.outputs {
 		o.FinishAction(result, s.counts)
@@ -321,6 +327,12 @@ func (s *Status) Status(msg string) {
 
 func (s *Status) Error(msg string) {
 	s.message(ErrorLvl, msg)
+}
+
+func (s *Status) Counts() Counts {
+	s.lock.Lock()
+	defer s.lock.Unlock()
+	return s.counts
 }
 
 type toolStatus struct {
@@ -375,6 +387,9 @@ func (d *toolStatus) FinishAction(result ActionResult) {
 	d.lock.Lock()
 	d.counts.RunningActions -= 1
 	d.counts.FinishedActions += 1
+	if result.Error != nil {
+		d.counts.FailedActions += 1
+	}
 	d.lock.Unlock()
 
 	d.status.finishAction(result)

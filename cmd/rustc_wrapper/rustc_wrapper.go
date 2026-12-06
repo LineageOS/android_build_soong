@@ -36,7 +36,7 @@ func main() {
 
 	flag.Parse()
 
-	cwd := must2(os.Getwd())
+	cwd := must2(filepath.EvalSymlinks(must2(os.Getwd())))
 
 	// Check if $SOONG_RUST_GEN_DIR is set, otherwise don't do anything.
 	soongRustGenDir := os.Getenv("SOONG_RUST_GEN_DIR")
@@ -53,6 +53,21 @@ func main() {
 	if len(args) == 0 {
 		flag.Usage()
 		os.Exit(1)
+	}
+
+	for i := 0; i < len(args); i++ {
+		arg := args[i]
+		if arg == "-C" && i < len(args)-1 && strings.HasPrefix(args[i+1], "dlltool=") {
+			dlltoolPath := strings.TrimPrefix(args[i+1], "dlltool=")
+			if !filepath.IsAbs(dlltoolPath) {
+				args[i+1] = "dlltool=" + filepath.Join(cwd, dlltoolPath)
+			}
+		} else if strings.HasPrefix(arg, "-Cdlltool=") {
+			dlltoolPath := strings.TrimPrefix(arg, "-Cdlltool=")
+			if !filepath.IsAbs(dlltoolPath) {
+				args[i] = "-Cdlltool=" + filepath.Join(cwd, dlltoolPath)
+			}
+		}
 	}
 
 	cmd := exec.Command(args[0], args[1:]...)

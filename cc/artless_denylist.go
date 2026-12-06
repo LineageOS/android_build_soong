@@ -36,10 +36,9 @@ var (
 	genNativeStubSrc = pctx.AndroidStaticRule("genNativeStubSrc",
 		blueprint.RuleParams{
 			Command: "$ndkStubGenerator --arch $arch --api current " +
-				"--api-map $apiMap --artless-denylist $flags $in $out",
-			CommandDeps:     []string{"$ndkStubGenerator"},
-			SandboxDisabled: true,
-		}, "arch", "apiMap", "flags")
+				"--api-map $apiMap --artless-denylist --library-name $libraryName $flags $in $out",
+			CommandDeps: []string{"$ndkStubGenerator"},
+		}, "arch", "apiMap", "libraryName", "flags")
 )
 
 // Creates a stub static library that denies access to APIs incompatible with
@@ -76,8 +75,8 @@ type artlessDenylistDecorator struct {
 
 func AddArtlessDenylistLibraryCompilerFlags(flags Flags) Flags {
 	// All symbols in the stubs library should be visible.
-	if inList("-fvisibility=hidden", flags.Local.CFlags) {
-		flags.Local.CFlags = append(flags.Local.CFlags, "-fvisibility=default")
+	if inList("-fvisibility=hidden", flags.Local.CFlags.Flags) {
+		flags.Local.CFlags = flags.Local.CFlags.AppendNoDeps("-fvisibility=default")
 	}
 	return flags
 }
@@ -96,7 +95,7 @@ type artlessDenylistOutputs struct {
 	blockedSymbolList android.ModuleGenPath
 }
 
-func genNativeStubs(ctx android.ModuleContext, symbolFile string, genstubFlags string) artlessDenylistOutputs {
+func genNativeStubs(ctx android.ModuleContext, symbolFile string, genstubFlags string, libraryName string) artlessDenylistOutputs {
 	stubSrcPath := android.PathForModuleGen(ctx, "stub.c")
 	versionScriptPath := android.PathForModuleGen(ctx, "stub.map")
 	symbolFilePath := android.PathForModuleSrc(ctx, symbolFile)
@@ -110,9 +109,10 @@ func genNativeStubs(ctx android.ModuleContext, symbolFile string, genstubFlags s
 		Input:     symbolFilePath,
 		Implicits: []android.Path{apiLevelsJson},
 		Args: map[string]string{
-			"arch":   ctx.Arch().ArchType.String(),
-			"apiMap": apiLevelsJson.String(),
-			"flags":  genstubFlags,
+			"arch":        ctx.Arch().ArchType.String(),
+			"apiMap":      apiLevelsJson.String(),
+			"libraryName": libraryName,
+			"flags":       genstubFlags,
 		},
 	})
 
@@ -133,7 +133,8 @@ func (c *artlessDenylistDecorator) compile(ctx ModuleContext, flags Flags, deps 
 	}
 
 	symbolFile := String(c.properties.Symbol_file)
-	nativeAbiResult := genNativeStubs(ctx, symbolFile, "")
+	libraryName := strings.TrimSuffix(ctx.ModuleName(), "_denylist")
+	nativeAbiResult := genNativeStubs(ctx, symbolFile, "", libraryName)
 	objs := CompileStubLibrary(ctx, flags, nativeAbiResult.StubSrc, ctx.getSharedFlags())
 	c.blockedSymbolListPath = nativeAbiResult.blockedSymbolList
 	c.versionScriptPath = nativeAbiResult.VersionScript
@@ -199,7 +200,7 @@ func (c *allArtlessDenylistsDecorator) linkerDeps(ctx DepsContext, deps Deps) De
 
 func (c *allArtlessDenylistsDecorator) linkerFlags(ctx ModuleContext, flags Flags) Flags {
 	flags = c.libraryDecorator.linkerFlags(ctx, flags)
-	flags.Local.LdFlags = append(flags.Local.LdFlags, "-Wl,-z,global")
+	flags.Local.LdFlags = flags.Local.LdFlags.AppendNoDeps("-Wl,-z,global")
 	return flags
 }
 

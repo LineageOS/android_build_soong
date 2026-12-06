@@ -50,7 +50,7 @@ type JavadocProperties struct {
 	// list of source files that should not be used to build the Java module.
 	// This is most useful in the arch/multilib variants to remove non-common files
 	// filegroup or genrule can be included within this property.
-	Exclude_srcs []string `android:"path,arch_variant"`
+	Exclude_srcs proptools.Configurable[[]string] `android:"path,arch_variant"`
 
 	// list of package names that should actually be used. If this property is left unspecified,
 	// all the sources from the srcs property is used.
@@ -80,7 +80,7 @@ type JavadocProperties struct {
 	}
 
 	// If not blank, set the java version passed to javadoc as -source
-	Java_version *string
+	Java_version proptools.Configurable[string]
 
 	// local files that are used within user customized droiddoc options.
 	Arg_files []string `android:"path"`
@@ -101,6 +101,9 @@ type JavadocProperties struct {
 
 	// names of the output files used in args that will be generated
 	Out []string
+
+	// list of files or filegroups that should be mounted in the sandbox for the compile/doc-generation rule.
+	Compile_data []string `android:"path"`
 }
 
 type ApiToCheck struct {
@@ -274,9 +277,9 @@ func (j *Javadoc) TargetSdkVersion(ctx android.EarlyModuleContext) android.ApiLe
 	return j.SdkVersion(ctx).ApiLevel
 }
 
-func (j *Javadoc) addDeps(ctx android.BottomUpMutatorContext) {
+func (j *Javadoc) addDeps(ctx android.BottomUpMutatorContext, sdkContext SdkVersionContext) {
 	if ctx.Device() {
-		sdkDep := decodeSdkDep(ctx, android.SdkContext(j))
+		sdkDep := decodeSdkDep(ctx, sdkContext)
 		if sdkDep.useModule {
 			ctx.AddVariationDependencies(nil, bootClasspathTag, sdkDep.bootclasspath...)
 			ctx.AddVariationDependencies(nil, systemModulesTag, sdkDep.systemModules)
@@ -286,18 +289,27 @@ func (j *Javadoc) addDeps(ctx android.BottomUpMutatorContext) {
 	}
 
 	ctx.AddVariationDependencies(nil, libTag, j.properties.Libs.GetOrDefault(ctx, nil)...)
+
+	ctx.AddHostToolDependencies(
+		"aidl",
+		"dep_fixer",
+		"metalava",
+		"sbox",
+		"soong_zip",
+		"zipsync",
+	)
 }
 
-func (j *Javadoc) collectAidlFlags(ctx android.ModuleContext, deps deps) droiddocBuilderFlags {
+func (j *Javadoc) collectAidlFlags(ctx android.ModuleContext, deps deps, srcFiles android.Paths) droiddocBuilderFlags {
 	var flags droiddocBuilderFlags
 
-	flags.aidlFlags, flags.aidlDeps = j.aidlFlags(ctx, deps.aidlPreprocess, deps.aidlIncludeDirs)
+	flags.aidlFlags, flags.aidlDeps = j.aidlFlags(ctx, deps.aidlPreprocess, deps.aidlIncludeDirs, srcFiles)
 
 	return flags
 }
 
 func (j *Javadoc) aidlFlags(ctx android.ModuleContext, aidlPreprocess android.OptionalPath,
-	aidlIncludeDirs android.Paths) (string, android.Paths) {
+	aidlIncludeDirs android.Paths, srcFiles android.Paths) (string, android.Paths) {
 
 	aidlIncludes := android.PathsForModuleSrc(ctx, j.properties.Aidl.Local_include_dirs)
 	aidlIncludes = append(aidlIncludes, android.PathsForSource(ctx, j.properties.Aidl.Include_dirs)...)
@@ -318,10 +330,16 @@ func (j *Javadoc) aidlFlags(ctx android.ModuleContext, aidlPreprocess android.Op
 		flags = append(flags, "-I"+src.String())
 	}
 
+	aidlIncludeFlags := genAidlIncludeFlags(ctx, srcFiles, android.Paths{})
+	flags = append(flags, aidlIncludeFlags)
+
 	minSdkVersion := j.MinSdkVersion(ctx).FinalOrFutureInt()
 	flags = append(flags, fmt.Sprintf("--min_sdk_version=%v", minSdkVersion))
 
-	return strings.Join(flags, " "), deps
+	aidlGlobalFlags := strings.Join(flags, " ")
+	deps = append(deps, getAidlIncludesAsPhonies(ctx, aidlGlobalFlags)...)
+
+	return aidlGlobalFlags, deps
 }
 
 // TODO: remove the duplication between this and the one in gen.go
@@ -330,8 +348,6 @@ func (j *Javadoc) genSources(ctx android.ModuleContext, srcFiles android.Paths,
 
 	outSrcFiles := make(android.Paths, 0, len(srcFiles))
 	var aidlSrcs android.Paths
-
-	aidlIncludeFlags := genAidlIncludeFlags(ctx, srcFiles, android.Paths{})
 
 	for _, srcFile := range srcFiles {
 		switch srcFile.Ext() {
@@ -347,7 +363,7 @@ func (j *Javadoc) genSources(ctx android.ModuleContext, srcFiles android.Paths,
 
 	// Process all aidl files together to support sharding them into one or more rules that produce srcjars.
 	if len(aidlSrcs) > 0 {
-		srcJarFiles := genAidl(ctx, aidlSrcs, flags.aidlFlags+aidlIncludeFlags, nil, flags.aidlDeps)
+		srcJarFiles := genAidl(ctx, aidlSrcs, flags.aidlFlags, nil, flags.aidlDeps)
 		outSrcFiles = append(outSrcFiles, srcJarFiles...)
 	}
 
@@ -432,7 +448,7 @@ func (j *Javadoc) collectDeps(ctx android.ModuleContext) deps {
 	})
 	// do not pass exclude_srcs directly when expanding srcFiles since exclude_srcs
 	// may contain filegroup or genrule.
-	srcFiles := android.PathsForModuleSrcExcludes(ctx, j.properties.Srcs.GetOrDefault(ctx, nil), j.properties.Exclude_srcs)
+	srcFiles := android.PathsForModuleSrcExcludes(ctx, j.properties.Srcs.GetOrDefault(ctx, nil), j.properties.Exclude_srcs.GetOrDefault(ctx, nil))
 	j.implicits = append(j.implicits, srcFiles...)
 
 	// Module can depend on a java_aconfig_library module using the ":module_name{.tag}" syntax.
@@ -472,7 +488,7 @@ func (j *Javadoc) collectDeps(ctx android.ModuleContext) deps {
 	}
 	srcFiles = filterByPackage(srcFiles, j.properties.Filter_packages)
 
-	aidlFlags := j.collectAidlFlags(ctx, deps)
+	aidlFlags := j.collectAidlFlags(ctx, deps, srcFiles)
 	srcFiles = j.genSources(ctx, srcFiles, aidlFlags)
 
 	// srcs may depend on some genrule output.
@@ -541,10 +557,15 @@ func (j *Javadoc) expandArgs(ctx android.ModuleContext, cmd *android.RuleBuilder
 	}
 
 	cmd.Implicits(argFiles)
+
+	if len(j.properties.Compile_data) > 0 {
+		cmd.Implicits(android.PathsForModuleSrc(ctx, j.properties.Compile_data))
+	}
 }
 
 func (j *Javadoc) DepsMutator(ctx android.BottomUpMutatorContext) {
-	j.addDeps(ctx)
+	j.addDeps(ctx, j)
+	ctx.AddHostToolDependencies("soong_javac_wrapper")
 }
 
 func (j *Javadoc) GenerateAndroidBuildActions(ctx android.ModuleContext) {
@@ -557,17 +578,25 @@ func (j *Javadoc) GenerateAndroidBuildActions(ctx android.ModuleContext) {
 
 	j.stubsSrcJar = nil
 
-	rule := android.NewRuleBuilder(pctx, ctx).SandboxDisabled()
+	rule := android.NewRuleBuilder(pctx, ctx)
 
-	rule.Command().Text("rm -rf").Text(outDir.String())
-	rule.Command().Text("mkdir -p").Text(outDir.String())
+	rule.Command().BuiltTool("rm").Text("-rf").Text(outDir.String())
+	rule.Command().BuiltTool("mkdir").Text("-p").Text(outDir.String())
 
 	srcJarList := zipSyncCmd(ctx, rule, srcJarDir, j.srcJars)
 
-	javaVersion := getJavaVersion(ctx, String(j.properties.Java_version), android.SdkContext(j))
+	javaVersion := getJavaVersion(ctx, j.properties.Java_version.GetOrDefault(ctx, ""), android.SdkContext(j))
 
-	cmd := javadocSystemModulesCmd(ctx, rule, j.srcFiles, outDir, srcJarDir, srcJarList,
-		deps.systemModules, deps.classpath, j.sourcepaths)
+	var cmd *android.RuleBuilderCommand
+	if javaVersion.usesJavaModules() {
+		// Use Java 9+ System Modules
+		cmd = javadocSystemModulesCmd(ctx, rule, j.srcFiles, outDir, srcJarDir, srcJarList,
+			deps.systemModules, deps.classpath, j.sourcepaths)
+	} else {
+		// Use Java 8 Bootclasspath
+		cmd = javadocBootclasspathCmd(ctx, rule, j.srcFiles, outDir, srcJarDir, srcJarList,
+			deps.bootClasspath, deps.classpath, j.sourcepaths)
+	}
 
 	cmd.FlagWithArg("-source ", javaVersion.String()).
 		Flag("-J-Xmx1024m").
@@ -623,20 +652,25 @@ func DroiddocHostFactory() android.Module {
 }
 
 func (d *Droiddoc) DepsMutator(ctx android.BottomUpMutatorContext) {
-	d.Javadoc.addDeps(ctx)
+	d.Javadoc.addDeps(ctx, d)
 
 	if String(d.properties.Custom_template) != "" {
 		ctx.AddDependency(ctx.Module(), droiddocTemplateTag, String(d.properties.Custom_template))
 	}
+
+	if Bool(d.properties.Dokka_enabled) {
+		ctx.AddHostToolDependencies("dokka")
+	} else {
+		ctx.AddHostToolDependencies("soong_javac_wrapper", "doclava", "jsilver")
+	}
 }
 
-func (d *Droiddoc) doclavaDocsFlags(ctx android.ModuleContext, cmd *android.RuleBuilderCommand, docletPath classpath) {
+func (d *Droiddoc) doclavaDocsFlags(ctx android.ModuleContext, cmd *android.RuleBuilderCommand, docletPath classpath, javaVersion javaVersion) {
+	cmd.ImplicitBuiltTool("cat").ImplicitBuiltTool("date")
+
 	buildNumberFile := ctx.Config().BuildNumberFile(ctx)
 	buildDateFile := ctx.Config().BuildDateFile(ctx)
-	// Droiddoc always gets "-source 1.8" because it doesn't support 1.9 sources.  For modules with 1.9
-	// sources, droiddoc will get sources produced by metalava which will have already stripped out the
-	// 1.9 language features.
-	cmd.FlagWithArg("-source ", getStubsJavaVersion().String()).
+	cmd.FlagWithArg("-source ", javaVersion.String()).
 		Flag("-J-Xmx1600m").
 		Flag("-J-XX:-OmitStackTraceInFastThrow").
 		Flag("-XDignore.symbol.file").
@@ -722,14 +756,14 @@ func (d *Droiddoc) doclavaDocsFlags(ctx android.ModuleContext, cmd *android.Rule
 func (d *Droiddoc) postDoclavaCmds(ctx android.ModuleContext, rule *android.RuleBuilder) {
 	if String(d.properties.Static_doc_index_redirect) != "" {
 		staticDocIndexRedirect := android.PathForModuleSrc(ctx, String(d.properties.Static_doc_index_redirect))
-		rule.Command().Text("cp").
+		rule.Command().BuiltTool("cp").
 			Input(staticDocIndexRedirect).
 			Output(android.PathForModuleOut(ctx, "out", "index.html"))
 	}
 
 	if String(d.properties.Static_doc_properties) != "" {
 		staticDocProperties := android.PathForModuleSrc(ctx, String(d.properties.Static_doc_properties))
-		rule.Command().Text("cp").
+		rule.Command().BuiltTool("cp").
 			Input(staticDocProperties).
 			Output(android.PathForModuleOut(ctx, "out", "source.properties"))
 	}
@@ -737,9 +771,14 @@ func (d *Droiddoc) postDoclavaCmds(ctx android.ModuleContext, rule *android.Rule
 
 func javadocCmd(ctx android.ModuleContext, rule *android.RuleBuilder, srcs android.Paths,
 	outDir, srcJarDir, srcJarList android.Path, sourcepaths android.Paths) *android.RuleBuilderCommand {
+	javadocToolValue, javadocToolDeps, _, _ := config.JavadocCmdTool.GetValueAndDeps(ctx.Config())
+	javadocCmdPath := android.PathForSource(ctx, javadocToolValue)
+	javadocCmdDeps := android.PathsForSource(ctx, javadocToolDeps)
 
 	cmd := rule.Command().
-		BuiltTool("soong_javac_wrapper").Tool(config.JavadocCmd(ctx)).
+		BuiltTool("soong_javac_wrapper").
+		Tool(javadocCmdPath).
+		Implicits(javadocCmdDeps).
 		Flag(config.JavacVmFlags).
 		FlagWithRspFileInputList("@", android.PathForModuleOut(ctx, "javadoc.rsp"), srcs).
 		FlagWithInput("@", srcJarList)
@@ -770,7 +809,12 @@ func javadocSystemModulesCmd(ctx android.ModuleContext, rule *android.RuleBuilde
 	flag, deps := systemModules.FormJavaSystemModulesPath(ctx.Device())
 	cmd.Flag(flag).Implicits(deps)
 
-	cmd.FlagWithArg("--patch-module ", "java.base=.")
+	// Only add --patch-module when systemModules is nil (system_modules: "none").
+	// When systemModules is provided, omitting --patch-module allows Javadoc to resolve
+	// dependency packages from the classpath.
+	if systemModules == nil {
+		cmd.FlagWithArg("--patch-module ", "java.base=.")
+	}
 
 	if len(classpath) > 0 {
 		cmd.FlagWithInputList("-classpath ", classpath.Paths(), ":")
@@ -806,7 +850,7 @@ func dokkaCmd(ctx android.ModuleContext, rule *android.RuleBuilder,
 	// Dokka doesn't support bootClasspath, so combine these two classpath vars for Dokka.
 	dokkaClasspath := append(bootclasspath.Paths(), classpath.Paths()...)
 
-	return rule.Command().
+	cmd := rule.Command().
 		BuiltTool("dokka").
 		Flag(config.JavacVmFlags).
 		Flag("-J--add-opens=java.base/java.lang=ALL-UNNAMED").
@@ -815,6 +859,13 @@ func dokkaCmd(ctx android.ModuleContext, rule *android.RuleBuilder,
 		FlagWithArg("-format ", "dac").
 		FlagWithArg("-dacRoot ", "/reference/kotlin").
 		FlagWithArg("-output ", outDir.String())
+
+	// Add JDK 21 dependencies because Dokka wrapper script hardcodes JDK 21.
+	// See b/452243072 and external/dokka/scripts/jar-wrapper.sh.
+	_, java21Deps, _, _ := config.Java21CmdTool.GetValueAndDeps(ctx.Config())
+	cmd.Implicits(android.PathsForSource(ctx, java21Deps))
+
+	return cmd
 }
 
 func (d *Droiddoc) GenerateAndroidBuildActions(ctx android.ModuleContext) {
@@ -828,16 +879,23 @@ func (d *Droiddoc) GenerateAndroidBuildActions(ctx android.ModuleContext) {
 	outDir := android.PathForModuleOut(ctx, "out")
 	srcJarDir := android.PathForModuleOut(ctx, "srcjars")
 
-	rule := android.NewRuleBuilder(pctx, ctx).SandboxDisabled()
+	rule := android.NewRuleBuilder(pctx, ctx)
 
 	srcJarList := zipSyncCmd(ctx, rule, srcJarDir, d.Javadoc.srcJars)
+
+	javaVersion := getStubsJavaVersion(ctx)
 
 	var cmd *android.RuleBuilderCommand
 	if Bool(d.properties.Dokka_enabled) {
 		cmd = dokkaCmd(ctx, rule, outDir, srcJarDir, deps.bootClasspath, deps.classpath)
 	} else {
-		cmd = javadocBootclasspathCmd(ctx, rule, d.Javadoc.srcFiles, outDir, srcJarDir, srcJarList,
-			deps.bootClasspath, deps.classpath, d.Javadoc.sourcepaths)
+		if javaVersion.usesJavaModules() {
+			cmd = javadocSystemModulesCmd(ctx, rule, d.Javadoc.srcFiles, outDir, srcJarDir, srcJarList,
+				deps.systemModules, deps.classpath, d.Javadoc.sourcepaths)
+		} else {
+			cmd = javadocBootclasspathCmd(ctx, rule, d.Javadoc.srcFiles, outDir, srcJarDir, srcJarList,
+				deps.bootClasspath, deps.classpath, d.Javadoc.sourcepaths)
+		}
 	}
 
 	d.expandArgs(ctx, cmd)
@@ -851,7 +909,7 @@ func (d *Droiddoc) GenerateAndroidBuildActions(ctx android.ModuleContext) {
 	if Bool(d.properties.Dokka_enabled) {
 		desc = "dokka"
 	} else {
-		d.doclavaDocsFlags(ctx, cmd, classpath{jsilver, doclava})
+		d.doclavaDocsFlags(ctx, cmd, classpath{jsilver, doclava}, javaVersion)
 
 		for _, o := range d.Javadoc.properties.Out {
 			cmd.ImplicitOutput(android.PathForModuleGen(ctx, o))
@@ -948,9 +1006,9 @@ func zipSyncCmd(ctx android.ModuleContext, rule *android.RuleBuilder,
 	srcJarDir android.ModuleOutPath, srcJars android.Paths) android.OutputPath {
 
 	cmd := rule.Command()
-	cmd.Text("rm -rf").Text(cmd.PathForOutput(srcJarDir))
+	cmd.BuiltTool("rm").Text("-rf").Text(cmd.PathForOutput(srcJarDir))
 	cmd = rule.Command()
-	cmd.Text("mkdir -p").Text(cmd.PathForOutput(srcJarDir))
+	cmd.BuiltTool("mkdir").Text("-p").Text(cmd.PathForOutput(srcJarDir))
 	srcJarList := srcJarDir.Join(ctx, "list")
 
 	rule.Temporary(srcJarList)
@@ -966,5 +1024,5 @@ func zipSyncCmd(ctx android.ModuleContext, rule *android.RuleBuilder,
 }
 
 func zipSyncCleanupCmd(rule *android.RuleBuilder, srcJarDir android.ModuleOutPath) {
-	rule.Command().Text("rm -rf").Text(srcJarDir.String())
+	rule.Command().BuiltTool("rm").Text("-rf").Text(srcJarDir.String())
 }

@@ -3,15 +3,29 @@
 set -o pipefail
 
 TOP="$(readlink -f "$(dirname "$0")"/../../..)"
+export TOP
 
-# Pre-warm the mock top and export it to all the subtests
-source "$TOP/build/soong/tests/lib.sh"
-export WARMED_UP_MOCK_TOP
-export MOCK_TOP
+UNAME="$(uname)"
+case "$UNAME" in
+Linux)
+    OS='linux'
+    ;;
+Darwin)
+    OS='darwin'
+    ;;
+*)
+    exit 1
+    ;;
+esac
 
-"$TOP/build/soong/tests/androidmk_test.sh"
-"$TOP/build/soong/tests/bootstrap_test.sh"
-"$TOP/build/soong/tests/soong_test.sh"
-"$TOP/build/soong/tests/java_partial_compile_test.sh"
-"$TOP/build/soong/tests/kotlin_partial_compile_test.sh"
-"$TOP/build/soong/tests/build_action_caching_test.sh"
+if [ -x "$TOP/prebuilts/go/$OS-x86/bin/go" ]; then
+    GO="$TOP/prebuilts/go/$OS-x86/bin/go"
+    export GOROOT="$TOP/prebuilts/go/$OS-x86"
+else
+    GO="go"
+fi
+
+# go run requires the cwd to be in the folder with the go.mod file
+cd $(dirname "$0")
+
+"$GO" run "$TOP/build/soong/tests" "$@"

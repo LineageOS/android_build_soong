@@ -190,7 +190,7 @@ func TestLibraryReuse(t *testing.T) {
 		}
 
 		libfoo := ctx.ModuleForTests(t, "libfoo", "android_arm_armv7-a-neon_shared").Module().(*Module)
-		if !inList("-DGOOGLE_PROTOBUF_NO_RTTI", libfoo.flags.Local.CFlags) {
+		if !inList("-DGOOGLE_PROTOBUF_NO_RTTI", libfoo.flags.Local.CFlags.Flags) {
 			t.Errorf("missing protobuf cflags")
 		}
 	})
@@ -207,11 +207,14 @@ func TestStubsVersions(t *testing.T) {
 			},
 		}
 	`
-	config := TestConfig(t.TempDir(), android.Android, nil, bp, nil)
-	config.TestProductVariables.Platform_version_active_codenames = []string{"R"}
-	ctx := testCcWithConfig(t, config)
+	result := android.GroupFixturePreparers(
+		prepareForCcTest,
+		android.FixtureModifyConfig(func(config android.Config) {
+			config.TestProductVariables.Platform_version_active_codenames = []string{"R"}
+		}),
+	).RunTestWithBp(t, bp)
 
-	variants := ctx.ModuleVariantsForTests("libfoo")
+	variants := result.ModuleVariantsForTests("libfoo")
 	for _, expectedVer := range []string{"29", "R", "current"} {
 		expectedVariant := "android_arm_armv7-a-neon_shared_" + expectedVer
 		if !inList(expectedVariant, variants) {
@@ -231,9 +234,14 @@ func TestStubsVersions_NotSorted(t *testing.T) {
 			},
 		}
 	`
-	config := TestConfig(t.TempDir(), android.Android, nil, bp, nil)
-	config.TestProductVariables.Platform_version_active_codenames = []string{"R"}
-	testCcErrorWithConfig(t, `"libfoo" .*: versions: not sorted`, config)
+	android.GroupFixturePreparers(
+		prepareForCcTest,
+		android.FixtureModifyProductVariables(func(variables android.FixtureProductVariables) {
+			variables.Platform_version_active_codenames = []string{"R"}
+		}),
+	).
+		ExtendWithErrorHandler(android.FixtureExpectsAtLeastOneErrorMatchingPattern(`"libfoo" .*: versions: not sorted`)).
+		RunTestWithBp(t, bp)
 }
 
 func TestStubsVersions_ParseError(t *testing.T) {
@@ -248,7 +256,9 @@ func TestStubsVersions_ParseError(t *testing.T) {
 		}
 	`
 
-	testCcError(t, `"libfoo" .*: versions: "X" could not be parsed as an integer and is not a recognized codename`, bp)
+	prepareForCcTest.
+		ExtendWithErrorHandler(android.FixtureExpectsAtLeastOneErrorMatchingPattern(`"libfoo" .*: versions: "X" could not be parsed as an integer and is not a recognized codename`)).
+		RunTestWithBp(t, bp)
 }
 
 func TestLibraryVersionScript(t *testing.T) {
@@ -362,4 +372,31 @@ func TestWholeStaticLibPrebuilts(t *testing.T) {
 		libtransitiveWithSrcs.Inputs.Strings(), bazObj.Output.String())
 	android.AssertStringDoesContain(t, "missing flag for baz.o",
 		libtransitiveWithSrcs.Args["arObjs"], bazObj.Output.String())
+}
+
+func TestExportHeaderLibHeadersOrderOnlyDeps(t *testing.T) {
+	t.Parallel()
+	result := PrepareForIntegrationTestWithCc.RunTestWithBp(t, `
+		cc_library_headers {
+			name: "libheaders",
+			export_include_dirs: ["my_include"],
+		}
+
+		cc_library_shared {
+			name: "libmid",
+			srcs: ["mid.c"],
+			header_libs: ["libheaders"],
+			export_header_lib_headers: ["libheaders"],
+		}
+
+		cc_library {
+			name: "libuser",
+			srcs: ["user.c"],
+			shared_libs: ["libmid"],
+		}
+	`)
+
+	userCompile := result.ModuleForTests(t, "libuser", "android_arm64_armv8-a_static").Rule("cc")
+	android.AssertStringListContains(t, "expected header include dir phony in order-only deps",
+		userCompile.OrderOnly.Strings(), "cc_include_dir_my_include")
 }

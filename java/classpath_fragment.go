@@ -92,6 +92,10 @@ func (c *ClasspathFragmentBase) classpathFragmentBase() *ClasspathFragmentBase {
 	return c
 }
 
+func (c *ClasspathFragmentBase) DepsMutator(ctx android.BottomUpMutatorContext) {
+	ctx.AddHostToolDependencies("conv_classpaths_proto")
+}
+
 func (c *ClasspathFragmentBase) MinSdkVersion(ctx android.MinSdkVersionFromValueContext) android.ApiLevel {
 	minSdkVersion := c.properties.Min_sdk_version.Get(c.ConfigurableEvaluator(ctx))
 	if minSdkVersion.IsPresent() {
@@ -215,7 +219,7 @@ func (c *ClasspathFragmentBase) generateClasspathProtoBuildActions(ctx android.M
 		generatedTextproto := android.PathForModuleOut(ctx, outputFilename+".textproto")
 		writeClasspathsTextproto(ctx, generatedTextproto, jars)
 
-		rule := android.NewRuleBuilder(pctx, ctx).SandboxDisabled()
+		rule := android.NewRuleBuilder(pctx, ctx)
 		rule.Command().
 			BuiltTool("conv_classpaths_proto").
 			Flag("encode").

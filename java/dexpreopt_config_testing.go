@@ -25,6 +25,7 @@ package java
 
 import (
 	"fmt"
+	"path/filepath"
 	"strings"
 	"testing"
 
@@ -1243,14 +1244,27 @@ func nestedCheckBootImageConfig(t *testing.T, result *android.TestResult, imageC
 		android.AssertStringEquals(t, "profileLicenseMetadataFile", expected.profileLicenseMetadataFile, profileInstallInfo.profileLicenseMetadataFile.RelativeToTop().String())
 	}
 
+	relPaths := func(paths []string) []string {
+		relPaths := make([]string, 0, len(paths))
+		for _, p := range paths {
+			rel, err := filepath.Rel(result.Config.OutDir(), p)
+			if err == nil && !strings.HasPrefix(rel, "../") {
+				relPaths = append(relPaths, rel)
+			} else {
+				relPaths = append(relPaths, p)
+			}
+		}
+		return relPaths
+	}
+
 	android.AssertIntEquals(t, "variant count", 4, len(imageConfig.variants))
 	for i, variant := range imageConfig.variants {
 		expectedVariant := expected.variants[i]
 		t.Run(variant.target.Arch.ArchType.String(), func(t *testing.T) {
 			t.Parallel()
 			android.AssertDeepEquals(t, "archType", expectedVariant.archType, variant.target.Arch.ArchType)
-			android.AssertDeepEquals(t, "dexLocations", expectedVariant.dexLocations, variant.dexLocations)
-			android.AssertDeepEquals(t, "dexLocationsDeps", expectedVariant.dexLocationsDeps, variant.dexLocationsDeps)
+			android.AssertDeepEquals(t, "dexLocations", expectedVariant.dexLocations, relPaths(variant.dexLocations))
+			android.AssertDeepEquals(t, "dexLocationsDeps", expectedVariant.dexLocationsDeps, relPaths(variant.dexLocationsDeps))
 			android.AssertPathRelativeToTopEquals(t, "imagePathOnHost", expectedVariant.imagePathOnHost, variant.imagePathOnHost)
 			android.AssertStringEquals(t, "imagePathOnDevice", expectedVariant.imagePathOnDevice, variant.imagePathOnDevice)
 			android.AssertPathsRelativeToTopEquals(t, "imagesDeps", expectedVariant.imagesDeps, variant.imagesDeps.Paths())

@@ -20,6 +20,7 @@ blueprint_go_binary {
     name: "soong_ui",
     deps: [
         "blueprint",
+        "blueprint-prebuiltos",
         "soong-shared",
         "soong-ui-build",
         "soong-ui-logger",

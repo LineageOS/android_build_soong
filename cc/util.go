@@ -15,16 +15,44 @@
 package cc
 
 import (
+	"fmt"
 	"path/filepath"
 	"strings"
 
 	"android/soong/android"
+	"android/soong/cc/config"
 )
 
-// Efficiently converts a list of include directories to a single string
-// of cflags with -I prepended to each directory.
-func includeDirsToFlags(dirs android.Paths) string {
-	return android.JoinWithPrefix(dirs.Strings(), "-I")
+type IncludeDirType int
+
+const (
+	IncludeDirTypeRegular IncludeDirType = iota
+	IncludeDirTypeSystem
+)
+
+// Efficiently converts a list of include directories to cflags with -I or -isystem prepended to
+// each directory.
+func IncludeDirsToFlags(ctx android.ModuleContext, dirs []string, dirType IncludeDirType) config.FlagsWithDeps {
+	var flags config.FlagsWithDeps
+	for _, dir := range dirs {
+		phony := config.CCIncludeDirPhony(ctx, dir)
+
+		var flag string
+		switch dirType {
+		case IncludeDirTypeRegular:
+			flag = "-I"
+		case IncludeDirTypeSystem:
+			flag = "-isystem "
+		default:
+			panic(fmt.Sprintf("unknown include dir type: %d", dirType))
+		}
+
+		flags.Flags = append(flags.Flags, flag+dir)
+		// Use an order only because these globs could include much more than necessary, rely on
+		// scandeps, depfiles, or 2-phase caching to get a more accurate list at execution time.
+		flags.OrderOnlys = append(flags.OrderOnlys, phony)
+	}
+	return flags
 }
 
 var indexList = android.IndexList[string]
@@ -35,34 +63,33 @@ var removeFromList = android.RemoveFromList
 
 func flagsToBuilderFlags(in Flags) builderFlags {
 	return builderFlags{
-		globalCommonFlags:     strings.Join(in.Global.CommonFlags, " "),
-		globalAsFlags:         strings.Join(in.Global.AsFlags, " "),
-		globalYasmFlags:       strings.Join(in.Global.YasmFlags, " "),
-		globalCFlags:          strings.Join(in.Global.CFlags, " "),
-		globalToolingCFlags:   strings.Join(in.Global.ToolingCFlags, " "),
-		globalToolingCppFlags: strings.Join(in.Global.ToolingCppFlags, " "),
-		globalConlyFlags:      strings.Join(in.Global.ConlyFlags, " "),
-		globalCppFlags:        strings.Join(in.Global.CppFlags, " "),
-		globalLdFlags:         strings.Join(in.Global.LdFlags, " "),
+		globalCommonFlags:     in.Global.CommonFlags,
+		globalAsFlags:         in.Global.AsFlags,
+		globalYasmFlags:       in.Global.YasmFlags,
+		globalCFlags:          in.Global.CFlags,
+		globalToolingCFlags:   in.Global.ToolingCFlags,
+		globalToolingCppFlags: in.Global.ToolingCppFlags,
+		globalConlyFlags:      in.Global.ConlyFlags,
+		globalCppFlags:        in.Global.CppFlags,
+		globalLdFlags:         in.Global.LdFlags,
 
-		localCommonFlags:     strings.Join(in.Local.CommonFlags, " "),
-		localAsFlags:         strings.Join(in.Local.AsFlags, " "),
-		localYasmFlags:       strings.Join(in.Local.YasmFlags, " "),
-		localCFlags:          strings.Join(in.Local.CFlags, " "),
-		localToolingCFlags:   strings.Join(in.Local.ToolingCFlags, " "),
-		localToolingCppFlags: strings.Join(in.Local.ToolingCppFlags, " "),
-		localConlyFlags:      strings.Join(in.Local.ConlyFlags, " "),
-		localCppFlags:        strings.Join(in.Local.CppFlags, " "),
-		localLdFlags:         strings.Join(in.Local.LdFlags, " "),
+		localCommonFlags:     in.Local.CommonFlags,
+		localAsFlags:         in.Local.AsFlags,
+		localYasmFlags:       in.Local.YasmFlags,
+		localCFlags:          in.Local.CFlags,
+		localToolingCFlags:   in.Local.ToolingCFlags,
+		localToolingCppFlags: in.Local.ToolingCppFlags,
+		localConlyFlags:      in.Local.ConlyFlags,
+		localCppFlags:        in.Local.CppFlags,
+		localLdFlags:         in.Local.LdFlags,
 
 		noOverrideFlags: strings.Join(in.NoOverrideFlags, " "),
 		aidlFlags:       strings.Join(in.aidlFlags, " "),
 		aidlFlagsDeps:   in.aidlFlagsDeps,
 		rsFlags:         strings.Join(in.rsFlags, " "),
-		libFlags:        strings.Join(in.libFlags, " "),
 		extraLibFlags:   strings.Join(in.extraLibFlags, " "),
 		tidyFlags:       strings.Join(in.TidyFlags, " "),
-		sAbiFlags:       strings.Join(in.SAbiFlags, " "),
+		sAbiFlags:       in.SAbiFlags,
 		toolchain:       in.Toolchain,
 		gcovCoverage:    in.GcovCoverage,
 		tidy:            in.Tidy,
@@ -71,7 +98,7 @@ func flagsToBuilderFlags(in Flags) builderFlags {
 		emitXrefs:       in.EmitXrefs,
 		clangVerify:     in.ClangVerify,
 
-		systemIncludeFlags: strings.Join(in.SystemIncludeFlags, " "),
+		systemIncludeFlags: in.SystemIncludeFlags,
 
 		assemblerWithCpp: in.AssemblerWithCpp,
 

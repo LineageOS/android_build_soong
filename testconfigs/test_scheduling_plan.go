@@ -35,7 +35,7 @@ type TestSchedulingPlanProperties struct {
 	// Test Scheduling Plans that relate to this plan and form a grouping.
 	// Restricted to "presubmit" and "postsubmit" test_scheduling_plan modules
 	// and not generally available for regular usage.
-	Related_plans []string
+	Related_plans []string `json:"related_plans,omitempty"`
 }
 
 func (plan *TestSchedulingPlanProperties) Validate(ctx android.ModuleContext) {
@@ -63,7 +63,7 @@ func (plan *TestSchedulingPlanProperties) IsEmpty() bool {
 // @auto-generate: gob
 type TestSchedulingPlanInlinable struct {
 	TestSchedulingPlanProperties
-	Name string
+	Name string `json:"name,omitempty"`
 }
 
 var TestSchedulingPlanProvider = blueprint.NewProvider[TestSchedulingPlanProperties]()

@@ -22,4 +22,59 @@ if [[ ! -f "$aconfig" || ! -f "$flags_file" ]]; then
    echo "Missing dependencies: please run 'm all_aconfig_declarations' and try again."
    exit 1
 fi
-$aconfig dump-cache --cache "$flags_file" "$@"
+
+USAGE="Usage: printflags [subcommand] [args]
+Subcommands:
+  list-packages
+      Lists all unique packages with flags.
+  list-declaration-files <package>
+      Lists the .aconfig files contributing to a package.
+  list-flags <package>
+      Lists all flags in a specific package.
+  describe-flag <fully_qualified_name>
+      Dumps the full textproto description of a flag.
+  all-flags [aconfig_dump_flags]
+      Prints all flags with their permissions and status.
+      Supports aconfig dump-cache arguments (e.g. --filter, --format).
+      Run 'printflags all-flags --help' to see these arguments.
+
+If no subcommand is specified, it defaults to 'all-flags'.
+You can also pass aconfig dump-cache arguments directly to printflags,
+e.g. 'printflags --filter package:android.adpf'"
+
+subcommand="${1:-all-flags}"
+case "$subcommand" in
+    --help)
+        echo "$USAGE"
+        exit 0
+        ;;
+    list-packages)
+        $aconfig dump-cache --cache "$flags_file" --format="{package}" | sort -u
+        ;;
+    list-declaration-files)
+        if [ -z "$2" ]; then echo "$USAGE" >&2; exit 1; fi
+        $aconfig dump-cache --cache "$flags_file" --filter="package:$2" --format="{trace:paths}" | tr ',' '\n' | sed 's/^ //' | grep '\.aconfig$' | sort -u
+        ;;
+    list-flags)
+        if [ -z "$2" ]; then echo "$USAGE" >&2; exit 1; fi
+        $aconfig dump-cache --cache "$flags_file" --filter="package:$2" --format="{name}" | sort -u
+        ;;
+
+    describe-flag)
+        if [ -z "$2" ]; then echo "$USAGE" >&2; exit 1; fi
+        $aconfig dump-cache --cache "$flags_file" --filter="fully_qualified_name:$2" --format=textproto
+        ;;
+    all-flags)
+        $aconfig dump-cache --cache "$flags_file" "${@:2}"
+        ;;
+    *)
+	# Preserve old behavior for backwards compatiblity.
+        if [[ "$subcommand" == -* ]]; then
+            $aconfig dump-cache --cache "$flags_file" "$@"
+        else
+            echo "$USAGE" >&2
+            exit 1
+        fi
+        ;;
+esac
+

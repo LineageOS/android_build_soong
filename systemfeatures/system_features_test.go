@@ -15,6 +15,7 @@ package systemfeatures
 
 import (
 	"android/soong/android"
+	"android/soong/java"
 
 	"testing"
 )
@@ -25,11 +26,15 @@ java_system_features_srcs {
     name: "system-features-srcs",
 	full_class_name: "com.android.test.RoSystemFeatures",
 }
+java_binary_host {
+    name: "systemfeatures-gen-tool",
+    main_class: "com.android.systemfeatures.SystemFeaturesGenerator",
+}
 `
 
 	res := android.GroupFixturePreparers(
+		java.PrepareForTestWithJavaDefaultModules,
 		android.FixtureRegisterWithContext(registerSystemFeaturesComponents),
-		android.PrepareForTestWithBuildFlag("RELEASE_USE_SYSTEM_FEATURE_BUILD_FLAGS", "true"),
 		android.PrepareForTestWithBuildFlag("RELEASE_SYSTEM_FEATURE_AUTOMOTIVE", "0"),
 		android.PrepareForTestWithBuildFlag("RELEASE_SYSTEM_FEATURE_TELEVISION", "UNAVAILABLE"),
 		android.PrepareForTestWithBuildFlag("RELEASE_SYSTEM_FEATURE_WATCH", ""),
@@ -60,12 +65,15 @@ java_system_features_srcs {
     name: "system-features-srcs",
 	full_class_name: "com.android.test.RoSystemFeatures",
 }
+java_binary_host {
+    name: "systemfeatures-gen-tool",
+    main_class: "com.android.systemfeatures.SystemFeaturesGenerator",
+}
 `
 
 	res := android.GroupFixturePreparers(
+		java.PrepareForTestWithJavaDefaultModules,
 		android.FixtureRegisterWithContext(registerSystemFeaturesComponents),
-		android.PrepareForTestWithBuildFlag("RELEASE_USE_SYSTEM_FEATURE_BUILD_FLAGS", "true"),
-		android.PrepareForTestWithBuildFlag("RELEASE_USE_SYSTEM_FEATURE_XML_FOR_UNAVAILABLE_FEATURES", "true"),
 		android.PrepareForTestWithBuildFlag("RELEASE_SYSTEM_FEATURE_AUTOMOTIVE", "0"),
 		android.FixtureModifyConfig(func(config android.Config) {
 			config.TestProductVariables.PartitionVarsForSoongMigrationOnlyDoNotUse.ProductCopyFiles = []string{
@@ -115,11 +123,15 @@ java_system_features_srcs {
     name: "system-features-srcs",
 	full_class_name: "com.android.test.RoSystemFeatures",
 }
+java_binary_host {
+    name: "systemfeatures-gen-tool",
+    main_class: "com.android.systemfeatures.SystemFeaturesGenerator",
+}
 `
 
 	android.GroupFixturePreparers(
+		java.PrepareForTestWithJavaDefaultModules,
 		android.FixtureRegisterWithContext(registerSystemFeaturesComponents),
-		android.PrepareForTestWithBuildFlag("RELEASE_USE_SYSTEM_FEATURE_XML_FOR_UNAVAILABLE_FEATURES", "true"),
 		android.FixtureModifyConfig(func(config android.Config) {
 			config.TestProductVariables.PartitionVarsForSoongMigrationOnlyDoNotUse.ProductCopyFiles = []string{
 				"frameworks/dstmissing.xml",

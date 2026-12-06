@@ -38,6 +38,7 @@ var (
 				aconfigTool, ` create-java-lib`,
 				`    --mode ${mode}`,
 				`    --allow-impl-interface-removal ${allow_impl_interface_removal}`,
+				`    --package ${package}`,
 				`    --cache ${in}`,
 				`    --out ${out}.tmp && `,
 				soongZip, ` -write_if_changed -jar -o ${out} -C ${out}.tmp -D ${out}.tmp && `,
@@ -45,7 +46,7 @@ var (
 			),
 			// LINT.ThenChange(/aconfig/init.go)
 			Restat: true,
-		}, "mode", "allow_impl_interface_removal")
+		}, "mode", "allow_impl_interface_removal", "package")
 
 	// For cc_aconfig_library: Generate C++ library
 	cppRule = pctx.AndroidStaticRule("cc_aconfig_library",
@@ -55,10 +56,11 @@ var (
 				mkdir, ` -p ${gendir} && `,
 				aconfigTool, ` create-cpp-lib`,
 				`    --mode ${mode}`,
+				`    --package ${package}`,
 				`    --cache ${in}`,
 				`    --out ${gendir}`,
 			),
-		}, "gendir", "mode")
+		}, "gendir", "mode", "package")
 
 	// For rust_aconfig_library: Generate Rust library
 	rustRule = pctx.AndroidStaticRule("rust_aconfig_library",
@@ -68,10 +70,11 @@ var (
 				mkdir, ` -p ${gendir} && `,
 				aconfigTool, ` create-rust-lib`,
 				`    --mode ${mode}`,
+				`    --package ${package}`,
 				`    --cache ${in}`,
 				`    --out ${gendir}`,
 			),
-		}, "gendir", "mode")
+		}, "gendir", "mode", "package")
 )
 
 func init() {

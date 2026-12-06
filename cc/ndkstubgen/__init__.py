@@ -103,15 +103,15 @@ class ArtlessDenylistGenerator(BaseGenerator):
     """Output generator that writes stub source files and version scripts for artless denylist."""
     def __init__(self, src_file: TextIO, version_script: TextIO,
                  blocked_symbol_list: TextIO, filt: symbolfile.Filter,
-                 symbol_file_name: str) -> None:
+                 library_name: str) -> None:
         super().__init__(src_file, version_script, filt)
         self.blocked_symbol_list = blocked_symbol_list
-        self.symbol_file_name = symbol_file_name
+        self.library_name = library_name
 
     def write(self, versions: Iterable[Version]) -> None:
         """Writes all symbol data to the output files."""
         self.src_file.write('#include <log/log.h>\n')
-        self.blocked_symbol_list.write(f'# {self.symbol_file_name}\n')
+        self.blocked_symbol_list.write(f'# {self.library_name}\n')
         for version in versions:
             self.write_version(version)
 
@@ -176,7 +176,12 @@ def parse_args() -> argparse.Namespace:
         '--artless-denylist',
         action='store_true',
         dest='artless_denylist',
-        help='Generate denylist based on the artless tag')
+        help='Generate denylist based on the artless tag.')
+    parser.add_argument(
+        '--library-name',
+        type=str,
+        default=None,
+        help='Module name being targeted.')
 
     parser.add_argument('--api-map',
                         type=resolved_path,
@@ -226,7 +231,7 @@ def main() -> None:
                 if args.artless_denylist:
                     generator = ArtlessDenylistGenerator(src_file, version_script,
                                                          symbol_list, filt,
-                                                         args.symbol_file.name)
+                                                         args.library_name)
                 else:
                     generator = Generator(src_file, version_script, symbol_list,
                                           filt)

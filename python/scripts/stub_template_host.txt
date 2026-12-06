@@ -22,6 +22,11 @@ def Main():
   try:
     zf = zipfile.ZipFile(os.path.dirname(__file__))
     zf.extractall(runfiles_path)
+    for info in zf.infolist():
+      permission = info.external_attr >> 16
+      if permission & 0o111:
+        path = os.path.join(runfiles_path, info.filename)
+        os.chmod(path, os.stat(path).st_mode | (permission & 0o111))
     zf.close()
 
     new_python_path = runfiles_path

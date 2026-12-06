@@ -27,6 +27,7 @@ import (
 
 	"google.golang.org/protobuf/proto"
 
+	"android/soong/android"
 	"android/soong/ui/logger"
 	soong_build_error_proto "android/soong/ui/status/build_error_proto"
 	soong_build_progress_proto "android/soong/ui/status/build_progress_proto"
@@ -216,19 +217,17 @@ func (e *errorProtoLog) FinishAction(result ActionResult, counts Counts) {
 		Artifacts:   result.Outputs,
 		Error:       proto.String(result.Error.Error()),
 	})
+}
 
+func (e *errorProtoLog) Flush() {
 	err := writeToFile(&e.errorProto, e.filename)
 	if err != nil {
 		e.log.Printf("Failed to write file %s: %v\n", e.filename, err)
 	}
 }
 
-func (e *errorProtoLog) Flush() {
-	//Not required.
-}
-
 func (e *errorProtoLog) Message(level MsgLevel, message string) {
-	if level > ErrorLvl {
+	if level >= ErrorLvl {
 		e.errorProto.ErrorMessages = append(e.errorProto.ErrorMessages, message)
 	}
 }
@@ -241,6 +240,7 @@ type buildProgressLog struct {
 	filename      string
 	log           logger.Logger
 	failedActions uint64
+	running       map[string]bool
 }
 
 func NewBuildProgressLog(log logger.Logger, filename string) StatusOutput {
@@ -248,16 +248,24 @@ func NewBuildProgressLog(log logger.Logger, filename string) StatusOutput {
 		filename:      filename,
 		log:           log,
 		failedActions: 0,
+		running:       make(map[string]bool),
 	}
 }
 
 func (b *buildProgressLog) StartAction(action *Action, counts Counts) {
+	if b.running == nil {
+		b.running = make(map[string]bool)
+	}
+	b.running[action.Description] = true
 	b.updateCounters(counts)
 }
 
 func (b *buildProgressLog) FinishAction(result ActionResult, counts Counts) {
 	if result.Error != nil {
 		b.failedActions++
+	}
+	if b.running != nil {
+		delete(b.running, result.Description)
 	}
 	b.updateCounters(counts)
 }
@@ -275,12 +283,31 @@ func (b *buildProgressLog) Write(p []byte) (int, error) {
 }
 
 func (b *buildProgressLog) updateCounters(counts Counts) {
+	var estTimeMs *int64
+	if !counts.EstimatedTime.IsZero() {
+		estTimeMs = proto.Int64(counts.EstimatedTime.UnixMilli())
+	}
+
+	// Collect a subset of currently executing action descriptions.
+	// We cap this at 3 to protect protobuf file size and filesystem write throughput.
+	var runningActions []string
+	count := 0
+	for _, desc := range android.SortedKeys(b.running) {
+		if count >= 3 {
+			break
+		}
+		runningActions = append(runningActions, desc)
+		count++
+	}
+
 	err := writeToFile(
 		&soong_build_progress_proto.BuildProgress{
-			CurrentActions:  proto.Uint64(uint64(counts.RunningActions)),
-			FinishedActions: proto.Uint64(uint64(counts.FinishedActions)),
-			TotalActions:    proto.Uint64(uint64(counts.TotalActions)),
-			FailedActions:   proto.Uint64(b.failedActions),
+			CurrentActions:                proto.Uint64(uint64(counts.RunningActions)),
+			FinishedActions:               proto.Uint64(uint64(counts.FinishedActions)),
+			TotalActions:                  proto.Uint64(uint64(counts.TotalActions)),
+			FailedActions:                 proto.Uint64(b.failedActions),
+			EstimatedCompletionTimeUnixMs: estTimeMs,
+			RunningActionDescriptions:     runningActions,
 		},
 		b.filename,
 	)

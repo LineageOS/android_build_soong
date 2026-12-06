@@ -153,6 +153,10 @@ func (bpf *bpf) RecoveryVariantNeeded(ctx android.ImageInterfaceContext) bool {
 	return false
 }
 
+func (bpf *bpf) OtaRecoveryRamdiskVariantNeeded(ctx android.ImageInterfaceContext) bool {
+	return false
+}
+
 func (bpf *bpf) ExtraImageVariations(ctx android.ImageInterfaceContext) []string {
 	return nil
 }

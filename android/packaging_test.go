@@ -29,6 +29,8 @@ type componentTestModule struct {
 		Deps         []string
 		Skip_install *bool
 		Overrides    []string
+		Executable   *bool
+		Symlinks     []string
 	}
 }
 
@@ -56,7 +58,15 @@ func (m *componentTestModule) GenerateAndroidBuildActions(ctx ModuleContext) {
 	if proptools.Bool(m.props.Skip_install) {
 		m.SkipInstall()
 	}
-	ctx.InstallFile(installDir, m.Name(), builtFile)
+	var installPath InstallPath
+	if proptools.Bool(m.props.Executable) {
+		installPath = ctx.InstallExecutable(installDir, m.Name(), builtFile)
+	} else {
+		installPath = ctx.InstallFile(installDir, m.Name(), builtFile)
+	}
+	for _, symlink := range m.props.Symlinks {
+		ctx.InstallSymlink(installDir, symlink, installPath)
+	}
 }
 
 // Module that itself is a package
@@ -121,6 +131,7 @@ func runPackagingTest(t *testing.T, config testConfig, bp string, expected []str
 	result := GroupFixturePreparers(
 		PrepareForTestWithDefaults,
 		PrepareForTestWithArchMutator,
+		PrepareForTestWithHostTools("soong_zip", "zipsync"),
 		FixtureRegisterWithContext(func(ctx RegistrationContext) {
 			ctx.RegisterModuleType("component", componentTestModuleFactory)
 			ctx.RegisterModuleType("package_module", moduleFactory)
@@ -712,5 +723,88 @@ func TestOverrides(t *testing.T) {
 		}
 		bp := strings.Replace(bpTemplate, "%DEPS%", `["`+strings.Join(tc.deps, `", "`)+`"]`, -1)
 		runPackagingTest(t, config, bp, tc.expected)
+	}
+}
+
+type packageDirTestModule struct {
+	ModuleBase
+	PackagingBase
+	blueprint.ModuleUsesIncrementalWalkDeps
+	properties struct {
+		Install_deps []string
+	}
+	entries []string
+}
+
+func packageDirTestModuleFactory() Module {
+	module := &packageDirTestModule{}
+	InitPackageModule(module)
+	InitAndroidArchModule(module, DeviceSupported, MultilibBoth)
+	module.AddProperties(&module.properties)
+	return module
+}
+
+func (m *packageDirTestModule) DepsMutator(ctx BottomUpMutatorContext) {
+	m.AddDeps(ctx, packagingDepTag{})
+	ctx.AddDependency(ctx.Module(), installDepTag{}, m.properties.Install_deps...)
+}
+
+func (m *packageDirTestModule) GenerateAndroidBuildActions(ctx ModuleContext) {
+	dir := PathForModuleOutDir(ctx, "target_dir")
+	builder := NewRuleBuilder(pctx, ctx)
+	dirsToSpecs := map[WritableDirectoryPath]map[string]PackagingSpec{
+		dir: m.GatherPackagingSpecs(ctx),
+	}
+	m.entries = m.CopySpecsToDirs(ctx, builder, dirsToSpecs, true)
+	builder.Command().BuiltTool("touch").Output(PathForModuleOut(ctx, "timestamp"))
+	builder.Build("copy_specs", "copying specs")
+}
+
+func TestPackagingCopySpecsToDirsCoalescing(t *testing.T) {
+	result := GroupFixturePreparers(
+		PrepareForTestWithDefaults,
+		PrepareForTestWithArchMutator,
+		PrepareForTestWithHostTools("soong_zip", "cp", "mkdir", "ln", "chmod", "zipsync"),
+		FixtureRegisterWithContext(func(ctx RegistrationContext) {
+			ctx.RegisterModuleType("component", componentTestModuleFactory)
+			ctx.RegisterModuleType("package_dir_module", packageDirTestModuleFactory)
+		}),
+		FixtureWithRootAndroidBp(`
+		component {
+			name: "foo",
+		}
+		component {
+			name: "bar",
+			executable: true,
+			symlinks: ["bar_symlink"],
+		}
+		package_dir_module {
+			name: "my_package",
+			deps: ["foo", "bar"],
+		}
+		`),
+	).RunTest(t)
+
+	p := result.Module("my_package", "android_arm64_armv8-a").(*packageDirTestModule)
+	AssertDeepEquals(t, "entries", []string{"lib64/bar", "lib64/bar_symlink", "lib64/foo"}, SortedUniqueStrings(p.entries))
+
+	rule := result.ModuleForTests(t, "my_package", "android_arm64_armv8-a").Rule("copy_specs")
+	cmd := rule.RuleParams.Command
+	// Verify that mkdir and cp are coalesced
+	expectedMkdir := "mkdir -p out/soong/.intermediates/my_package/android_arm64_armv8-a/target_dir/lib64"
+	if !strings.Contains(cmd, expectedMkdir) {
+		t.Errorf("expected cmd to contain %q, but got %q", expectedMkdir, cmd)
+	}
+	expectedCp := "cp -d -p -t out/soong/.intermediates/my_package/android_arm64_armv8-a/target_dir/lib64 out/soong/.intermediates/bar/android_arm64_armv8-a/bar out/soong/.intermediates/foo/android_arm64_armv8-a/foo"
+	if !strings.Contains(cmd, expectedCp) {
+		t.Errorf("expected cmd to contain %q, but got %q", expectedCp, cmd)
+	}
+	expectedLn := "ln -sf bar out/soong/.intermediates/my_package/android_arm64_armv8-a/target_dir/lib64/bar_symlink"
+	if !strings.Contains(cmd, expectedLn) {
+		t.Errorf("expected cmd to contain %q, but got %q", expectedLn, cmd)
+	}
+	expectedChmod := "chmod a+x out/soong/.intermediates/my_package/android_arm64_armv8-a/target_dir/lib64/bar"
+	if !strings.Contains(cmd, expectedChmod) {
+		t.Errorf("expected cmd to contain %q, but got %q", expectedChmod, cmd)
 	}
 }

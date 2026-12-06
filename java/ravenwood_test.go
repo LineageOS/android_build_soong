@@ -16,6 +16,7 @@ package java
 
 import (
 	"android/soong/aconfig"
+	"reflect"
 	"runtime"
 	"testing"
 
@@ -27,6 +28,7 @@ var prepareRavenwoodRuntime = android.GroupFixturePreparers(
 	android.FixtureRegisterWithContext(func(ctx android.RegistrationContext) {
 		RegisterRavenwoodBuildComponents(ctx)
 	}),
+	android.PrepareForTestWithHostTools("aconfig-to-metalava-flags", "record-finalized-flags"),
 	android.FixtureAddTextFile("ravenwood/Android.bp", `
 		all_aconfig_declarations {
 			name: "all_aconfig_declarations",
@@ -209,6 +211,7 @@ func TestRavenwoodTest(t *testing.T) {
 		etc.PrepareForTestWithPrebuiltEtc,
 		aconfig.PrepareForTestWithAconfigBuildComponents,
 		prepareRavenwoodRuntime,
+		android.FixtureAddTextFile("ravenwood.sysprop", "key=value"),
 	).RunTestWithBp(t, `
 		cc_library_shared {
 			name: "jni-lib1",
@@ -230,6 +233,16 @@ func TestRavenwoodTest(t *testing.T) {
 			srcs: ["jni.cpp"],
 			stem: "libpink",
 		}
+		android_app {
+			name: "app_with_srcs_import",
+			sdk_version: "current",
+			srcs: ["AppImport.java"],
+		}
+		android_app {
+			name: "app_with_srcs_inst",
+			sdk_version: "current",
+			srcs: ["AppInst.java"],
+		}
 		java_defaults {
 			name: "ravenwood-test-defaults",
 			jni_libs: ["jni-lib2"],
@@ -248,15 +261,30 @@ func TestRavenwoodTest(t *testing.T) {
 			],
 			build_resources: true,
 			manifest: "AndroidManifest.xml",
-			target_resource_apk: "app2",
 			sdk_version: "test_current",
 			target_sdk_version: "34",
 			package_name: "a.b.c",
-			target_package_name: "x.y.z",
-			instrumentation_class: "androidx.test.runner.AndroidJUnitRunner",
+			instrumentation_for: "app_with_srcs_inst",
+			import: {
+				name: "app_with_srcs_import",
+				include_resources: false,
+			},
+			instrumentation_target_package: "x.y.z",
 		}
 		android_ravenwood_test {
 			name: "ravenwood-test-empty",
+		}
+		android_ravenwood_test {
+			name: "ravenwood-test-import",
+			import: {
+				name: "app1",
+			},
+		}
+		android_ravenwood_test {
+			name: "ravenwood-test-with-sysprop",
+			data: [
+				"ravenwood.sysprop",
+			],
 		}
 	`)
 
@@ -287,9 +315,34 @@ func TestRavenwoodTest(t *testing.T) {
 	module.Output(installPathPrefix + "/ravenwood-test/ravenwood-res-apks/ravenwood-target-res.apk")
 	module.Output(installPathPrefix + "/ravenwood-test/data/file1.txt")
 	module.Output(installPathPrefix + "/ravenwood-test/data2/sub/file2")
+	syspropOutput := module.Output(installPathPrefix + "/ravenwood-test/ravenwood.sysprop")
+	android.AssertStringDoesContain(t, "ravenwood-test sysprop input", syspropOutput.Input.String(), ".intermediates")
 
+	// Check the IDE info
+	dpInfo := getIdeInfo(ctx, module.Module())
+	checkString(t, "dpInfo.RavenTargetSdkVersion", dpInfo.Ravenwood.TargetSdkVersion, "34")
+	checkString(t, "dpInfo.RavenTargetPackageName", dpInfo.Ravenwood.TargetPackageName, "x.y.z")
+	checkStrings(t, "dpInfo.RavenData", dpInfo.Ravenwood.Data, []string{"data/file1.txt", "data2/sub/file2"})
+	checkInt64Ptr(t, "dpInfo.RavenTargetSdkVersionInt", dpInfo.Ravenwood.TargetSdkVersionInt, 34)
+
+	// IDE info merge check
+	android.AssertStringListContains(t, "dpInfo.Srcs", dpInfo.Srcs, "Test.java")
+	android.AssertStringListContains(t, "dpInfo.Srcs", dpInfo.Srcs, "AppImport.java")
+	android.AssertStringListContains(t, "dpInfo.Srcs", dpInfo.Srcs, "AppInst.java")
+
+	// Now check the "ravenwood-test-empty" module
 	module = ctx.ModuleForTests(t, "ravenwood-test-empty", "android_common")
 	module.Output(installPathPrefix + "/ravenwood-test-empty/ravenwood.properties")
+	syspropOutputEmpty := module.Output(installPathPrefix + "/ravenwood-test-empty/ravenwood.sysprop")
+	android.AssertStringDoesContain(t, "ravenwood-test-empty sysprop input", syspropOutputEmpty.Input.String(), ".intermediates")
+
+	module = ctx.ModuleForTests(t, "ravenwood-test-import", "android_common")
+	module.Output(installPathPrefix + "/ravenwood-test-import/ravenwood.properties")
+	module.Output(installPathPrefix + "/ravenwood-test-import/ravenwood-res-apks/ravenwood-res.apk")
+
+	module = ctx.ModuleForTests(t, "ravenwood-test-with-sysprop", "android_common")
+	syspropOutputWith := module.Output(installPathPrefix + "/ravenwood-test-with-sysprop/ravenwood.sysprop")
+	android.AssertStringEquals(t, "ravenwood-test-with-sysprop sysprop input", "ravenwood.sysprop", syspropOutputWith.Input.String())
 
 	// ravenwood-runtime*.so are included in the runtime, so it shouldn't be emitted.
 	for _, o := range module.AllOutputs() {
@@ -298,21 +351,62 @@ func TestRavenwoodTest(t *testing.T) {
 
 	// Verify that we're going to install underlying libs
 	orderOnly := outputJar.OrderOnly.Strings()
-	android.AssertStringListContains(t, "orderOnly", orderOnly, installPathPrefix+"/ravenwood-runtime/framework-minus-apex.ravenwood.jar")
-	android.AssertStringListContains(t, "orderOnly", orderOnly, installPathPrefix+"/ravenwood-runtime/framework-services.ravenwood.jar")
-	android.AssertStringListContains(t, "orderOnly", orderOnly, installPathPrefix+"/ravenwood-runtime/lib64/ravenwood-runtime-jni1.so")
-	android.AssertStringListContains(t, "orderOnly", orderOnly, installPathPrefix+"/ravenwood-runtime/lib64/libred.so")
-	android.AssertStringListContains(t, "orderOnly", orderOnly, installPathPrefix+"/ravenwood-runtime/lib64/ravenwood-runtime-jni3.so")
+
 	android.AssertStringListContains(t, "orderOnly", orderOnly, installPathPrefix+"/ravenwood-utils/framework-rules.ravenwood.jar")
 
 	// Ensure they are listed as "test" modules for code coverage
 	expectedTestOnlyModules := []string{
 		"ravenwood-test",
 		"ravenwood-test-empty",
+		"ravenwood-test-import",
+		"ravenwood-test-with-sysprop",
 	}
 	expectedTopLevelTests := []string{
 		"ravenwood-test",
 		"ravenwood-test-empty",
+		"ravenwood-test-import",
+		"ravenwood-test-with-sysprop",
 	}
 	assertTestOnlyAndTopLevel(t, ctx, expectedTestOnlyModules, expectedTopLevelTests)
+}
+
+func checkString(t *testing.T, msg string, a, b string) {
+	if a != b {
+		t.Errorf("%s = %v, want %v", msg, a, b)
+	}
+}
+
+func checkStrings(t *testing.T, msg string, a, b []string) {
+	if !reflect.DeepEqual(a, b) {
+		t.Errorf("%s = %v, want %v", msg, a, b)
+	}
+}
+
+func checkInt64Ptr(t *testing.T, msg string, a *int64, b int64) {
+	if a == nil {
+		t.Errorf("%s = %v, want %v", msg, a, b)
+	} else if *a != b {
+		t.Errorf("%s = %v, want %v", msg, *a, b)
+	}
+}
+
+func TestRavenwoodTestAllowMissingDependencies(t *testing.T) {
+	ctx := android.GroupFixturePreparers(
+		PrepareForIntegrationTestWithJava,
+		etc.PrepareForTestWithPrebuiltEtc,
+		aconfig.PrepareForTestWithAconfigBuildComponents,
+		prepareRavenwoodRuntime,
+		android.PrepareForTestWithAllowMissingDependencies,
+	).RunTestWithBp(t, `
+		android_ravenwood_test {
+			name: "ravenwood-test-missing-import",
+			import: {
+				name: "missing-module",
+			},
+			instrumentation_for: "missing-inst-for",
+		}
+	`)
+
+	CheckModuleHasDependency(t, ctx.TestContext, "ravenwood-test-missing-import", "android_common", "missing-module")
+	CheckModuleHasDependency(t, ctx.TestContext, "ravenwood-test-missing-import", "android_common", "missing-inst-for")
 }

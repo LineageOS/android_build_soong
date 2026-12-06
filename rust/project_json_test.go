@@ -263,14 +263,15 @@ func TestProjectJsonBindGen(t *testing.T) {
 	`
 	jsonContent := testProjectJson(t, bp)
 	crates := validateJsonCrates(t, jsonContent)
+	hasAndroidArm64 := false
 	for _, c := range crates {
 		crate := validateCrate(t, c)
 		rootModule, ok := crate["root_module"].(string)
 		if !ok {
 			t.Fatalf("Unexpected type for root_module: %v", crate["root_module"])
 		}
-		if strings.Contains(rootModule, "libbindings1") && !strings.Contains(rootModule, "android_arm64") {
-			t.Errorf("The source path for libbindings1 does not contain android_arm64, got %v", rootModule)
+		if strings.Contains(rootModule, "libbindings1") && strings.Contains(rootModule, "android_arm64") {
+			hasAndroidArm64 = true
 		}
 		if strings.Contains(rootModule, "libbindings2") && !strings.Contains(rootModule, buildOS.String()) {
 			t.Errorf("The source path for libbindings2 does not contain the BuildOs, got %v; want %v",
@@ -282,6 +283,25 @@ func TestProjectJsonBindGen(t *testing.T) {
 				if depName == "bindings1" {
 					t.Errorf("libbindings1 depends on itself")
 				}
+			}
+			source, ok := crate["source"].(map[string]any)
+			if !ok {
+				t.Fatalf("libbindings1 is missing source info: %v", crate)
+			}
+			includeDirs, ok := source["include_dirs"].([]any)
+			if !ok {
+				t.Fatalf("libbindings1 is missing include_dirs: %v", source)
+			}
+			expectedDir := filepath.Dir(rootModule)
+			found := false
+			for _, dir := range includeDirs {
+				if dir.(string) == expectedDir {
+					found = true
+					break
+				}
+			}
+			if !found {
+				t.Errorf("libbindings1 include_dirs %v does not contain expected dir %q", includeDirs, expectedDir)
 			}
 		}
 		if strings.Contains(rootModule, "d/src/lib.rs") {
@@ -300,6 +320,9 @@ func TestProjectJsonBindGen(t *testing.T) {
 			}
 
 		}
+	}
+	if !hasAndroidArm64 {
+		t.Errorf("libbindings1 missing android_arm64 variant")
 	}
 }
 
@@ -370,5 +393,70 @@ func TestProjectJsonTarget(t *testing.T) {
 		if target != expectedTarget {
 			t.Errorf("Incorrect target: got %v; want %v", target, expectedTarget)
 		}
+	}
+}
+
+func TestProjectJsonProtobuf(t *testing.T) {
+	t.Parallel()
+	bp := `
+	filegroup {
+		name: "my_protos",
+		srcs: ["proto.proto"],
+	}
+	rust_protobuf {
+		name: "libprotobuf_test",
+		protos: [":my_protos"],
+		crate_name: "protobuf_test",
+		source_stem: "protobuf_test_stem",
+		host_supported: true,
+		vendor_available: true,
+		product_available: true,
+		apex_available: [
+			"//apex_available:platform",
+			"//apex_available:anyapex",
+		],
+		min_sdk_version: "34",
+	}
+	`
+	jsonContent := testProjectJson(t, bp)
+	crates := validateJsonCrates(t, jsonContent)
+	found := false
+	for _, c := range crates {
+		crate := validateCrate(t, c)
+		rootModule, ok := crate["root_module"].(string)
+		if !ok {
+			t.Fatalf("Unexpected type for root_module: %v", crate["root_module"])
+		}
+		if strings.Contains(rootModule, "libprotobuf_test") {
+			found = true
+			env, ok := crate["env"].(map[string]any)
+			if ok {
+				if outDir, ok := env["OUT_DIR"].(string); ok {
+					t.Logf("libprotobuf_test OUT_DIR: %s", outDir)
+				}
+			}
+			source, ok := crate["source"].(map[string]any)
+			if !ok {
+				t.Fatalf("libprotobuf_test is missing source info: %v", crate)
+			}
+			includeDirs, ok := source["include_dirs"].([]any)
+			if !ok {
+				t.Fatalf("libprotobuf_test is missing include_dirs: %v", source)
+			}
+			expectedDir := filepath.Dir(rootModule)
+			dirFound := false
+			for _, dir := range includeDirs {
+				if dir.(string) == expectedDir {
+					dirFound = true
+					break
+				}
+			}
+			if !dirFound {
+				t.Errorf("libprotobuf_test include_dirs %v does not contain expected dir %q", includeDirs, expectedDir)
+			}
+		}
+	}
+	if !found {
+		t.Errorf("libprotobuf_test crate not found in rust-project.json")
 	}
 }

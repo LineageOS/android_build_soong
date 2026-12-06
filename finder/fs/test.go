@@ -72,7 +72,7 @@ func Link(t *testing.T, newPath string, oldPath string, filesystem *MockFs) {
 func Read(t *testing.T, path string, filesystem *MockFs) string {
 	reader, err := filesystem.Open(path)
 	if err != nil {
-		t.Fatalf(err.Error())
+		t.Fatal(err.Error())
 	}
 	defer reader.Close()
 	bytes, err := ioutil.ReadAll(reader)

@@ -773,8 +773,10 @@ type blueprintTestModule struct {
 	}
 }
 
-func (b *blueprintTestModule) DynamicDependencies(_ blueprint.DynamicDependerModuleContext) []string {
-	return b.properties.Deps
+var _ blueprint.DynamicDependerModule = (*blueprintTestModule)(nil)
+
+func (b *blueprintTestModule) DynamicDependencies(ctx blueprint.DynamicDependerModuleContext) {
+	ctx.AddDependency(ctx.Module(), nil, b.properties.Deps...)
 }
 
 func (b *blueprintTestModule) GenerateBuildActions(blueprint.ModuleContext) {

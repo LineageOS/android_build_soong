@@ -138,7 +138,6 @@ func SetupPath(ctx Context, config Config) {
 	// Bootstrap the path_interposer Go binary with microfactory.
 	var cfg microfactory.Config
 	cfg.Map("android/soong", "build/soong")
-	cfg.TrimPath, _ = filepath.Abs(".")
 	if _, err := microfactory.Build(&cfg, interposer, "android/soong/cmd/path_interposer"); err != nil {
 		ctx.Fatalln("Failed to build path interposer:", err)
 	}

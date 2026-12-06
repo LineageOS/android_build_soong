@@ -330,7 +330,7 @@ func zipTo(args ZipArgs, w io.Writer) error {
 				continue
 			}
 
-			result, err := z.fs.Glob(s, nil, followSymlinks)
+			result, err := z.fs.Glob(pathtools.GlobArgs{Pattern: s, Follow: followSymlinks})
 			if err != nil {
 				return err
 			}
@@ -380,7 +380,7 @@ func zipTo(args ZipArgs, w io.Writer) error {
 					return err
 				}
 			}
-			result, err := z.fs.Glob(filepath.Join(fa.GlobDir, "**/*"), nil, followSymlinks)
+			result, err := z.fs.Glob(pathtools.GlobArgs{Pattern: filepath.Join(fa.GlobDir, "**/*"), Follow: followSymlinks})
 			if err != nil {
 				return err
 			}
@@ -556,16 +556,14 @@ func (z *ZipWriter) write(f io.Writer, pathMappings []pathMapping, manifest stri
 		var wg sync.WaitGroup
 		for i := range pathMappings {
 			if filepath.Ext(pathMappings[i].src) == ".java" {
-				wg.Add(1)
-				go func() {
+				wg.Go(func() {
 					err := z.moveJavaFileBasedOnPackage(&pathMappings[i])
 					if err != nil {
 						javaMoveErrorsLock.Lock()
 						javaMoveErrors = append(javaMoveErrors, err)
 						javaMoveErrorsLock.Unlock()
 					}
-					wg.Done()
-				}()
+				})
 			}
 		}
 		wg.Wait()
@@ -881,8 +879,7 @@ func (z *ZipWriter) writeFileContents(header *zip.FileHeader, r pathtools.Reader
 		// data out to the zipfile.
 		//
 		// We calculate SHA256 only if `-sha256` is set.
-		wg.Add(1)
-		go z.checksumFileAsync(r, ze, compressChan, wg)
+		wg.Go(func() { z.checksumFileAsync(r, ze, compressChan) })
 
 		for start := int64(0); start < fileSize; start += parallelBlockSize {
 			sr := io.NewSectionReader(r, start, parallelBlockSize)
@@ -900,8 +897,7 @@ func (z *ZipWriter) writeFileContents(header *zip.FileHeader, r pathtools.Reader
 				}
 			}
 
-			wg.Add(1)
-			go z.compressPartialFile(sr, dict, last, resultChan, wg)
+			wg.Go(func() { z.compressPartialFile(sr, dict, last, resultChan) })
 		}
 
 		close(ze.futureReaders)
@@ -921,8 +917,7 @@ func (z *ZipWriter) writeFileContents(header *zip.FileHeader, r pathtools.Reader
 	return nil
 }
 
-func (z *ZipWriter) checksumFileAsync(r io.ReadSeeker, ze *zipEntry, resultChan chan *zipEntry, wg *sync.WaitGroup) {
-	defer wg.Done()
+func (z *ZipWriter) checksumFileAsync(r io.ReadSeeker, ze *zipEntry, resultChan chan *zipEntry) {
 	defer z.cpuRateLimiter.Finish()
 
 	z.checksumFile(r, ze)
@@ -970,9 +965,7 @@ func (z *ZipWriter) appendSHAToExtra(ze *zipEntry, checksum []byte) {
 	ze.fh.Extra = append(ze.fh.Extra, buf...)
 }
 
-func (z *ZipWriter) compressPartialFile(r io.Reader, dict []byte, last bool, resultChan chan io.Reader, wg *sync.WaitGroup) {
-	defer wg.Done()
-
+func (z *ZipWriter) compressPartialFile(r io.Reader, dict []byte, last bool, resultChan chan io.Reader) {
 	result, err := z.compressBlock(r, dict, last)
 	if err != nil {
 		z.errors <- err

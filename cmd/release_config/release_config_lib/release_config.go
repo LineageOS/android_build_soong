@@ -45,6 +45,9 @@ type ReleaseConfigContribution struct {
 
 	// Quick access to FlagValues based on flag name.
 	FlagValues map[string]*FlagValue
+
+	// The parsed aconfig_value_set module name from aconfig/{name}/Android.bp in the same directory.
+	AconfigValueSetName string
 }
 
 // A generated release config.
@@ -97,6 +100,9 @@ type ReleaseConfig struct {
 	// Once a flag has met criteria in a prior stage, it can advance to this one.
 	PriorStagesMap map[string]bool
 
+	// Set of files and glob patterns used/visited during execution.
+	UsedFiles map[string]bool
+
 	// What type of release config is this?  This should never be
 	// ReleaseConfigType_CONFIG_TYPE_UNSPECIFIED.
 	ReleaseConfigType rc_proto.ReleaseConfigType
@@ -123,7 +129,7 @@ var ReleaseConfigInheritanceDenyMap = map[rc_proto.ReleaseConfigType]bool{
 	rc_proto.ReleaseConfigType_BUILD_VARIANT: true,
 }
 
-func ReleaseConfigContributionFactory(protoPath string, dirIndex int) (rcc *ReleaseConfigContribution, err error) {
+func ReleaseConfigContributionFactory(fUsage *FileUsageContext, protoPath string, dirIndex int) (rcc *ReleaseConfigContribution, err error) {
 	rcc = &ReleaseConfigContribution{
 		path:             protoPath,
 		DeclarationIndex: dirIndex,
@@ -132,7 +138,9 @@ func ReleaseConfigContributionFactory(protoPath string, dirIndex int) (rcc *Rele
 	if protoPath == "" {
 		return rcc, nil
 	}
-	LoadMessage(protoPath, &rcc.proto)
+	if err = LoadMessage(fUsage, protoPath, &rcc.proto); err != nil {
+		return nil, err
+	}
 
 	switch {
 	case rcc.proto.Name == nil:
@@ -159,6 +167,13 @@ func ReleaseConfigFactory(name string, index int) (c *ReleaseConfig) {
 		IgnoredFlags:     make(map[string]bool),
 		PriorStagesMap:   make(map[string]bool),
 		inheritNamesMap:  make(map[string]bool),
+		UsedFiles:        make(map[string]bool),
+	}
+}
+
+func (config *ReleaseConfig) RecordUsedFile(path string) {
+	if path != "" {
+		config.UsedFiles[filepath.Clean(path)] = true
 	}
 }
 
@@ -196,6 +211,9 @@ func (config *ReleaseConfig) InheritConfig(iConfig *ReleaseConfig) error {
 			myFa.Value = fa.Value
 		}
 	}
+	for path := range iConfig.UsedFiles {
+		config.RecordUsedFile(path)
+	}
 	maps.Copy(config.IgnoredFlags, iConfig.IgnoredFlags)
 	return nil
 }
@@ -210,6 +228,14 @@ func (config *ReleaseConfig) GenerateReleaseConfig(configs *ReleaseConfigs) erro
 	}()
 	if config.ReleaseConfigArtifact != nil {
 		return nil
+	}
+	for _, m := range configs.ReleaseConfigMaps {
+		config.RecordUsedFile(m.path)
+		dir := filepath.Dir(m.path)
+		config.RecordUsedFile(filepath.Join(dir, "flag_declarations", "*.textproto"))
+	}
+	for _, confDir := range configs.configDirs {
+		config.RecordUsedFile(filepath.Join(confDir, "flag_values", config.Name, "*.textproto"))
 	}
 
 	isRoot := config.Name == "root"
@@ -280,6 +306,9 @@ func (config *ReleaseConfig) GenerateReleaseConfig(configs *ReleaseConfigs) erro
 		}
 	}
 	for _, contrib := range contributionsToApply {
+		if contrib.path != "" {
+			config.RecordUsedFile(contrib.path)
+		}
 		contribAconfigValueSets := []string{}
 		// Gather the aconfig_value_sets from this contribution, allowing duplicates for simplicity.
 		for _, v := range contrib.proto.AconfigValueSets {
@@ -425,9 +454,19 @@ func (config *ReleaseConfig) GenerateReleaseConfig(configs *ReleaseConfigs) erro
 		}
 	}
 
+	for _, fa := range config.FlagArtifacts {
+		if fa.DeclarationPath != nil {
+			config.RecordUsedFile(*fa.DeclarationPath)
+		}
+		for _, trace := range fa.Traces {
+			if trace.Source != nil {
+				config.RecordUsedFile(*trace.Source)
+			}
+		}
+	}
+
 	// Now build the per-partition artifacts
 	config.PartitionBuildFlags = make(map[string]*rc_proto.FlagArtifacts)
-	redactDeclOnly := config.GetFlag("RELEASE_REDACT_FLAGS_WITHOUT_OVERRIDE") != ""
 	for _, v := range config.FlagArtifacts {
 		artifact, err := v.MarshalWithoutTraces()
 		if err != nil {
@@ -437,9 +476,9 @@ func (config *ReleaseConfig) GenerateReleaseConfig(configs *ReleaseConfigs) erro
 		if artifact == nil {
 			continue
 		}
-		// If there are no flag overrides, we may redact the flag from the partition
-		// artifacts.
-		if redactDeclOnly && len(v.Traces) == 1 && config.GetFlag(*v.FlagDeclaration.Name) == "" {
+		// If there are no flag overrides and the value renders as the empty string,
+		// we may redact the flag from the partition artifacts.
+		if len(v.Traces) == 1 && config.GetFlag(*v.FlagDeclaration.Name) == "" {
 			continue
 		}
 		for _, container := range v.FlagDeclaration.Containers {
@@ -607,4 +646,46 @@ func (config *ReleaseConfig) WritePartitionBuildFlags(product string, outDir str
 		}
 	}
 	return nil
+}
+
+func (config *ReleaseConfig) getDepsFiles(configs *ReleaseConfigs) []string {
+	var depsFiles []string
+	rcNames := make(map[string]bool)
+	for path := range config.UsedFiles {
+		if filepath.Base(filepath.Dir(path)) == "release_configs" && strings.HasSuffix(path, ".textproto") {
+			name := strings.TrimSuffix(filepath.Base(path), ".textproto")
+			rcNames[name] = true
+		}
+	}
+
+	allUsed := make(map[string]bool)
+	for path := range config.UsedFiles {
+		allUsed[path] = true
+	}
+
+	wildcardDeps := make(map[string]bool)
+	for name := range rcNames {
+		for _, dir := range configs.configDirs {
+			candidate := filepath.Clean(filepath.Join(dir, "release_configs", name+".textproto"))
+			if !config.UsedFiles[candidate] {
+				allUsed[candidate] = true
+				wildcardDeps[candidate] = true
+			}
+		}
+	}
+
+	for _, path := range SortedKeys(allUsed) {
+		if strings.Contains(path, "*") || wildcardDeps[path] {
+			depsFiles = append(depsFiles, fmt.Sprintf("$(wildcard %s)", path))
+		} else {
+			depsFiles = append(depsFiles, path)
+		}
+	}
+	return depsFiles
+}
+
+func (config *ReleaseConfig) WriteDepsFile(outFile string, configs *ReleaseConfigs) error {
+	depsFiles := config.getDepsFiles(configs)
+	content := fmt.Sprintf("$(KATI_extra_file_deps \\\n  %s \\\n)\n", strings.Join(depsFiles, " \\\n  "))
+	return os.WriteFile(outFile, []byte(content), 0644)
 }

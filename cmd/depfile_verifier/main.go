@@ -68,18 +68,15 @@ func main() {
 	if err != nil {
 		log.Fatalf("Error opening %q: %v", fileListFilePath, err)
 	}
-	fileListLines := strings.Split(strings.TrimSpace(string(fileListFile)), "\n")
 	expectedFiles := make(map[string]struct{})
-	for _, x := range fileListLines {
+	for _, x := range strings.Split(strings.TrimSpace(string(fileListFile)), "\n") {
 		expectedFiles[x] = struct{}{}
+		expectedFiles[cleanAndResolve(x)] = struct{}{}
 	}
 
 	var inputs []string
 	for _, input := range deps.Inputs {
-		// Proguard files sometimes use -include ../another_file.flags, and the ../ appears in
-		// the depfile. Clean the path.
-		input = filepath.Clean(input)
-		inputs = append(inputs, input)
+		inputs = append(inputs, cleanAndResolve(input))
 	}
 
 	// The depfile may contain duplicate inputs, remove them
@@ -90,7 +87,7 @@ func main() {
 	for _, input := range inputs {
 		if checkSuffixOnly != nil && *checkSuffixOnly {
 			found := false
-			for _, expectedFile := range fileListLines {
+			for expectedFile := range expectedFiles {
 				if strings.HasSuffix(input, expectedFile) {
 					found = true
 					break
@@ -111,4 +108,29 @@ func main() {
 	if hasFailures {
 		os.Exit(1)
 	}
+}
+
+// Compilers record depfile dependencies using the un-normalized symlink paths through which
+// files were accessed during compilation, whereas Soong's input lists (.soong_deps) track
+// the normalized physical source files.
+//
+// For example, when building libcxxbridge_macro, rustc accesses source files through a local
+// directory symlink (macro/src/syntax -> ../../syntax/), recording paths like:
+//
+//	"external/rust/cxx/macro/src/syntax/unpin.rs" in the .d depfile.
+//
+// However, Soong tracks the physical filegroup sources, listing:
+//
+//	"external/rust/cxx/syntax/unpin.rs" in .soong_deps.
+//
+// Evaluating symlinks resolves depfile entries to their physical disk locations, matching
+// Soong's tracking while preventing false negatives if unlisted files exist inside symlinks.
+func cleanAndResolve(path string) string {
+	// Proguard files sometimes use -include ../another_file.flags, and the ../ appears in
+	// the depfile. Clean the path.
+	path = filepath.Clean(path)
+	if resolved, err := filepath.EvalSymlinks(path); err == nil {
+		return resolved
+	}
+	return path
 }

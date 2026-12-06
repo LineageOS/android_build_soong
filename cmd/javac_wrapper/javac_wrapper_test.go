@@ -16,10 +16,42 @@ package main
 
 import (
 	"bytes"
-	"io/ioutil"
+	"io"
+	"os"
+	"path/filepath"
 	"strconv"
+	"syscall"
 	"testing"
 )
+
+func init() {
+	if os.Getenv("GO_WANT_HELPER_PROCESS") == "1" {
+		args := os.Args
+		for i, arg := range args {
+			if arg == "--" {
+				args = args[i+1:]
+				break
+			}
+		}
+		if len(args) == 0 {
+			os.Exit(0)
+		}
+		switch filepath.Base(args[0]) {
+		case "sh":
+			if len(args) >= 3 && args[1] == "-c" {
+				if args[2] == "exit 9" {
+					os.Exit(9)
+				}
+				if args[2] == "kill -9 $$" {
+					syscall.Kill(os.Getpid(), syscall.SIGKILL)
+				}
+			}
+		case "echo":
+			os.Exit(0)
+		}
+		os.Exit(1)
+	}
+}
 
 var testCases = []struct {
 	in, out string
@@ -119,8 +151,30 @@ func TestJavacColorize(t *testing.T) {
 }
 
 func TestSubprocess(t *testing.T) {
+	tmpDir := t.TempDir()
+	binDir := filepath.Join(tmpDir, "bin")
+	err := os.MkdirAll(binDir, 0755)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	testExec, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	for _, tool := range []string{"sh", "echo"} {
+		err = os.Symlink(testExec, filepath.Join(binDir, tool))
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	t.Setenv("PATH", binDir)
+	t.Setenv("GO_WANT_HELPER_PROCESS", "1")
+
 	t.Run("failure", func(t *testing.T) {
-		exitCode, err := Main(ioutil.Discard, "test", []string{"sh", "-c", "exit 9"})
+		exitCode, err := Main(io.Discard, "test", []string{"sh", "-c", "exit 9"})
 		if err != nil {
 			t.Fatal("unexpected error", err)
 		}
@@ -130,7 +184,7 @@ func TestSubprocess(t *testing.T) {
 	})
 
 	t.Run("signal", func(t *testing.T) {
-		exitCode, err := Main(ioutil.Discard, "test", []string{"sh", "-c", "kill -9 $$"})
+		exitCode, err := Main(io.Discard, "test", []string{"sh", "-c", "kill -9 $$"})
 		if err != nil {
 			t.Fatal("unexpected error", err)
 		}
@@ -140,7 +194,7 @@ func TestSubprocess(t *testing.T) {
 	})
 
 	t.Run("success", func(t *testing.T) {
-		exitCode, err := Main(ioutil.Discard, "test", []string{"echo"})
+		exitCode, err := Main(io.Discard, "test", []string{"echo"})
 		if err != nil {
 			t.Fatal("unexpected error", err)
 		}

@@ -101,6 +101,17 @@ func TestDeviceForHost(t *testing.T) {
 		t.Errorf("expected host_module res combined inputs:\n%q\ngot:\n%q",
 			expectedInputs, resCombined.Inputs)
 	}
+
+	// check JavaInfoProvider of device_for_host_module
+	deviceForHostModule := ctx.ModuleForTests(t, "device_for_host_module", config.BuildOSCommonTarget.String()).Module()
+	javaInfo, found := android.OtherModuleProvider(ctx.OtherModuleProviderAdaptor(), deviceForHostModule, JavaInfoProvider)
+	android.AssertBoolEquals(t, "found JavaInfoProvider for device_for_host_module", true, found)
+
+	expectedLocalHeaderJars := []string{
+		deviceTurbine.Output.RelativeToTop().String(),
+		deviceImportModule.Output("local-combined/device_import_module.jar").Output.RelativeToTop().String(),
+	}
+	android.AssertArrayString(t, "LocalHeaderJars", expectedLocalHeaderJars, javaInfo.LocalHeaderJars.RelativeToTop().Strings())
 }
 
 func TestHostForDevice(t *testing.T) {

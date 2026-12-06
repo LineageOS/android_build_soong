@@ -14,8 +14,10 @@ bootstrap_go_package {
     srcs: [
         "cipd_package.go",
         "cipd_enc.go",
+        "cipd_manifest.go",
     ],
     testSrcs: [
+        "cipd_manifest_test.go",
         "cipd_package_test.go",
     ],
     pluginFor: ["soong_build"],

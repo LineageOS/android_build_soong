@@ -29,6 +29,7 @@ func TestDroiddoc(t *testing.T) {
 	var outDir string
 	result := android.GroupFixturePreparers(
 		prepareForJavaTest,
+		android.PrepareForTestWithHostTools("aidl", "dokka"),
 		android.FixtureModifyConfig(func(config android.Config) {
 			outDir = config.OutDir()
 		}),
@@ -105,7 +106,7 @@ func TestDroiddoc(t *testing.T) {
 		t.Errorf("implicits of bar-doc must contain %q, but was %q.", w, g)
 	}
 
-	if g, w := aidl.Implicits.Strings(), []string{"bar-doc/IBar.aidl", "bar-doc/IFoo.aidl"}; !reflect.DeepEqual(w, g) {
+	if g, w := aidl.Implicits.Strings(), []string{"bar-doc/IBar.aidl", "bar-doc/IFoo.aidl", "genAidl_.", "genAidl_bar-doc", "genAidl_default-java-framework-aidl"}; !reflect.DeepEqual(w, g) {
 		t.Errorf("aidl inputs must be %q, but was %q", w, g)
 	}
 }
@@ -155,4 +156,104 @@ func TestDroiddocArgsAndFlagsCausesError(t *testing.T) {
 		    args: "-offlinemode -title \"libcore\"",
 		}
 		`)
+}
+
+func TestDroiddocSystemModules(t *testing.T) {
+	t.Parallel()
+	var outDir string
+	ctx := android.GroupFixturePreparers(
+		prepareForJavaTest,
+		android.FixtureModifyConfig(func(config android.Config) {
+			outDir = config.OutDir()
+		}),
+		android.FixtureModifyEnv(func(env map[string]string) {
+			env["BUILD_DATETIME_FILE"] = path.Join(outDir, "build_date.txt")
+		}),
+		android.FixtureMergeMockFs(map[string][]byte{
+			"a.java": nil,
+		}),
+		android.FixtureModifyProductVariables(func(variables android.FixtureProductVariables) {
+			variables.BuildFlags = map[string]string{
+				"RELEASE_SDK_JAVA_VERSION": "9",
+			}
+		}),
+	).RunTestWithBp(t, `
+		java_library {
+			name: "bar",
+			srcs: ["a.java"],
+		}
+		java_system_modules {
+			name: "baz",
+			libs: ["bar"],
+		}
+		droiddoc_exported_dir {
+		    name: "droiddoc-templates-sdk",
+		    path: ".",
+		}
+		droiddoc {
+			name: "foo_doc",
+			srcs: ["a.java"],
+			custom_template: "droiddoc-templates-sdk",
+			sdk_version: "none",
+			system_modules: "baz",
+		}
+	`)
+
+	barDoc := ctx.ModuleForTests(t, "foo_doc", "android_common")
+	javaDoc := barDoc.Rule("javadoc")
+	if !strings.Contains(javaDoc.RuleParams.Command, "--system=") {
+		t.Errorf("foo_doc command does not contain flag --system=, but should\n%q", javaDoc.RuleParams.Command)
+	}
+	if !strings.Contains(javaDoc.RuleParams.Command, "baz") {
+		t.Errorf("foo_doc command does not contain system module baz, but should\n%q", javaDoc.RuleParams.Command)
+	}
+}
+
+func TestDroiddocSystemModulesOverrideEnv(t *testing.T) {
+	t.Parallel()
+	var outDir string
+	ctx := android.GroupFixturePreparers(
+		prepareForJavaTest,
+		android.FixtureModifyConfig(func(config android.Config) {
+			outDir = config.OutDir()
+		}),
+		android.FixtureModifyEnv(func(env map[string]string) {
+			env["BUILD_DATETIME_FILE"] = path.Join(outDir, "build_date.txt")
+			env["SOONG_SDK_SNAPSHOT_JAVA_VERSION"] = "1.8"
+		}),
+		android.FixtureMergeMockFs(map[string][]byte{
+			"a.java": nil,
+		}),
+		android.FixtureModifyProductVariables(func(variables android.FixtureProductVariables) {
+			variables.BuildFlags = map[string]string{
+				"RELEASE_SDK_JAVA_VERSION": "9",
+			}
+		}),
+	).RunTestWithBp(t, `
+		java_library {
+			name: "bar",
+			srcs: ["a.java"],
+		}
+		java_system_modules {
+			name: "baz",
+			libs: ["bar"],
+		}
+		droiddoc_exported_dir {
+		    name: "droiddoc-templates-sdk",
+		    path: ".",
+		}
+		droiddoc {
+			name: "foo_doc",
+			srcs: ["a.java"],
+			custom_template: "droiddoc-templates-sdk",
+			sdk_version: "none",
+			system_modules: "baz",
+		}
+	`)
+
+	barDoc := ctx.ModuleForTests(t, "foo_doc", "android_common")
+	javaDoc := barDoc.Rule("javadoc")
+	if strings.Contains(javaDoc.RuleParams.Command, "--system=") {
+		t.Errorf("foo_doc command contains flag --system=, but should not as environment overrides Java version to 1.8\n%q", javaDoc.RuleParams.Command)
+	}
 }

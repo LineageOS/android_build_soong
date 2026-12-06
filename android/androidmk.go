@@ -566,6 +566,20 @@ func allModulesSorted(ctx SingletonContext) []ModuleOrProxy {
 	// Sort the module list by the module names to eliminate random churns, which may erroneously
 	// invoke additional build processes.
 	sort.SliceStable(allModules, func(i, j int) bool {
+		a := allModules[i]
+		b := allModules[j]
+		if ctx.ModuleName(a) == ctx.ModuleName(b) {
+			aCommonInfo := OtherModulePointerProviderOrDefault(ctx, a, CommonModuleInfoProvider)
+			bCommonInfo := OtherModulePointerProviderOrDefault(ctx, b, CommonModuleInfoProvider)
+			// Notice File generation logic in Make packaging expect the host variant to appear first.
+			if aCommonInfo.Target.Os.Class == Host && bCommonInfo.Target.Os.Class == Device {
+				return true
+			}
+			if aCommonInfo.Target.Os.Class == Device && bCommonInfo.Target.Os.Class == Host {
+				return false
+			}
+			return a.String() < b.String()
+		}
 		return ctx.ModuleName(allModules[i]) < ctx.ModuleName(allModules[j])
 	})
 
@@ -737,7 +751,7 @@ func translateAndroidModule(ctx SingletonContext, w io.Writer, moduleInfoJSONs *
 		case "*android_sdk.sdkRepoHost": // doesn't go through base_rules
 		case "*apex.apexBundle": // license properties written
 		case "*bpf.bpf": // license properties written (both for module and objs)
-		case "*libbpf_prog.libbpfProg": // license properties written (both for module and objs)
+		case "*libbpf.libbpfProg": // license properties written (both for module and objs)
 		case "*genrule.Module": // writes non-custom before adding .phony
 		case "*java.SystemModules": // doesn't go through base_rules
 		case "*java.systemModulesImport": // doesn't go through base_rules

@@ -22,10 +22,36 @@ import (
 	"sort"
 
 	"android/soong/android"
+	"android/soong/cmd/soong_build/soong_docs_proto"
 
 	"github.com/google/blueprint/bootstrap"
 	"github.com/google/blueprint/bootstrap/bpdoc"
+	"google.golang.org/protobuf/proto"
 )
+
+func convertProperty(prop bpdoc.Property) *soong_docs_proto.Property {
+	p := &soong_docs_proto.Property{
+		Name:       proto.String(prop.Name),
+		OtherNames: prop.OtherNames,
+		Type:       proto.String(prop.Type),
+		Tag:        proto.String(string(prop.Tag)),
+		Text:       proto.String(string(prop.Text)),
+		Default:    proto.String(prop.Default),
+		Anonymous:  proto.Bool(prop.Anonymous),
+	}
+	var otherTexts []string
+	for _, ot := range prop.OtherTexts {
+		otherTexts = append(otherTexts, string(ot))
+	}
+	p.OtherTexts = otherTexts
+
+	var props []*soong_docs_proto.Property
+	for _, child := range prop.Properties {
+		props = append(props, convertProperty(child))
+	}
+	p.Properties = props
+	return p
+}
 
 type perPackageTemplateData struct {
 	Name    string
@@ -115,6 +141,24 @@ func writeDocs(ctx *android.Context, filename string) error {
 		err = ioutil.WriteFile(filename, buf.Bytes(), 0666)
 	}
 
+	// Write out a single protobuf file for easy programmatic consumption.
+	docsProto := &soong_docs_proto.Docs{}
+
+	addModuleTypes := func(modules []moduleTypeTemplateData) {
+		for _, m := range modules {
+			mt := &soong_docs_proto.ModuleType{
+				Name:     proto.String(m.Name),
+				Synopsis: proto.String(string(m.Synopsis)),
+			}
+			var props []*soong_docs_proto.Property
+			for _, p := range m.Properties {
+				props = append(props, convertProperty(p))
+			}
+			mt.Properties = props
+			docsProto.ModuleTypes = append(docsProto.ModuleTypes, mt)
+		}
+	}
+
 	// Now, produce per-package module lists with detailed information, and a list
 	// of keywords.
 	keywordsTmpl := template.Must(template.New("file").Parse(keywordsTemplate))
@@ -136,6 +180,8 @@ func writeDocs(ctx *android.Context, filename string) error {
 		buf := &bytes.Buffer{}
 		modules := moduleTypeDocsToTemplates(pkg.ModuleTypes)
 		data := perPackageTemplateData{Name: pkg.Name, Modules: modules}
+		addModuleTypes(modules)
+
 		err = tmpl.Execute(buf, data)
 		if err != nil {
 			return err
@@ -149,6 +195,12 @@ func writeDocs(ctx *android.Context, filename string) error {
 		if err != nil {
 			return err
 		}
+	}
+
+	pbBytes, err := proto.Marshal(docsProto)
+	if err == nil {
+		pbFilename := filepath.Join(filepath.Dir(filename), "soong_docs.pb")
+		err = ioutil.WriteFile(pbFilename, pbBytes, 0666)
 	}
 
 	// Write out list of keywords. This includes all module and property names, which is useful for

@@ -14,8 +14,11 @@
 
 package config
 
-import "strings"
-import "android/soong/android"
+import (
+	"strings"
+
+	"android/soong/android"
+)
 
 var (
 	KotlinStdlibJar     = "external/kotlinc/lib/kotlin-stdlib.jar"
@@ -29,6 +32,7 @@ var (
 func init() {
 	pctx.HostBinToolVariable("KotlinIncrementalClientBinary", "kotlin-incremental-client")
 	pctx.HostBinToolVariable("KotlinKspClientBinary", "kotlin-ksp-client")
+	pctx.HostJavaToolVariable("KotlinKspClientJar", "kotlin-ksp-client.jar")
 	pctx.HostBinToolVariable("KotlinJarSnapshotterBinary", "kotlin-jar-snapshotter")
 	pctx.SourcePathVariable("KotlincCmd", "external/kotlinc/bin/kotlinc")
 	pctx.SourcePathVariable("KotlinCompilerJar", "external/kotlinc/lib/kotlin-compiler.jar")
@@ -41,6 +45,10 @@ func init() {
 	pctx.SourcePathVariable("KotlinAnnotationJar", "external/kotlinc/lib/annotations-13.0.jar")
 	pctx.SourcePathVariable("KotlinStdlibJar", KotlinStdlibJar)
 	pctx.SourcePathVariable("KotlinAbiGenPluginJar", "external/kotlinc/lib/jvm-abi-gen.jar")
+	pctx.SourcePathVariable("KotlinXCoroutinesJar", "external/kotlinc/lib/kotlinx-coroutines-core-jvm.jar")
+	pctx.SourcePathVariable("KotlinAnnotationsJvmJar", "external/kotlinc/lib/kotlin-annotations-jvm.jar")
+	pctx.SourcePathVariable("KotlinStdlibJdk7Jar", "external/kotlinc/lib/kotlin-stdlib-jdk7.jar")
+	pctx.SourcePathVariable("KotlinStdlibJdk8Jar", "external/kotlinc/lib/kotlin-stdlib-jdk8.jar")
 
 	// These flags silence "Illegal reflective access" warnings when running kapt in OpenJDK9+
 	pctx.StaticVariable("KaptSuppressJDK9Warnings", strings.Join([]string{

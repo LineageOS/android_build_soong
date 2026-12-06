@@ -124,6 +124,7 @@ func (n *ndkTranslationPackage) DepsMutator(ctx android.BottomUpMutatorContext) 
 			ctx.AddFarVariationDependencies(t.Variations(), ndkTranslationPackageFirstTo32SrcsTag, n.properties.Device_first_to_32_deps...)
 		}
 	}
+	ctx.AddHostToolDependencies("soong_zip", "sbox")
 }
 
 func (n *ndkTranslationPackage) GenerateAndroidBuildActions(ctx android.ModuleContext) {
@@ -150,7 +151,7 @@ func (n *ndkTranslationPackage) GenerateAndroidBuildActions(ctx android.ModuleCo
 	})
 
 	outZip := android.PathForModuleOut(ctx, ctx.ModuleName()+".zip")
-	builder := android.NewRuleBuilder(pctx, ctx).SandboxDisabled()
+	builder := android.NewRuleBuilder(pctx, ctx)
 	cmd := builder.Command().
 		BuiltTool("soong_zip").
 		FlagWithOutput("-o ", outZip)

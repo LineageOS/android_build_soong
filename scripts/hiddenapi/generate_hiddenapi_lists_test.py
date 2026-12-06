@@ -99,19 +99,6 @@ class TestHiddenapiListGeneration(unittest.TestCase):
         with self.assertRaises(AssertionError):
             flags.assign_flag('foo', set(['A']))
 
-    def test_extract_package(self):
-        signature = 'Lcom/foo/bar/Baz;->method1()Lcom/bar/Baz;'
-        expected_package = 'com.foo.bar'
-        self.assertEqual(extract_package(signature), expected_package)
-
-        signature = 'Lcom/foo1/bar/MyClass;->method2()V'
-        expected_package = 'com.foo1.bar'
-        self.assertEqual(extract_package(signature), expected_package)
-
-        signature = 'Lcom/foo_bar/baz/MyClass;->method3()V'
-        expected_package = 'com.foo_bar.baz'
-        self.assertEqual(extract_package(signature), expected_package)
-
 
 if __name__ == '__main__':
     unittest.main(verbosity=2)

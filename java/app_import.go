@@ -26,6 +26,7 @@ import (
 	"github.com/google/blueprint/proptools"
 
 	"android/soong/android"
+	"android/soong/dexpreopt"
 	"android/soong/provenance"
 )
 
@@ -48,12 +49,39 @@ var (
 		Description: "Uncompress embedded JNI libs",
 	})
 
+	// Rule to strip embedded JNI libraries for unused architectures.
+	// 1. Short-circuit: If $in contains 0 native libraries, copy $in directly to $out without zip2zip.
+	// 2. Primary pass: Keep only primary target ABIs ($primaryArgs). If primary target ABIs exist,
+	//    NativeBridge ABIs ($nativeBridgeArgs) are stripped out and discarded.
+	// 3. NativeBridge fallback: If $in contains native libraries but stripping primary ABIs left 0 libraries
+	//    (e.g., ARM-only prebuilt on x86_64 target), fallback to keeping NativeBridge ABIs ($nativeBridgeArgs).
+	// 4. Zero-library resolution:
+	//    - If stripping was explicitly requested (e.g. $allowZeroJniLibs is set), allow producing a stripped APK with 0 native libraries ($out.tmp).
+	//    - If stripping was applied by default (implicit), fall back to copying the original unstripped APK ($in) with a warning.
+	// TODO(b/390544837): Perform strict ABI validation in validate_target_files for packages installed on the device rather than failing per-module checkbuild for untargeted form factors.
 	stripEmbeddedJniLibsUnusedArchRule = pctx.AndroidStaticRule("strip-embedded-jni-libs-from-unused-arch", blueprint.RuleParams{
 		Command2: blueprint.NewCommand(
-			android.Zip2zip, ` -i $in -o $out -x 'lib/**/*.so' $extraArgs`,
+			`if ! `, android.ZipInfo, ` -1 $in 2>/dev/null | `, android.Grep, ` -q '^lib/.*\.so' ; then `,
+			android.Cp, ` -f $in $out ; `,
+			`else `,
+			`rm -rf $out.tmp $out.tmp2 && `,
+			android.Zip2zip, ` -i $in -o $out.tmp -x 'lib/**/*.so' $primaryArgs && `,
+			`if `, android.ZipInfo, ` -1 $out.tmp 2>/dev/null | `, android.Grep, ` -q '^lib/.*\.so' ; then `,
+			android.Mv, ` $out.tmp $out ; `,
+			`else `,
+			`if [ -n "$nativeBridgeArgs" ] ; then `,
+			android.Zip2zip, ` -i $in -o $out.tmp2 -x 'lib/**/*.so' $nativeBridgeArgs || exit 1 ; fi && `,
+			`if [ -f $out.tmp2 ] && `, android.ZipInfo, ` -1 $out.tmp2 2>/dev/null | `, android.Grep, ` -q '^lib/.*\.so' ; then `,
+			android.Mv, ` $out.tmp2 $out && rm -f $out.tmp ; `,
+			`else `,
+			`if [ -n "$allowZeroJniLibs" ] ; then `,
+			android.Mv, ` $out.tmp $out && rm -f $out.tmp2 ; `,
+			`else `,
+			`echo "warning: stripping JNI libs for $in left 0 native libraries; falling back to unstripped APK" >&2 && `,
+			android.Cp, ` -f $in $out && rm -f $out.tmp $out.tmp2 ; fi ; fi ; fi ; fi`,
 		),
 		Description: "Remove all JNI libs from unused architectures",
-	}, "extraArgs")
+	}, "primaryArgs", "nativeBridgeArgs", "allowZeroJniLibs")
 
 	uncompressDexRule = pctx.AndroidStaticRule("uncompress-dex", blueprint.RuleParams{
 		Command2: blueprint.NewCommand(
@@ -66,10 +94,13 @@ var (
 	})
 
 	checkPresignedApkRule = pctx.AndroidStaticRule("check-presigned-apk", blueprint.RuleParams{
-		Command:         "build/soong/scripts/check_prebuilt_presigned_apk.py --aapt2 ${config.Aapt2Cmd} --zipalign ${config.ZipAlign} $extraArgs $in $out",
-		CommandDeps:     []string{"build/soong/scripts/check_prebuilt_presigned_apk.py", "${config.Aapt2Cmd}", "${config.ZipAlign}"},
-		Description:     "Check presigned apk",
-		SandboxDisabled: true,
+		Command2: blueprint.NewCommand(
+			android.Python3, ` build/soong/scripts/check_prebuilt_presigned_apk.py `,
+			`--aapt2 ${config.Aapt2Cmd} --zipalign `, zipalignTool, ` $extraArgs $in $out`,
+		),
+		CommandDeps:      []string{"build/soong/scripts/check_prebuilt_presigned_apk.py", "${config.Aapt2Cmd}"},
+		CommandDepsTools: []blueprint.HostTool{android.Touch},
+		Description:      "Check presigned apk",
 	}, "extraArgs")
 
 	extractApkRule = pctx.AndroidStaticRule("extract-apk", blueprint.RuleParams{
@@ -161,6 +192,10 @@ type AndroidAppImportProperties struct {
 
 	// Optional name for the installed app. If unspecified, it is derived from the module name.
 	Filename *string
+
+	// Package name of the imported app. If specified, the package name will be overridden
+	// or used to propagate package name metadata for APEX configurations.
+	Package_name proptools.Configurable[string] `android:"replace_instead_of_append"`
 
 	// If set, create package-export.apk, which other packages can
 	// use to get PRODUCT-agnostic resource data like IDs and type definitions.
@@ -351,22 +386,42 @@ func (a *AndroidAppImport) shouldUncompressDex(ctx android.ModuleContext) bool {
 }
 
 func (a *AndroidAppImport) stripEmbeddedJniLibsUnusedArch(
-	ctx android.ModuleContext, inputPath android.Path, outputPath android.WritablePath) {
-	var wantedJniLibSlice []string
+	ctx android.ModuleContext, inputPath android.Path, outputPath android.WritablePath, allowZeroJniLibs bool) {
+	var primaryAbis []string
 	for _, target := range ctx.MultiTargets() {
-		supported_abis := target.Arch.Abi
-		for _, arch := range supported_abis {
-			wantedJniLibSlice = append(wantedJniLibSlice, " -X 'lib/"+arch+"/*.so'")
+		primaryAbis = append(primaryAbis, target.Arch.Abi...)
+	}
+	primaryAbis = android.FirstUniqueStrings(primaryAbis)
+
+	var nativeBridgeAbis []string
+	for _, target := range ctx.Config().Targets[android.Android] {
+		if target.NativeBridge == android.NativeBridgeEnabled {
+			nativeBridgeAbis = append(nativeBridgeAbis, target.Arch.Abi...)
 		}
 	}
-	wantedJniLibString := strings.Join(wantedJniLibSlice, " ")
+	nativeBridgeAbis, _ = android.FilterList(android.FirstUniqueStrings(nativeBridgeAbis), primaryAbis)
+
+	makeZip2zipIncludeFlags := func(abis []string) string {
+		var flags []string
+		for _, abi := range abis {
+			flags = append(flags, "-X 'lib/"+abi+"/*.so'")
+		}
+		return strings.Join(flags, " ")
+	}
+
+	args := map[string]string{
+		"primaryArgs":      makeZip2zipIncludeFlags(primaryAbis),
+		"nativeBridgeArgs": makeZip2zipIncludeFlags(nativeBridgeAbis),
+	}
+	if allowZeroJniLibs {
+		args["allowZeroJniLibs"] = "1"
+	}
+
 	ctx.Build(pctx, android.BuildParams{
 		Rule:   stripEmbeddedJniLibsUnusedArchRule,
 		Input:  inputPath,
 		Output: outputPath,
-		Args: map[string]string{
-			"extraArgs": wantedJniLibString,
-		},
+		Args:   args,
 	})
 }
 
@@ -377,14 +432,25 @@ func (a *AndroidAppImport) GenerateAndroidBuildActions(ctx android.ModuleContext
 	moduleInfoJSON.Class = []string{"APPS"}
 	moduleInfoJSON.SystemSharedLibs = []string{"none"}
 
+	var overriddenManifestPackageName *string
+	manifestPackageName, overridden := ctx.DeviceConfig().OverrideManifestPackageNameFor(ctx.ModuleName())
+	packageNameProp := a.properties.Package_name.Get(ctx)
+	if overridden || packageNameProp.IsPresent() {
+		if !overridden {
+			manifestPackageName = packageNameProp.Get()
+		}
+		overriddenManifestPackageName = &manifestPackageName
+	}
+
 	appInfo := &AppInfo{
-		Prebuilt: true,
+		Prebuilt:                      true,
+		OverriddenManifestPackageName: overriddenManifestPackageName,
 	}
 	setCommonAppInfo(appInfo, a)
 	android.SetProvider(ctx, AppInfoProvider, appInfo)
 	android.SetProvider(ctx, ApkCertInfoProvider, ApkCertInfo{
 		Certificate: appInfo.Certificate,
-		Name:        appInfo.InstallApkName + ".apk",
+		Name:        strings.TrimSuffix(a.outputFile.Base(), ".gz"),
 	})
 }
 
@@ -445,9 +511,15 @@ func (a *AndroidAppImport) generateAndroidBuildActions(ctx android.ModuleContext
 	a.uncompressEmbeddedJniLibs(ctx, srcApk, jnisUncompressed)
 
 	// Strip all embedded JNI libs and include only required ones accordingly to the module's compile_multilib
-	if Bool(a.properties.Strip_unused_jni_arch) {
+	isPresignedOrPreprocessed := a.properties.Presigned.GetOrDefault(ctx, false) || a.properties.Preprocessed.GetOrDefault(ctx, false)
+	if isPresignedOrPreprocessed && Bool(a.properties.Strip_unused_jni_arch) {
+		ctx.PropertyErrorf("strip_unused_jni_arch", "strip_unused_jni_arch cannot be set to true for presigned or preprocessed apks")
+	}
+	defaultStripUnusedJniArch := ctx.Config().ReleaseStripUnusedJniArchByDefault() && !isPresignedOrPreprocessed
+	if proptools.BoolDefault(a.properties.Strip_unused_jni_arch, defaultStripUnusedJniArch) {
+		allowZeroJniLibs := proptools.Bool(a.properties.Strip_unused_jni_arch)
 		jnisStripped := android.PathForModuleOut(ctx, "jnis-stripped", ctx.ModuleName()+".apk")
-		a.stripEmbeddedJniLibsUnusedArch(ctx, jnisUncompressed, jnisStripped)
+		a.stripEmbeddedJniLibsUnusedArch(ctx, jnisUncompressed, jnisStripped, allowZeroJniLibs)
 		jnisUncompressed = jnisStripped
 	}
 
@@ -484,7 +556,12 @@ func (a *AndroidAppImport) generateAndroidBuildActions(ctx android.ModuleContext
 		a.usesLibrary.verifyUsesLibrariesAPK(ctx, srcApk, &a.dexpreopter.classLoaderContexts)
 	}
 
-	a.dexpreopter.dexpreopt(ctx, android.RemoveOptionalPrebuiltPrefix(ctx.ModuleName()), jnisUncompressed)
+	symbols := a.dexpreopter.dexpreopt(ctx, android.RemoveOptionalPrebuiltPrefix(ctx.ModuleName()), jnisUncompressed)
+	if len(symbols) > 0 {
+		android.SetProvider(ctx, LegacyDexoptSymbolsProvider, LegacyDexoptSymbolsInfo{
+			Installs: symbols,
+		})
+	}
 	if a.dexpreopter.uncompressedDex {
 		dexUncompressed := android.PathForModuleOut(ctx, "dex-uncompressed", ctx.ModuleName()+".apk")
 		ctx.Build(pctx, android.BuildParams{
@@ -573,6 +650,21 @@ func (a *AndroidAppImport) generateAndroidBuildActions(ctx android.ModuleContext
 	src := a.prebuilt.SingleSource(ctx)
 	ctx.ComplianceMetadataInfo().SetPrebuiltSrc(ctx, src)
 
+	a.dexpreopter.isDexpreoptDisabled = a.dexpreopter.dexpreoptDisabled(ctx, android.RemoveOptionalPrebuiltPrefix(ctx.ModuleName()))
+
+	android.SetProvider(ctx, DexpreoptInfoProvider, DexpreoptInfo{
+		DexpreoptDisabled: a.dexpreopter.isDexpreoptDisabled,
+		OdexOnSystemOther: a.dexpreopter.odexOnSystemOther(ctx, android.RemoveOptionalPrebuiltPrefix(ctx.ModuleName())),
+		InstallFileName:   a.outputFile.Base(),
+	})
+	if !a.dexpreopter.isDexpreoptDisabled {
+		android.SetProvider(ctx, dexpreopt.DexpreoptModuleConfigProvider, dexpreopt.GetGlobalSoongConfig(ctx))
+	}
+
+	android.SetProvider(ctx, android.PrebuiltSourceInfoProvider, android.PrebuiltSourceInfo{
+		Srcs: android.Paths{srcApk},
+	})
+
 	// TODO: androidmk converter jni libs
 }
 
@@ -590,6 +682,9 @@ func (a *AndroidAppImport) validatePresignedApk(ctx android.ModuleContext, srcAp
 	}
 	if a.properties.Preprocessed.GetOrDefault(ctx, false) {
 		extraArgs = append(extraArgs, "--preprocessed")
+	}
+	if packageNameProp := a.properties.Package_name.Get(ctx); packageNameProp.IsPresent() {
+		extraArgs = append(extraArgs, "--expected-package-name", packageNameProp.Get())
 	}
 
 	ctx.Build(pctx, android.BuildParams{
@@ -839,7 +934,7 @@ func (a *AndroidTestImport) GenerateAndroidBuildActions(ctx android.ModuleContex
 
 	android.SetProvider(ctx, ApkCertInfoProvider, ApkCertInfo{
 		Certificate: a.Certificate(),
-		Name:        a.InstallApkName() + ".apk",
+		Name:        strings.TrimSuffix(a.outputFile.Base(), ".gz"),
 		Test:        true,
 	})
 }

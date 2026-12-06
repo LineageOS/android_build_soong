@@ -95,6 +95,7 @@ func RegisterPrebuiltEtcBuildComponents(ctx android.RegistrationContext) {
 	ctx.RegisterModuleType("prebuilt_first_stage_ramdisk", PrebuiltFirstStageRamdiskFactory)
 	ctx.RegisterModuleType("prebuilt_any", PrebuiltAnyFactory)
 	ctx.RegisterModuleType("prebuilt_lib", PrebuiltLibFactory)
+	ctx.RegisterModuleType("prebuilt_esp_file", PrebuiltEspFileFactory)
 	ctx.RegisterModuleType("prebuilt_addon_d", PrebuiltAddonDFactory)
 
 	ctx.RegisterModuleType("prebuilt_defaults", defaultsFactory)
@@ -154,6 +155,12 @@ type PrebuiltEtcProperties struct {
 	// the recovery variant instead.
 	Vendor_ramdisk_available *bool
 
+	// Make this module available when building for ota_recovery ramdisk.
+	Ota_recovery_ramdisk_available *bool
+
+	// Install to partition ota_recovery_ramdisk when set to true.
+	Ota_recovery_ramdisk *bool
+
 	// Make this module available when building for debug ramdisk.
 	Debug_ramdisk_available *bool
 
@@ -168,6 +175,9 @@ type PrebuiltEtcProperties struct {
 
 	// Install to partition oem when set to true.
 	Oem_specific *bool `android:"arch_variant"`
+
+	// Install to partition android_esp when set to true.
+	Android_esp *bool `android:"arch_variant"`
 
 	// If this prebuilt_* module was auto-generated from a PRODUCT_COPY_FILES entry.
 	// Used for licensing/compliance/SBOM, as some legacy methods of specifying licenses were
@@ -208,6 +218,11 @@ type PrebuiltRootProperties struct {
 	Install_in_root *bool
 }
 
+type PrebuiltZipProperties struct {
+	// Source zip of this prebuilt.
+	Src_zip proptools.Configurable[string] `android:"path,arch_variant,replace_instead_of_append"`
+}
+
 type PrebuiltEtcModule interface {
 	android.Module
 
@@ -231,6 +246,9 @@ type PrebuiltEtc struct {
 	rootProperties PrebuiltRootProperties
 
 	subdirProperties prebuiltSubdirProperties
+
+	// Only added for certain module types
+	zipProperties PrebuiltZipProperties
 
 	sourceFilePaths android.Paths
 	outputFilePaths android.WritablePaths
@@ -274,8 +292,16 @@ func (p *PrebuiltEtc) onlyInVendorRamdisk() bool {
 	return p.ModuleBase.InstallInVendorRamdisk()
 }
 
+func (p *PrebuiltEtc) onlyInOtaRecoveryRamdisk() bool {
+	return p.ModuleBase.InstallInOtaRecoveryRamdisk()
+}
+
 func (p *PrebuiltEtc) InstallInVendorRamdisk() bool {
 	return p.inVendorRamdisk()
+}
+
+func (p *PrebuiltEtc) InstallInOtaRecoveryRamdisk() bool {
+	return p.InOtaRecoveryRamdisk()
 }
 
 func (p *PrebuiltEtc) inDebugRamdisk() bool {
@@ -306,6 +332,10 @@ func (p *PrebuiltEtc) InstallInOdm() bool {
 	return p.ModuleBase.DeviceSpecific()
 }
 
+func (p *PrebuiltEtc) InstallInAndroidEsp() bool {
+	return proptools.Bool(p.properties.Android_esp)
+}
+
 var _ android.ImageInterface = (*PrebuiltEtc)(nil)
 
 func (p *PrebuiltEtc) ImageMutatorBegin(ctx android.ImageInterfaceContext) {}
@@ -323,7 +353,8 @@ func (p *PrebuiltEtc) ProductVariantNeeded(ctx android.ImageInterfaceContext) bo
 func (p *PrebuiltEtc) CoreVariantNeeded(ctx android.ImageInterfaceContext) bool {
 	return !p.InstallInRecovery() && !p.InstallInRamdisk() &&
 		!p.InstallInVendorRamdisk() && !p.InstallInDebugRamdisk() &&
-		!p.InstallInVendor() && !p.InstallInProduct() && !p.InstallInOdm()
+		!p.InstallInVendor() && !p.InstallInProduct() && !p.InstallInOdm() &&
+		!p.ModuleBase.InstallInOtaRecoveryRamdisk()
 }
 
 func (p *PrebuiltEtc) RamdiskVariantNeeded(ctx android.ImageInterfaceContext) bool {
@@ -332,6 +363,11 @@ func (p *PrebuiltEtc) RamdiskVariantNeeded(ctx android.ImageInterfaceContext) bo
 
 func (p *PrebuiltEtc) VendorRamdiskVariantNeeded(ctx android.ImageInterfaceContext) bool {
 	return proptools.Bool(p.properties.Vendor_ramdisk_available) || p.ModuleBase.InstallInVendorRamdisk()
+}
+
+func (p *PrebuiltEtc) OtaRecoveryRamdiskVariantNeeded(ctx android.ImageInterfaceContext) bool {
+	return proptools.Bool(p.properties.Ota_recovery_ramdisk_available) ||
+		p.ModuleBase.InstallInOtaRecoveryRamdisk()
 }
 
 func (p *PrebuiltEtc) DebugRamdiskVariantNeeded(ctx android.ImageInterfaceContext) bool {
@@ -345,7 +381,6 @@ func (p *PrebuiltEtc) InstallInRoot() bool {
 func (p *PrebuiltEtc) RecoveryVariantNeeded(ctx android.ImageInterfaceContext) bool {
 	return proptools.Bool(p.properties.Recovery_available) || p.ModuleBase.InstallInRecovery()
 }
-
 func (p *PrebuiltEtc) ExtraImageVariations(ctx android.ImageInterfaceContext) []string {
 	return nil
 }
@@ -428,11 +463,17 @@ func (p *PrebuiltEtc) GenerateAndroidBuildActions(ctx android.ModuleContext) {
 		ctx.PropertyErrorf("dsts", "dsts is set. Must use srcs")
 	}
 
+	srcZipProperty := p.zipProperties.Src_zip.Get(ctx)
+	if srcZipProperty.IsPresent() && len(srcsProperty) > 0 {
+		ctx.PropertyErrorf("src_zip", "Cannot set src_zip when srcs is set")
+	}
+
 	// Check that `sub_dir` and `relative_install_path` are not set at the same time.
 	if p.subdirProperties.Sub_dir != nil && p.subdirProperties.Relative_install_path != nil {
 		ctx.PropertyErrorf("sub_dir", "relative_install_path is set. Cannot set sub_dir")
 	}
 	baseInstallDirPath := android.PathForModuleInstall(ctx, p.installBaseDir(ctx), p.SubDir())
+
 	// TODO(b/377304441)
 	if android.Bool(p.properties.Oem_specific) {
 		baseInstallDirPath = android.PathForModuleInPartitionInstall(ctx, ctx.DeviceConfig().OemPath(), p.installBaseDir(ctx), p.SubDir())
@@ -470,12 +511,18 @@ func (p *PrebuiltEtc) GenerateAndroidBuildActions(ctx android.ModuleContext) {
 		}
 		p.outputFilePaths = android.WritablePaths{android.PathForModuleOut(ctx, filename)}
 
+		var extraZip android.Path
+		if srcZipProperty.IsPresent() {
+			extraZip = android.PathForModuleSrc(ctx, srcZipProperty.Get())
+		}
+
 		ip := installProperties{
 			filename:       filename,
 			sourceFilePath: p.sourceFilePaths[0],
 			outputFilePath: p.outputFilePaths[0],
 			installDirPath: baseInstallDirPath,
 			symlinks:       p.properties.Symlinks,
+			extraZip:       extraZip,
 		}
 		installs = append(installs, ip)
 		p.installDirPaths = append(p.installDirPaths, baseInstallDirPath)
@@ -517,13 +564,13 @@ func (p *PrebuiltEtc) GenerateAndroidBuildActions(ctx android.ModuleContext) {
 				installDirPath = baseInstallDirPath
 			}
 			output := android.PathForModuleOut(ctx, filename)
+			p.outputFilePaths = append(p.outputFilePaths, output)
 			ip := installProperties{
 				filename:       filename,
 				sourceFilePath: src,
 				outputFilePath: output,
 				installDirPath: installDirPath,
 			}
-			p.outputFilePaths = append(p.outputFilePaths, output)
 			installs = append(installs, ip)
 			p.installDirPaths = append(p.installDirPaths, installDirPath)
 		}
@@ -576,6 +623,10 @@ func (p *PrebuiltEtc) GenerateAndroidBuildActions(ctx android.ModuleContext) {
 
 	SetCommonPrebuiltEtcInfo(ctx, p)
 
+	android.SetProvider(ctx, android.PrebuiltSourceInfoProvider, android.PrebuiltSourceInfo{
+		Srcs: p.sourceFilePaths,
+	})
+
 	if proptools.Bool(p.properties.From_product_copy_files) {
 		entries := make([]string, 0, len(installs))
 		for _, install := range installs {
@@ -610,6 +661,7 @@ type installProperties struct {
 	outputFilePath android.WritablePath
 	installDirPath android.InstallPath
 	symlinks       []string
+	extraZip       android.Path
 }
 
 // utility function to add install rules to the build graph.
@@ -625,7 +677,12 @@ func (ip *installProperties) addInstallRules(ctx android.ModuleContext, validati
 		Validations: validations,
 	})
 
-	installPath := ctx.InstallFile(ip.installDirPath, ip.filename, ip.outputFilePath)
+	var installPath android.InstallPath
+	if ip.extraZip != nil {
+		installPath = ctx.InstallFileWithExtraFilesZip(ip.installDirPath, ip.filename, ip.outputFilePath, ip.extraZip)
+	} else {
+		installPath = ctx.InstallFile(ip.installDirPath, ip.filename, ip.outputFilePath)
+	}
 	for _, sl := range ip.symlinks {
 		ctx.InstallSymlink(ip.installDirPath, sl, installPath)
 	}
@@ -638,6 +695,9 @@ func (p *PrebuiltEtc) AndroidMkEntries() []android.AndroidMkEntries {
 	}
 	if p.inVendorRamdisk() && !p.onlyInVendorRamdisk() {
 		nameSuffix = ".vendor_ramdisk"
+	}
+	if p.InOtaRecoveryRamdisk() && !p.onlyInOtaRecoveryRamdisk() {
+		nameSuffix = ".ota_recovery"
 	}
 	if p.inDebugRamdisk() && !p.onlyInDebugRamdisk() {
 		nameSuffix = ".debug_ramdisk"
@@ -700,6 +760,7 @@ func InitPrebuiltAvbModule(p *PrebuiltEtc) {
 func PrebuiltEtcFactory() android.Module {
 	module := &PrebuiltEtc{}
 	InitPrebuiltEtcModule(module, "etc")
+	module.AddProperties(&module.zipProperties)
 	// This module is device-only
 	android.InitAndroidArchModule(module, android.DeviceSupported, android.MultilibFirst)
 	android.InitDefaultableModule(module)
@@ -778,6 +839,18 @@ func PrebuiltAvbFactory() android.Module {
 func PrebuiltRootFactory() android.Module {
 	module := &PrebuiltEtc{}
 	InitPrebuiltRootModule(module)
+	// This module is device-only
+	android.InitAndroidArchModule(module, android.DeviceSupported, android.MultilibFirst)
+	android.InitDefaultableModule(module)
+	return module
+}
+
+// prebuilt_esp_file is for a prebuilt artifact that is installed in the ESP partition.
+// It allows specifying subdirectories (like EFI/BOOT).
+func PrebuiltEspFileFactory() android.Module {
+	module := &PrebuiltEtc{}
+	module.properties.Android_esp = proptools.BoolPtr(true)
+	InitPrebuiltEtcModule(module, ".")
 	// This module is device-only
 	android.InitAndroidArchModule(module, android.DeviceSupported, android.MultilibFirst)
 	android.InitDefaultableModule(module)
@@ -910,6 +983,7 @@ func PrebuiltFirmwareFactory() android.Module {
 	module := &PrebuiltEtc{}
 	module.socInstallDirBase = "firmware"
 	InitPrebuiltEtcModule(module, "etc/firmware")
+	module.AddProperties(&module.zipProperties)
 	// This module is device-only
 	android.InitAndroidArchModule(module, android.DeviceSupported, android.MultilibFirst)
 	android.InitDefaultableModule(module)

@@ -215,9 +215,10 @@ func (r *RuntimeResourceOverlay) GenerateAndroidBuildActions(ctx android.ModuleC
 	})
 
 	android.SetProvider(ctx, RuntimeResourceOverlayInfoProvider, RuntimeResourceOverlayInfo{
-		OutputFile:  r.outputFile,
-		Certificate: r.Certificate(),
-		Theme:       r.Theme(),
+		OutputFile:                    r.outputFile,
+		Certificate:                   r.Certificate(),
+		Theme:                         r.Theme(),
+		OverriddenManifestPackageName: manifestPackageName,
 	})
 
 	android.SetProvider(ctx, ApkCertInfoProvider, ApkCertInfo{
@@ -438,6 +439,7 @@ func (a *AutogenRuntimeResourceOverlay) GenerateAndroidBuildActions(ctx android.
 	signed := android.PathForModuleOut(ctx, "signed", a.Name()+".apk")
 	SignAppPackage(ctx, signed, a.exportPackage, certificates, nil, nil, "", a.MinSdkVersion(ctx))
 	a.outputFile = signed
+	ctx.SetOutputFiles(android.Paths{a.outputFile}, "")
 
 	// Install the signed apk
 	installDir := android.PathForModuleInstall(ctx, "overlay")

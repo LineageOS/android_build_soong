@@ -20,7 +20,6 @@ import (
 
 func init() {
 	RegisterOtatoolsPackageBuildComponents(InitRegistrationContext)
-	pctx.HostBinToolVariable("SoongZipCmd", "soong_zip")
 }
 
 func RegisterOtatoolsPackageBuildComponents(ctx RegistrationContext) {
@@ -39,11 +38,10 @@ func OtatoolsPackageFactory() Module {
 
 var (
 	otatoolsPackageCertRule = pctx.AndroidStaticRule("otatools_package_cert_files", blueprint.RuleParams{
-		Command:         "echo '$out : ' $$(cat $in) > ${out}.d && ${SoongZipCmd} -o $out -l $in",
-		CommandDeps:     []string{"${SoongZipCmd}"},
-		Depfile:         "${out}.d",
-		Description:     "Zip otatools-package cert files",
-		SandboxDisabled: true,
+		Command2: blueprint.NewCommand(
+			SoongZip, ` -o $out -l $in`,
+		),
+		Description: "Zip otatools-package cert files",
 	})
 )
 
@@ -54,10 +52,15 @@ func (fg *OtatoolsPackage) GenerateAndroidBuildActions(ctx ModuleContext) {
 	}
 	fileListFile := PathForArbitraryOutput(ctx, ".module_paths", "OtaToolsCertFiles.list")
 	otatoolsPackageCertZip := PathForModuleOut(ctx, "otatools_package_cert_files.zip")
+
+	// Read cert files list so that all the source inputs can be mounted in the sandbox
+	implicits := PathsForSourceListFile(ctx, fileListFile)
+
 	ctx.Build(pctx, BuildParams{
-		Rule:   otatoolsPackageCertRule,
-		Input:  fileListFile,
-		Output: otatoolsPackageCertZip,
+		Rule:      otatoolsPackageCertRule,
+		Input:     fileListFile,
+		Implicits: implicits,
+		Output:    otatoolsPackageCertZip,
 	})
 	ctx.SetOutputFiles([]Path{otatoolsPackageCertZip}, "")
 }

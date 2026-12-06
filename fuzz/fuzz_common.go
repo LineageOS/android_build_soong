@@ -415,6 +415,9 @@ type FuzzProperties struct {
 	// directory.
 	Corpus []string `android:"path"`
 
+	// Optional list of zip files containing seed corpus files.
+	Corpus_zip []string `android:"path"`
+
 	// Same as corpus, but adds dependencies on module references using the device's os variant
 	// and the common arch variant.
 	Device_common_corpus []string `android:"path_device_common"`
@@ -450,6 +453,7 @@ type FuzzPackagedModule struct {
 	FuzzProperties FuzzProperties
 	Dictionary     android.Path
 	Corpus         android.Paths
+	Corpus_zip     android.Paths
 	Config         android.Path
 	Data           android.Paths
 }
@@ -483,6 +487,7 @@ type FuzzPackagedModuleInfo struct {
 	FuzzConfig *FuzzConfigInfo
 	Dictionary android.Path
 	Corpus     android.Paths
+	Corpus_zip android.Paths
 	Config     android.Path
 	Data       android.Paths
 }
@@ -494,6 +499,7 @@ func SetFuzzPackagedModuleInfo(ctx android.ModuleContext, fm *FuzzPackagedModule
 		Dictionary: fm.Dictionary,
 		Config:     fm.Config,
 		Corpus:     fm.Corpus,
+		Corpus_zip: fm.Corpus_zip,
 		Data:       fm.Data,
 	}
 	if fm.FuzzProperties.Fuzz_config != nil {
@@ -513,7 +519,7 @@ func SetFuzzPackagedModuleInfo(ctx android.ModuleContext, fm *FuzzPackagedModule
 	android.SetProvider(ctx, FuzzPackagedModuleInfoProvider, info)
 }
 
-func GetFramework(ctx android.LoadHookContext, lang Lang) Framework {
+func GetFramework(ctx android.EarlyModuleContext, lang Lang) Framework {
 	framework := ctx.Config().Getenv("FUZZ_FRAMEWORK")
 
 	if lang == Cc {
@@ -571,18 +577,31 @@ func IsValid(ctx android.ConfigurableEvaluatorContext, fuzzModule FuzzModule) bo
 	return true
 }
 
-// TODO(b/397766191): Change the signature to take ModuleProxy
 // Please only access the module's internal data through providers.
 func (s *FuzzPackager) PackageArtifacts(ctx android.SingletonContext, module android.ModuleProxy, fuzzModule *FuzzPackagedModuleInfo, archDir android.OutputPath, builder *android.RuleBuilder) []FileToZip {
 	// Package the corpora into a zipfile.
 	var files []FileToZip
-	if len(fuzzModule.Corpus) > 0 {
+	if len(fuzzModule.Corpus) > 0 || len(fuzzModule.Corpus_zip) > 0 {
 		corpusZip := archDir.Join(ctx, module.Name()+"_seed_corpus.zip")
-		command := builder.Command().BuiltTool("soong_zip").
-			Flag("-j").
-			FlagWithOutput("-o ", corpusZip)
-		rspFile := corpusZip.ReplaceExtension(ctx, "rsp")
-		command.FlagWithRspFileInputList("-r ", rspFile, fuzzModule.Corpus)
+
+		var partialZips android.Paths
+
+		if len(fuzzModule.Corpus) > 0 {
+			partialCorpusZip := archDir.Join(ctx, module.Name()+"_partial_seed_corpus.zip")
+			command := builder.Command().BuiltTool("soong_zip").
+				Flag("-j").
+				FlagWithOutput("-o ", partialCorpusZip)
+			rspFile := partialCorpusZip.ReplaceExtension(ctx, "rsp")
+			command.FlagWithRspFileInputList("-r ", rspFile, fuzzModule.Corpus)
+			partialZips = append(partialZips, partialCorpusZip)
+		}
+
+		partialZips = append(partialZips, fuzzModule.Corpus_zip...)
+
+		builder.Command().BuiltTool("merge_zips").
+			Output(corpusZip).
+			Inputs(partialZips)
+
 		files = append(files, FileToZip{SourceFilePath: corpusZip})
 	}
 
@@ -668,7 +687,7 @@ func (s *FuzzPackager) CreateFuzzPackage(ctx android.SingletonContext, archDirs 
 		filesToZip := archDirs[archOs]
 		arch := archOs.Arch
 		hostOrTarget := archOs.HostOrTarget
-		builder := android.NewRuleBuilder(pctx, ctx).SandboxDisabled()
+		builder := android.NewRuleBuilder(pctx, ctx)
 		zipFileName := "fuzz-" + hostOrTarget + "-" + arch + ".zip"
 		if fuzzType == Rust {
 			zipFileName = "fuzz-rust-" + hostOrTarget + "-" + arch + ".zip"

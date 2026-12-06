@@ -67,31 +67,35 @@ func (t *toolchainLinuxArm64) Name() string {
 	return "arm64"
 }
 
-func (t *toolchainLinuxArm) Cflags() string {
-	return "${config.LinuxCflags} ${config.LinuxArmCflags}"
+func (t *toolchainLinuxArm) Cflags(ctx ToolchainFlagsContext) FlagsWithDeps {
+	return LinuxCFlags(ctx).Append(FlagsWithDeps{
+		Flags: []string{"${config.LinuxArmCflags}"},
+	})
 }
 
-func (t *toolchainLinuxArm) Cppflags() string {
-	return ""
+func (t *toolchainLinuxArm) Cppflags(ctx ToolchainFlagsContext) FlagsWithDeps {
+	return FlagsWithDeps{}
 }
 
-func (t *toolchainLinuxArm64) Cflags() string {
-	return "${config.LinuxCflags} ${config.LinuxArm64Cflags}"
+func (t *toolchainLinuxArm64) Cflags(ctx ToolchainFlagsContext) FlagsWithDeps {
+	return LinuxCFlags(ctx).Append(FlagsWithDeps{
+		Flags: []string{"${config.LinuxArm64Cflags}"},
+	})
 }
 
-func (t *toolchainLinuxArm64) Cppflags() string {
-	return ""
+func (t *toolchainLinuxArm64) Cppflags(ctx ToolchainFlagsContext) FlagsWithDeps {
+	return FlagsWithDeps{}
 }
 
 func (t *toolchainLinuxArm) Ldflags(ctx ToolchainFlagsContext) FlagsWithDeps {
 	return FlagsWithDeps{
-		Flags: "${config.LinuxLdflags} ${config.LinuxArmLdflags}",
+		Flags: []string{"${config.LinuxLdflags}", "${config.LinuxArmLdflags}"},
 	}
 }
 
 func (t *toolchainLinuxArm64) Ldflags(ctx ToolchainFlagsContext) FlagsWithDeps {
 	return FlagsWithDeps{
-		Flags: "${config.LinuxLdflags} ${config.LinuxArm64Ldflags}",
+		Flags: []string{"${config.LinuxLdflags}", "${config.LinuxArm64Ldflags}"},
 	}
 }
 
@@ -130,8 +134,8 @@ func (t *toolchainLinuxMuslArm) ClangTriple() string {
 	return "arm-linux-musleabihf"
 }
 
-func (t *toolchainLinuxMuslArm) Cflags() string {
-	return t.toolchainLinuxArm.Cflags() + " " + t.toolchainMusl.Cflags()
+func (t *toolchainLinuxMuslArm) Cflags(ctx ToolchainFlagsContext) FlagsWithDeps {
+	return t.toolchainLinuxArm.Cflags(ctx).Append(t.toolchainMusl.Cflags(ctx))
 }
 
 func (t *toolchainLinuxMuslArm) Ldflags(ctx ToolchainFlagsContext) FlagsWithDeps {
@@ -142,8 +146,8 @@ func (t *toolchainLinuxMuslArm64) ClangTriple() string {
 	return "aarch64-linux-musl"
 }
 
-func (t *toolchainLinuxMuslArm64) Cflags() string {
-	return t.toolchainLinuxArm64.Cflags() + " " + t.toolchainMusl.Cflags()
+func (t *toolchainLinuxMuslArm64) Cflags(ctx ToolchainFlagsContext) FlagsWithDeps {
+	return t.toolchainLinuxArm64.Cflags(ctx).Append(t.toolchainMusl.Cflags(ctx))
 }
 
 func (t *toolchainLinuxMuslArm64) Ldflags(ctx ToolchainFlagsContext) FlagsWithDeps {

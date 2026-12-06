@@ -72,8 +72,12 @@ func vintfDataFactory() Module {
 	return m
 }
 
+func (m *vintfDataRule) DepsMutator(ctx BottomUpMutatorContext) {
+	ctx.AddHostToolDependencies("assemble_vintf")
+}
+
 func (m *vintfDataRule) GenerateAndroidBuildActions(ctx ModuleContext) {
-	builder := NewRuleBuilder(pctx, ctx).SandboxDisabled()
+	builder := NewRuleBuilder(pctx, ctx)
 	gensrc := PathForModuleOut(ctx, "manifest.xml")
 	assembleVintfEnvs := []string{}
 	inputPaths := make(Paths, 0)
@@ -149,6 +153,7 @@ func (m *vintfDataRule) GenerateAndroidBuildActions(ctx ModuleContext) {
 
 	m.installDirPath = PathForModuleInstall(ctx, "etc", "vintf")
 	m.outputFilePath = gensrc
+	ctx.SetOutputFiles([]Path{m.outputFilePath}, "")
 
 	installFileName := "manifest.xml"
 	if filename := proptools.String(m.properties.Filename); filename != "" {

@@ -23,6 +23,7 @@ import (
 	"github.com/google/blueprint"
 
 	"android/soong/android"
+	"android/soong/cc/config"
 )
 
 // Order files are text files containing symbols representing functions names.
@@ -119,30 +120,30 @@ func (props *OrderfileProperties) getOrderfile(ctx BaseModuleContext) android.Op
 }
 
 func (props *OrderfileProperties) addInstrumentationProfileGatherFlags(ctx ModuleContext, flags Flags) Flags {
-	flags.Local.CFlags = append(flags.Local.CFlags, orderfileProfileFlag)
-	flags.Local.CFlags = append(flags.Local.CFlags, "-mllvm -enable-order-file-instrumentation")
-	flags.Local.CFlags = append(flags.Local.CFlags, props.Orderfile.Cflags...)
-	flags.Local.LdFlags = append(flags.Local.LdFlags, orderfileProfileFlag)
+	flags.Local.CFlags = flags.Local.CFlags.AppendNoDeps(orderfileProfileFlag)
+	flags.Local.CFlags = flags.Local.CFlags.AppendNoDeps("-mllvm -enable-order-file-instrumentation")
+	flags.Local.CFlags = flags.Local.CFlags.AppendNoDeps(props.Orderfile.Cflags...)
+	flags.Local.LdFlags = flags.Local.LdFlags.AppendNoDeps(orderfileProfileFlag)
 	return flags
 }
 
-func (props *OrderfileProperties) loadOrderfileFlags(ctx ModuleContext, file string) []string {
-	flags := []string{fmt.Sprintf(orderfileUseFormat, file)}
-	flags = append(flags, orderfileOtherFlags...)
-	return flags
+func (props *OrderfileProperties) loadOrderfileFlags(ctx ModuleContext, file android.Path) config.FlagsWithDeps {
+	return config.FlagsWithDeps{
+		Flags: append([]string{fmt.Sprintf(orderfileUseFormat, file)}, orderfileOtherFlags...),
+		Deps:  []android.Path{file},
+	}
 }
 
 func (props *OrderfileProperties) addLoadFlags(ctx ModuleContext, flags Flags) Flags {
 	orderFile := props.getOrderfile(ctx)
 	orderFilePath := orderFile.Path()
-	loadFlags := props.loadOrderfileFlags(ctx, orderFilePath.String())
+	loadFlags := props.loadOrderfileFlags(ctx, orderFilePath)
 
-	flags.Local.LdFlags = append(flags.Local.LdFlags, loadFlags...)
+	flags.Local.LdFlags = flags.Local.LdFlags.Append(loadFlags)
 
-	// Update CFlagsDeps and LdFlagsDeps so the module is rebuilt
-	// if orderfile gets updated
-	flags.CFlagsDeps = append(flags.CFlagsDeps, orderFilePath)
-	flags.LdFlagsDeps = append(flags.LdFlagsDeps, orderFilePath)
+	// Update CFlags.Deps so the module is rebuilt if orderfile gets updated.
+	// TODO: Is updating cflags deps necessary, given that it's only used via ldflags?
+	flags.Local.CFlags.Deps = append(flags.Local.CFlags.Deps, orderFilePath)
 	return flags
 }
 

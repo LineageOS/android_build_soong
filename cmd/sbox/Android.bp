@@ -27,6 +27,9 @@ blueprint_go_binary {
     srcs: [
         "sbox.go",
     ],
+    runtime_host_tool_deps: [
+        "bash",
+    ],
 }
 
 bootstrap_go_package {

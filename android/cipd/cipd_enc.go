@@ -3,9 +3,12 @@
 package cipd
 
 import (
+	"android/soong/android"
 	"bytes"
+	"fmt"
 	"github.com/google/blueprint/gobtools"
 	"github.com/google/blueprint/proptools"
+	"reflect"
 )
 
 // begin of cipd_package.go
@@ -16,6 +19,10 @@ func init() {
 func (r CipdPackageInfo) Encode(ctx gobtools.EncContext, buf *bytes.Buffer) error {
 	var err error
 
+	if err = gobtools.EncodeString(buf, r.PackagePrefix); err != nil {
+		return err
+	}
+
 	if err = gobtools.EncodeString(buf, r.FullPackageName); err != nil {
 		return err
 	}
@@ -23,21 +30,57 @@ func (r CipdPackageInfo) Encode(ctx gobtools.EncContext, buf *bytes.Buffer) erro
 	if err = gobtools.EncodeString(buf, r.Version); err != nil {
 		return err
 	}
+
+	if err = gobtools.EncodeInterface(ctx, buf, r.ResolvedVersionsFile); err != nil {
+		return err
+	}
 	return err
 }
 
 func (r CipdPackageInfo) CustomHash(hasher *proptools.Hasher) error {
 	hasher.WriteString(":cipd.CipdPackageInfo")
-	hasher.WriteInt(2)
+	hasher.WriteInt(4)
+	hasher.WriteString(":.string")
+	hasher.WriteString(r.PackagePrefix)
 	hasher.WriteString(":.string")
 	hasher.WriteString(r.FullPackageName)
 	hasher.WriteString(":.string")
 	hasher.WriteString(r.Version)
+	hasher.WriteString(":cipd.android.Path")
+	val1 := r.ResolvedVersionsFile == nil
+	if val1 {
+		hasher.WriteByte(0)
+	} else {
+		if v := reflect.ValueOf(r.ResolvedVersionsFile); v.Kind() == reflect.Ptr {
+			if v.IsNil() {
+				panic(fmt.Errorf("nil pointer is not supported in interface"))
+			} else {
+				val2 := r.ResolvedVersionsFile == nil
+				if val2 {
+					hasher.WriteByte(0)
+				} else {
+					val3 := func(hasher *proptools.Hasher) error {
+						return r.ResolvedVersionsFile.(proptools.CustomHash).CustomHash(hasher)
+					}
+					if err := proptools.HashReference(hasher, uintptr(v.Pointer()), val3); err != nil {
+						return err
+					}
+				}
+			}
+		} else {
+			r.ResolvedVersionsFile.(proptools.CustomHash).CustomHash(hasher)
+		}
+	}
 	return nil
 }
 
 func (r *CipdPackageInfo) Decode(ctx gobtools.EncContext, buf *bytes.Reader) error {
 	var err error
+
+	err = gobtools.DecodeString(buf, &r.PackagePrefix)
+	if err != nil {
+		return err
+	}
 
 	err = gobtools.DecodeString(buf, &r.FullPackageName)
 	if err != nil {
@@ -47,6 +90,14 @@ func (r *CipdPackageInfo) Decode(ctx gobtools.EncContext, buf *bytes.Reader) err
 	err = gobtools.DecodeString(buf, &r.Version)
 	if err != nil {
 		return err
+	}
+
+	if val5, err := gobtools.DecodeInterface(ctx, buf); err != nil {
+		return err
+	} else if val5 == nil {
+		r.ResolvedVersionsFile = nil
+	} else {
+		r.ResolvedVersionsFile = val5.(android.Path)
 	}
 
 	return err

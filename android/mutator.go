@@ -72,8 +72,8 @@ type registerMutatorsContext struct {
 type RegisterMutatorsContext interface {
 	BottomUp(name string, m BottomUpMutator) MutatorHandle
 	BottomUpBlueprint(name string, m blueprint.BottomUpMutator) MutatorHandle
-	Transition(name string, m VariationTransitionMutator) TransitionMutatorHandle
-	InfoBasedTransition(name string, m androidTransitionMutator) TransitionMutatorHandle
+	Transition(name string, m VariationTransitionMutator)
+	InfoBasedTransition(name string, m androidTransitionMutator)
 }
 
 type RegisterMutatorFunc func(RegisterMutatorsContext)
@@ -197,7 +197,9 @@ var postDeps = []RegisterMutatorFunc{
 
 var postApex = []RegisterMutatorFunc{}
 
-var finalDeps = []RegisterMutatorFunc{}
+var finalDeps = []RegisterMutatorFunc{
+	RegisterOverrideFinalDepsMutators,
+}
 
 func PrePartialMutators(f RegisterMutatorFunc) {
 	prePartial = append(prePartial, f)
@@ -233,6 +235,28 @@ type BottomUpMutatorContext interface {
 	//
 	// This method will pause until the new dependencies have had the current mutator called on them.
 	AddDependency(module blueprint.Module, tag blueprint.DependencyTag, name ...string) []ModuleProxy
+
+	// Similar to AddDependency, but accepts a predicate to determine if the dependency should be added to deps.
+	// This is experimental, and might be removed in the future.
+	AddExactDependencyIf(module blueprint.Module, tag blueprint.DependencyTag, predicate blueprint.AddDependencyPredicate, name ...string) []ModuleProxy
+
+	// AddDependenciesIgnoringNamespacesIf adds dependencies from the current module to all modules
+	// of the specified moduleTypes that satisfy the given predicate, searching across all namespaces.
+	// If predicate is nil, all modules of the given types are added.
+	//
+	// WARNING: This method intentionally bypasses namespace boundaries to discover
+	// candidate modules globally (e.g. for singleton-like certificate/policy collectors). Avoid using
+	// this method unless strictly necessary, as standard module dependencies should always respect
+	// namespaces.
+	AddDependenciesIgnoringNamespacesIf(moduleTypes []string, tag blueprint.DependencyTag, predicate blueprint.AddDependencyPredicate) []ModuleProxy
+
+	// AddFarVariationDependenciesIgnoringNamespacesIf adds dependencies from the current module to all modules
+	// of the specified moduleTypes that satisfy the given predicate, using the requested variations and searching
+	// across all namespaces.
+	//
+	// WARNING: This method intentionally bypasses namespace boundaries to discover
+	// candidate modules globally. Avoid using this method unless strictly necessary.
+	AddFarVariationDependenciesIgnoringNamespacesIf(variations []blueprint.Variation, moduleTypes []string, tag blueprint.DependencyTag, predicate blueprint.AddDependencyPredicate) []ModuleProxy
 
 	// AddReverseDependency adds a dependency from the destination to the given module.
 	// Does not affect the ordering of the current mutator pass, but will be ordered
@@ -288,7 +312,7 @@ type BottomUpMutatorContext interface {
 	// as long as the supplied predicate returns true.
 	// Replacements don't take effect until after the mutator pass is finished.  May only
 	// be called by mutators that were marked with UsesReplaceDependencies during registration.
-	ReplaceDependenciesIf(string, blueprint.ReplaceDependencyPredicate)
+	ReplaceDependenciesIf(string, blueprint.ReplaceDependencyPredicate, bool)
 
 	// Rename all variants of a module.  The new name is not visible to calls to ModuleName,
 	// AddDependency or OtherModuleName until after this mutator pass is complete.  May only be called
@@ -299,6 +323,21 @@ type BottomUpMutatorContext interface {
 	// the specified property structs to it as if the properties were set in a blueprint file.  May only
 	// be called by mutators that were marked with UsesCreateModule during registration.
 	CreateModule(ModuleFactory, ...interface{}) Module
+
+	// ContinuableModuleErrorf reports an error at the line number of the module type in the module definition.
+	// The build will keep running and reporting more "continuable" errors instead of failing early like regular
+	// ModuleErrorf, but will eventually fail.
+	ContinuableModuleErrorf(fmt string, args ...interface{})
+
+	// AppendMandatoryAnalysisTargets can be used to append the list of modules
+	// that will be included in partial analysis.
+	// These mandatory modules will be included in partial analysis alongside the
+	// user-requested partial analysis modules.
+	// Usage is only allowed in mutators before the pre-partial marker.
+	// This should be a noop in full analysis.
+	AppendMandatoryAnalysisTargets(targets []string)
+
+	GetPartialAnalysisTargets() []string
 }
 
 // An outgoingTransitionContextImpl and incomingTransitionContextImpl is created for every dependency of every module
@@ -355,7 +394,7 @@ func (x *registerMutatorsContext) BottomUpBlueprint(name string, m blueprint.Bot
 	return mutator
 }
 
-func (x *registerMutatorsContext) Transition(name string, m VariationTransitionMutator) TransitionMutatorHandle {
+func (x *registerMutatorsContext) Transition(name string, m VariationTransitionMutator) {
 	atm := &androidTransitionMutatorAdapter{
 		finalPhase: x.finalPhase,
 		mutator:    variationTransitionMutatorAdapter{m},
@@ -366,10 +405,9 @@ func (x *registerMutatorsContext) Transition(name string, m VariationTransitionM
 		transitionMutator: atm,
 	}
 	x.mutators = append(x.mutators, mutator)
-	return mutator
 }
 
-func (x *registerMutatorsContext) InfoBasedTransition(name string, m androidTransitionMutator) TransitionMutatorHandle {
+func (x *registerMutatorsContext) InfoBasedTransition(name string, m androidTransitionMutator) {
 	atm := &androidTransitionMutatorAdapter{
 		finalPhase: x.finalPhase,
 		mutator:    m,
@@ -380,7 +418,6 @@ func (x *registerMutatorsContext) InfoBasedTransition(name string, m androidTran
 		transitionMutator: atm,
 	}
 	x.mutators = append(x.mutators, mutator)
-	return mutator
 }
 
 func (x *registerMutatorsContext) mutatorName(name string) string {
@@ -397,10 +434,7 @@ func (mutator *mutator) register(ctx *Context) {
 	if mutator.bottomUpMutator != nil {
 		handle = blueprintCtx.RegisterBottomUpMutator(mutator.name, mutator.bottomUpMutator)
 	} else if mutator.transitionMutator != nil {
-		handle := blueprintCtx.RegisterTransitionMutator(mutator.name, mutator.transitionMutator)
-		if mutator.neverFar {
-			handle.NeverFar()
-		}
+		blueprintCtx.RegisterTransitionMutator(mutator.name, mutator.transitionMutator)
 	}
 
 	// Forward booleans set on the MutatorHandle to the blueprint.MutatorHandle.
@@ -424,6 +458,9 @@ func (mutator *mutator) register(ctx *Context) {
 	}
 	if mutator.prePartial {
 		handle.PrePartial()
+	}
+	if mutator.skipRerunOnDemand {
+		handle.SkipRerunOnDemand()
 	}
 }
 
@@ -460,14 +497,10 @@ type MutatorHandle interface {
 
 	// PrePartial marks the mutator to be the pre-partial marker mutator.
 	PrePartial() MutatorHandle
-}
 
-type TransitionMutatorHandle interface {
-	// NeverFar causes the variations created by this mutator to never be ignored when adding
-	// far variation dependencies. Normally, far variation dependencies ignore all the variants
-	// of the source module, and only use the variants explicitly requested by the
-	// AddFarVariationDependencies call.
-	NeverFar() MutatorHandle
+	// SkipRerunOnDemand marks the mutator as one that should be skipped during
+	// rerunMutatorsOnVariantOnDemand.
+	SkipRerunOnDemand() MutatorHandle
 }
 
 func (mutator *mutator) Parallel() MutatorHandle {
@@ -504,13 +537,13 @@ func (mutator *mutator) MutatesGlobalState() MutatorHandle {
 	return mutator
 }
 
-func (mutator *mutator) NeverFar() MutatorHandle {
-	mutator.neverFar = true
+func (mutator *mutator) PrePartial() MutatorHandle {
+	mutator.prePartial = true
 	return mutator
 }
 
-func (mutator *mutator) PrePartial() MutatorHandle {
-	mutator.prePartial = true
+func (mutator *mutator) SkipRerunOnDemand() MutatorHandle {
+	mutator.skipRerunOnDemand = true
 	return mutator
 }
 
@@ -577,6 +610,27 @@ func (b *bottomUpMutatorContext) AddDependency(module blueprint.Module, tag blue
 	return bpModuleProxiesToModuleProxies(b.bp.AddDependency(module, tag, name...))
 }
 
+func (b *bottomUpMutatorContext) AddExactDependencyIf(module blueprint.Module, tag blueprint.DependencyTag, predicate blueprint.AddDependencyPredicate, name ...string) []ModuleProxy {
+	if b.baseModuleContext.checkedMissingDeps() {
+		panic("Adding deps not allowed after checking for missing deps")
+	}
+	return bpModuleProxiesToModuleProxies(b.bp.AddExactDependencyIf(module, tag, predicate, name...))
+}
+
+func (b *bottomUpMutatorContext) AddDependenciesIgnoringNamespacesIf(moduleTypes []string, tag blueprint.DependencyTag, predicate blueprint.AddDependencyPredicate) []ModuleProxy {
+	if b.baseModuleContext.checkedMissingDeps() {
+		panic("Adding deps not allowed after checking for missing deps")
+	}
+	return bpModuleProxiesToModuleProxies(b.bp.AddDependenciesIgnoringNamespacesIf(moduleTypes, tag, predicate))
+}
+
+func (b *bottomUpMutatorContext) AddFarVariationDependenciesIgnoringNamespacesIf(variations []blueprint.Variation, moduleTypes []string, tag blueprint.DependencyTag, predicate blueprint.AddDependencyPredicate) []ModuleProxy {
+	if b.baseModuleContext.checkedMissingDeps() {
+		panic("Adding deps not allowed after checking for missing deps")
+	}
+	return bpModuleProxiesToModuleProxies(b.bp.AddFarVariationDependenciesIgnoringNamespacesIf(variations, moduleTypes, tag, predicate))
+}
+
 func (b *bottomUpMutatorContext) AddReverseDependency(module blueprint.Module, tag blueprint.DependencyTag, name string) {
 	if b.baseModuleContext.checkedMissingDeps() {
 		panic("Adding deps not allowed after checking for missing deps")
@@ -617,7 +671,14 @@ func (b *bottomUpMutatorContext) AddHostToolDependencies(tools ...string) {
 			continue
 		}
 		b.addedHostToolDeps[tool] = struct{}{}
-		b.AddFarVariationDependencies(b.Config().BuildOSTarget.Variations(), HostToolDepTag, tool)
+		target := b.Config().BuildOSTarget
+		if b.Config().IsEnvTrue("HOST_PREFER_32_BIT") && b.Config().BuildOSHas32Target {
+			switch tool {
+			case "dex2oat", "dex2oatd", "profman", "profmand", "hiddenapi", "hiddenapid", "dexdump":
+				target = b.Config().BuildOS32Target
+			}
+		}
+		b.AddFarVariationDependencies(target.Variations(), HostToolDepTag, tool)
 	}
 }
 
@@ -628,11 +689,19 @@ func (b *bottomUpMutatorContext) ReplaceDependencies(name string) {
 	b.bp.ReplaceDependencies(name)
 }
 
-func (b *bottomUpMutatorContext) ReplaceDependenciesIf(name string, predicate blueprint.ReplaceDependencyPredicate) {
+func (b *bottomUpMutatorContext) ReplaceDependenciesIf(name string, predicate blueprint.ReplaceDependencyPredicate, allowMissing bool) {
 	if b.baseModuleContext.checkedMissingDeps() {
 		panic("Adding deps not allowed after checking for missing deps")
 	}
-	b.bp.ReplaceDependenciesIf(name, predicate)
+	b.bp.ReplaceDependenciesIf(name, predicate, allowMissing)
+}
+
+func (b *bottomUpMutatorContext) AppendMandatoryAnalysisTargets(targets []string) {
+	b.bp.AppendMandatoryAnalysisTargets(targets)
+}
+
+func (b *bottomUpMutatorContext) GetPartialAnalysisTargets() []string {
+	return b.bp.GetPartialAnalysisTargets()
 }
 
 func bpModulesToModules(bpModules []blueprint.Module) []Module {

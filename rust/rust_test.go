@@ -40,6 +40,8 @@ var prepareForRustTest = android.GroupFixturePreparers(
 	PrepareForIntegrationTestWithRust,
 
 	android.PrepareForTestWithBuildFlag("RELEASE_SOONG_RUST_VARIANT_ON_DEMAND", "true"),
+
+	android.PrepareForTestWithHostTools("aprotoc", "dep_fixer"),
 )
 
 var rustMockedFiles = android.MockFS{

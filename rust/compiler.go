@@ -459,8 +459,6 @@ func (compiler *baseCompiler) cfgFlags(ctx ModuleContext, flags Flags) Flags {
 	return flags
 }
 
-var gccSOnceKey = android.NewOnceKey("gcc_s_once")
-
 func CommonDefaultFlags(ctx android.ModuleContext, toolchain config.Toolchain, flags Flags) Flags {
 	flags.GlobalRustFlags = flags.GlobalRustFlags.AppendNoDeps(config.GlobalRustFlags...)
 	flags.GlobalRustFlags = flags.GlobalRustFlags.Append(toolchain.ToolchainRustFlags(ctx))
@@ -521,6 +519,16 @@ func (compiler *baseCompiler) compilerFlags(ctx ModuleContext, flags Flags) Flag
 		}
 	}
 
+	if ctx.RustModule().compiler.Thinlto() {
+		if !ctx.Config().Eng() {
+			// Always enable LTO for non-eng (production) builds.
+			flags.GlobalRustFlags = flags.GlobalRustFlags.AppendNoDeps("-C lto=thin")
+		} else if ctx.RustModule().Static() {
+			// In eng builds, only enable LTO for static libraries to avoid C++ link mismatches.
+			flags.GlobalRustFlags = flags.GlobalRustFlags.AppendNoDeps("-C lto=thin")
+		}
+	}
+
 	flags.RustFlags = append(flags.RustFlags, lintFlags)
 	flags.RustFlags = append(flags.RustFlags, compiler.Properties.Flags...)
 	flags.RustFlags = append(flags.RustFlags, "--edition="+compiler.edition())
@@ -576,11 +584,9 @@ func (compiler *baseCompiler) compilerDeps(ctx DepsContext, deps Deps) Deps {
 
 	if !Bool(compiler.Properties.No_stdlibs) {
 		for _, stdlib := range config.Stdlibs {
-			// If we're building for the build host, use the prebuilt stdlibs, unless the host
-			// is linux_bionic which doesn't have prebuilts.
-			if ctx.Host() && !ctx.Target().HostCross && ctx.Target().Os != android.LinuxBionic {
-				stdlib = "prebuilt_" + stdlib
-			}
+			// Compute the name of the stdlib library module to use based on the module's OS and architecture.
+			stdlib = stdlibModuleName(ctx.Target().Os, ctx.Target().Arch.ArchType,
+				ctx.Config().BuildOS, ctx.Config().BuildArch, stdlib)
 			deps.Stdlibs = append(deps.Stdlibs, stdlib)
 		}
 	}
@@ -714,11 +720,8 @@ func (compiler *baseCompiler) crateSources(ctx ModuleContext) android.Paths {
 	if compiler.useExpansiveDefaultSrcs() {
 		crateSources = append(crateSources, android.PathsForModuleSrc(ctx,
 			[]string{
-				"*.md",
 				"**/*.md",
-				"*.rs",
 				"**/*.rs",
-				"*.h",
 				"**/*.h"})...)
 	}
 

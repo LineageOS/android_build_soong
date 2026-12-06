@@ -19,6 +19,8 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/google/blueprint/proptools"
+
 	"android/soong/android"
 )
 
@@ -66,6 +68,7 @@ func TestPrebuiltApis_WithExtensions(t *testing.T) {
 			prepareForJavaTest,
 			android.FixtureModifyProductVariables(func(variables android.FixtureProductVariables) {
 				variables.Platform_base_sdk_extension_version = intPtr(v)
+				variables.Platform_sdk_extension_version = intPtr(23)
 			}),
 			FixtureWithPrebuiltApisAndExtensions(map[string][]string{
 				"31":      {"foo"},
@@ -76,9 +79,9 @@ func TestPrebuiltApis_WithExtensions(t *testing.T) {
 				"2": {"foo", "bar"},
 			}),
 		).RunTest(t)
-		foo_input = result.ModuleForTests(t, "foo.api.public.latest", "").Rule("generator").Implicits[0].String()
-		bar_input = result.ModuleForTests(t, "bar.api.public.latest", "").Rule("generator").Implicits[0].String()
-		baz_input = result.ModuleForTests(t, "baz.api.public.latest", "").Rule("generator").Implicits[0].String()
+		foo_input = result.ModuleForTests(t, "foo.api.public.latest", "").Rule("generator").Implicits[2].String()
+		bar_input = result.ModuleForTests(t, "bar.api.public.latest", "").Rule("generator").Implicits[2].String()
+		baz_input = result.ModuleForTests(t, "baz.api.public.latest", "").Rule("generator").Implicits[2].String()
 		return
 	}
 	// Extension 2 is the latest for both foo and bar, finalized after the base extension version.
@@ -112,9 +115,9 @@ func TestPrebuiltApis_WithMixedVersionCodes(t *testing.T) {
 				"current": {"foo", "bar"},
 			}),
 		).RunTest(t)
-		foo_input = result.ModuleForTests(t, "foo.api.public.latest", "").Rule("generator").Implicits[0].String()
-		bar_input = result.ModuleForTests(t, "bar.api.public.latest", "").Rule("generator").Implicits[0].String()
-		baz_input = result.ModuleForTests(t, "baz.api.public.latest", "").Rule("generator").Implicits[0].String()
+		foo_input = result.ModuleForTests(t, "foo.api.public.latest", "").Rule("generator").Implicits[2].String()
+		bar_input = result.ModuleForTests(t, "bar.api.public.latest", "").Rule("generator").Implicits[2].String()
+		baz_input = result.ModuleForTests(t, "baz.api.public.latest", "").Rule("generator").Implicits[2].String()
 		return
 	}
 	// 34 is the latest for baz, 34.1 is the latest for both foo & bar
@@ -122,4 +125,112 @@ func TestPrebuiltApis_WithMixedVersionCodes(t *testing.T) {
 	android.AssertStringEquals(t, "Expected latest foo = api level 34.1", "prebuilts/sdk/34.1/public/api/foo.txt", foo_input)
 	android.AssertStringEquals(t, "Expected latest bar = api level 34.1", "prebuilts/sdk/34.1/public/api/bar.txt", bar_input)
 	android.AssertStringEquals(t, "Expected latest baz = api level 34", "prebuilts/sdk/34/public/api/baz.txt", baz_input)
+}
+
+func TestPrebuiltApis_NextApiDir(t *testing.T) {
+	t.Parallel()
+	runTest := func(t *testing.T, codename string, versionFull string) {
+		result := android.GroupFixturePreparers(
+			prepareForJavaTest,
+			android.FixtureModifyProductVariables(func(variables android.FixtureProductVariables) {
+				variables.Platform_sdk_codename = proptools.StringPtr(codename)
+				variables.Platform_sdk_version_full = proptools.StringPtr(versionFull)
+				if codename == "REL" {
+					variables.Platform_sdk_final = proptools.BoolPtr(true)
+				} else {
+					variables.Platform_sdk_final = proptools.BoolPtr(false)
+					variables.Platform_version_active_codenames = []string{codename}
+				}
+			}),
+			FixtureWithPrebuiltApis(map[string][]string{
+				"37.1":    {"foo"},
+				"current": {"foo"},
+			}),
+			android.MockFS{
+				"prebuilts/sdk/dev/public/api/foo-incompatibilities.txt":  nil,
+				"prebuilts/sdk/37.1/public/api/foo-incompatibilities.txt": nil,
+			}.AddToFixture(),
+		).RunTest(t)
+
+		mod := result.ModuleForTests(t, "foo-incompatibilities.api.public.latest", "")
+		rule := mod.Rule("generator")
+		src := rule.Implicits[2].String()
+
+		expectedPath := "prebuilts/sdk/dev/public/api/foo-incompatibilities.txt"
+		android.AssertStringEquals(t, "Expected incompatibilities source", expectedPath, src)
+	}
+
+	t.Run("DEV build uses dev", func(t *testing.T) {
+		runTest(t, "DEV" /* codename */, "37.1" /* versionFull */)
+	})
+
+	t.Run("REL build also uses dev", func(t *testing.T) {
+		runTest(t, "REL" /* codename */, "37.1" /* versionFull */)
+	})
+}
+func TestPrebuiltApis_WithFlags(t *testing.T) {
+	t.Parallel()
+
+	// A magic value to signal that the module is completely filtered out
+	// and an empty header-only file is generated instead of pointing to a real file.
+	const headerOnly = "header-only"
+
+	basePreparer := android.GroupFixturePreparers(
+		prepareForJavaTest,
+		FixtureWithPrebuiltApisAndExtensions(map[string][]string{
+			"36":   {"foo"},
+			"37.0": {"foo"},
+		}, map[string][]string{
+			"22": {"foo"},
+			"23": {"foo"},
+		}),
+	)
+
+	runTest := func(t *testing.T, sdkFull string, extVer int, expectedFoo string) {
+		result := android.GroupFixturePreparers(
+			basePreparer,
+			android.FixtureModifyProductVariables(func(variables android.FixtureProductVariables) {
+				variables.Platform_sdk_version_full = proptools.StringPtr(sdkFull)
+				variables.Platform_sdk_extension_version = intPtr(extVer)
+			}),
+		).RunTest(t)
+
+		// Check foo
+		foo_mod := result.ModuleForTests(t, "foo.api.public.latest", "")
+		foo_rule := foo_mod.Rule("generator")
+
+		foundSrc := ""
+		for _, imp := range foo_rule.Implicits {
+			if strings.HasPrefix(imp.String(), "prebuilts/sdk/") {
+				foundSrc = imp.String()
+				break
+			}
+		}
+
+		if foundSrc != "" {
+			android.AssertStringEquals(t, "Expected foo src", expectedFoo, foundSrc)
+		} else {
+			android.AssertStringEquals(t, "Expected header-only for no src", headerOnly, expectedFoo)
+		}
+	}
+
+	t.Run("Limit to SDK 36.0", func(t *testing.T) {
+		runTest(t, "36.0" /* sdkFull */, 1 /* extVer */, "prebuilts/sdk/36/public/api/foo.txt" /* expectedFoo */)
+	})
+
+	t.Run("Limit to SDK 37.0", func(t *testing.T) {
+		runTest(t, "37.0" /* sdkFull */, 1 /* extVer */, "prebuilts/sdk/37.0/public/api/foo.txt" /* expectedFoo */)
+	})
+
+	t.Run("Limit to Ext 22", func(t *testing.T) {
+		runTest(t, "37.0" /* sdkFull */, 22 /* extVer */, "prebuilts/sdk/extensions/22/public/api/foo.txt" /* expectedFoo */)
+	})
+
+	t.Run("Limit to Ext 23", func(t *testing.T) {
+		runTest(t, "37.0" /* sdkFull */, 23 /* extVer */, "prebuilts/sdk/extensions/23/public/api/foo.txt" /* expectedFoo */)
+	})
+
+	t.Run("Limit to SDK 35 (Filtered out)", func(t *testing.T) {
+		runTest(t, "35.0" /* sdkFull */, 1 /* extVer */, headerOnly /* expectedFoo */)
+	})
 }

@@ -344,14 +344,12 @@ func (f *Finder) WaitForDbDump() {
 
 func (f *Finder) goDumpDb() {
 	if f.wasModified() {
-		f.shutdownWaitgroup.Add(1)
-		go func() {
+		f.shutdownWaitgroup.Go(func() {
 			err := f.dumpDb()
 			if err != nil {
 				f.verbosef("%v\n", err)
 			}
-			f.shutdownWaitgroup.Done()
-		}()
+		})
 	} else {
 		f.verbosef("Skipping dumping unmodified db\n")
 	}
@@ -1126,20 +1124,18 @@ func (f *Finder) serializeDb() ([]byte, error) {
 		block := entryList[blockMin:blockMax]
 
 		// process block
-		wg.Add(1)
-		go func(index int, block []dirFullInfo) {
+		wg.Go(func() {
 			byteBlock, subErr := f.serializeCacheEntry(block)
-			f.verbosef("Serialized block %v into %v bytes\n", index, len(byteBlock))
+			f.verbosef("Serialized block %v into %v bytes\n", i, len(byteBlock))
 			if subErr != nil {
 				f.verbosef("%v\n", subErr.Error())
 				errLock.Lock()
 				err = subErr
 				errLock.Unlock()
 			} else {
-				blocks[index] = byteBlock
+				blocks[i] = byteBlock
 			}
-			wg.Done()
-		}(i, block)
+		})
 
 		blockMin = blockMax
 	}

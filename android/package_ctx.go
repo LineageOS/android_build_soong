@@ -16,18 +16,38 @@ package android
 
 import (
 	"fmt"
+	"path/filepath"
 	"strings"
 
 	"github.com/google/blueprint"
 	"github.com/google/blueprint/proptools"
-
-	"android/soong/remoteexec"
 )
 
 // PackageContext is a wrapper for blueprint.PackageContext that adds
 // some android-specific helper functions.
 type PackageContext struct {
 	blueprint.PackageContext
+}
+
+// aosp_selinux_flags is a singleton type module that imports build time flags
+// for sepolicy, we need add it by default here since it is not declared as
+// a soong dependency.
+var mandatoryTargets = []string{"soong_build", "aosp_selinux_flags"}
+
+var mandatoryTargetsFinalized = false
+
+// AddMandatoryTargets adds a target name to the list of targets that are
+// always created during partial analysis.
+func AddMandatoryTargets(targets ...string) {
+	if mandatoryTargetsFinalized {
+		panic("AddMandatoryTargets called after finalization")
+	}
+	mandatoryTargets = append(mandatoryTargets, targets...)
+}
+
+func MandatoryTargets() []string {
+	mandatoryTargetsFinalized = true
+	return mandatoryTargets
 }
 
 func NewPackageContext(pkgPath string) PackageContext {
@@ -185,6 +205,7 @@ func (p PackageContext) SourcePathVariableWithEnvOverride(name, path, env string
 // package's initialization - either from the init() function or as part of a
 // package-scoped variable's initialization.
 func (p PackageContext) HostBinToolVariable(name, path string) blueprint.Variable {
+	AddMandatoryTargets(path)
 	return p.VariableFunc(name, func(ctx PackageVarContext) string {
 		return proptools.NinjaAndShellEscape(ctx.Config().HostToolPath(ctx, path).String())
 	})
@@ -247,57 +268,6 @@ func (p PackageContext) StaticRule(name string, params blueprint.RuleParams,
 	}, argNames...)
 }
 
-// RemoteRuleSupports configures rules with whether they have RBE support.
-type RemoteRuleSupports struct {
-	RBE bool
-}
-
-// AndroidRemoteStaticRule wraps blueprint.StaticRule but uses RBE's parallelism if RBE is enabled
-// and the appropriate SUPPORTS_* flag is set.
-func (p PackageContext) AndroidRemoteStaticRule(name string, supports RemoteRuleSupports, params blueprint.RuleParams,
-	argNames ...string) blueprint.Rule {
-
-	return p.PackageContext.RuleFunc(name, func(config interface{}) (blueprint.RuleParams, error) {
-		ctx := &configErrorWrapper{p, config.(Config), nil}
-		if ctx.Config().UseREWrapper() && !supports.RBE {
-			// When USE_REWRAPPER=true is set and the rule is not supported by RBE,
-			// restrict jobs to the local parallelism value
-			params.Pool = localPool
-		}
-
-		return params, nil
-	}, argNames...)
-}
-
-// RemoteStaticRules returns a pair of rules based on the given RuleParams, where the first rule is a
-// locally executable rule and the second rule is a remotely executable rule. commonArgs are args
-// used for both the local and remotely executable rules. reArgs are used only for remote
-// execution.
-func (p PackageContext) RemoteStaticRules(name string, ruleParams blueprint.RuleParams, reParams *remoteexec.REParams, commonArgs []string, reArgs []string) (blueprint.Rule, blueprint.Rule) {
-	ruleParamsRE := ruleParams
-	ruleParams.Command = strings.ReplaceAll(ruleParams.Command, "$reTemplate", "")
-	ruleParamsRE.Command = strings.ReplaceAll(ruleParamsRE.Command, "$reTemplate", reParams.Template())
-
-	return p.AndroidStaticRule(name, ruleParams, commonArgs...),
-		p.AndroidRemoteStaticRule(name+"RE", RemoteRuleSupports{RBE: true}, ruleParamsRE, append(commonArgs, reArgs...)...)
-}
-
-// MultiCommandStaticRules returns a pair of rules based on the given RuleParams, where the first
-// rule is a locally executable rule and the second rule is a remotely executable rule. This
-// function supports multiple remote execution wrappers placed in the template when commands are
-// chained together with &&. commonArgs are args used for both the local and remotely executable
-// rules. reArgs are args used only for remote execution.
-func (p PackageContext) MultiCommandRemoteStaticRules(name string, ruleParams blueprint.RuleParams, reParams map[string]*remoteexec.REParams, commonArgs []string, reArgs []string) (blueprint.Rule, blueprint.Rule) {
-	ruleParamsRE := ruleParams
-	for k, v := range reParams {
-		ruleParams.Command = strings.ReplaceAll(ruleParams.Command, k, "")
-		ruleParamsRE.Command = strings.ReplaceAll(ruleParamsRE.Command, k, v.Template())
-	}
-
-	return p.AndroidStaticRule(name, ruleParams, commonArgs...),
-		p.AndroidRemoteStaticRule(name+"RE", RemoteRuleSupports{RBE: true}, ruleParamsRE, append(commonArgs, reArgs...)...)
-}
-
 // StaticVariableWithEnvOverride creates a static variable that evaluates to the value of the given
 // environment variable if set, otherwise the given default.
 func (p PackageContext) StaticVariableWithEnvOverride(name, envVar, defaultVal string) blueprint.Variable {
@@ -317,24 +287,58 @@ func (p PackageContext) HostToolFunc(f func(PathContext) blueprint.HostToolParam
 	})
 }
 
-func (p PackageContext) HostTool(name string) blueprint.HostTool {
-	return p.HostToolFunc(func(ctx PathContext) blueprint.HostToolParams {
+// hostToolParams is a private helper that returns the standard built-from-source HostToolParams.
+func (p PackageContext) hostToolParams(name string) func(ctx PathContext) blueprint.HostToolParams {
+	return func(ctx PathContext) blueprint.HostToolParams {
 		return blueprint.HostToolParams{
-			Value: ctx.Config().HostToolPath(ctx, name).String(),
-			Deps:  []string{PathForPhony(ctx, "hostTool-"+name+"-deps").String()},
+			Name:       name,
+			Value:      ctx.Config().HostToolPath(ctx, name).String(),
+			Deps:       []string{PathForPhony(ctx, "hostTool-"+name+"-deps").String()},
+			OrderOnlys: []string{PathForPhony(ctx, "hostTool-"+name+"-orderonly-deps").String()},
 		}
+	}
+}
+
+func (p PackageContext) HostTool(name string) blueprint.HostTool {
+	AddMandatoryTargets(name)
+	return p.HostToolFunc(p.hostToolParams(name))
+}
+
+// HostToolWithBuildToolsPrebuilt is the corollary to hostBinToolVariableWithBuildToolsPrebuilt.
+// It returns a HostTool that points to a prebuilt in prebuilts/build-tools if AlwaysUsePrebuiltSdks is true,
+// or the standard built host tool otherwise.
+func (p PackageContext) HostToolWithBuildToolsPrebuilt(name string, prebuiltDeps []string) blueprint.HostTool {
+	return p.HostToolFunc(func(ctx PathContext) blueprint.HostToolParams {
+		if ctx.Config().AlwaysUsePrebuiltSdks() {
+			toolDir := filepath.Join("prebuilts/build-tools", ctx.Config().PrebuiltOS())
+			toolPath := filepath.Join(toolDir, "bin", name)
+			deps := []string{toolPath}
+			for _, dep := range prebuiltDeps {
+				deps = append(deps, filepath.Join(toolDir, dep))
+			}
+			return blueprint.HostToolParams{
+				Name:  name,
+				Value: toolPath,
+				Deps:  deps,
+			}
+		}
+		return p.hostToolParams(name)(ctx)
 	})
 }
 
-func (p PackageContext) PathInterposerTool(name string) blueprint.HostTool {
+// PrebuiltClangToolsBin returns a HostTool that points to a prebuilt in prebuilts/clang-tools
+func (p PackageContext) PrebuiltClangToolsBin(name string, prebuiltDeps []string) blueprint.HostTool {
 	return p.HostToolFunc(func(ctx PathContext) blueprint.HostToolParams {
+		toolDir := filepath.Join("prebuilts/clang-tools", ctx.Config().PrebuiltOS())
+		toolPath := filepath.Join(toolDir, "bin", name)
+		deps := []string{toolPath}
+		for _, dep := range prebuiltDeps {
+			deps = append(deps, filepath.Join(toolDir, dep))
+		}
 		return blueprint.HostToolParams{
-			Value: PathForArbitraryOutput(ctx, ".path", name).String(),
-			Deps: []string{
-				PathForArbitraryOutput(ctx, ".path", name).String(),
-				PathForArbitraryOutput(ctx, ".path_interposer").String(),
-				PathForArbitraryOutput(ctx, ".path_interposer_origpath").String(),
-			},
+			Name:  name,
+			Value: toolPath,
+			Deps:  deps,
 		}
 	})
 }

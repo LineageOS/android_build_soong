@@ -73,9 +73,11 @@ func (toolchainLinuxBionicArm64) ClangTriple() string {
 	return "aarch64-linux"
 }
 
-func (toolchainLinuxBionicArm64) Cflags() string {
+func (toolchainLinuxBionicArm64) Cflags(ctx ToolchainFlagsContext) FlagsWithDeps {
 	// The inherited flags + extra flags
-	return "${config.Arm64Cflags} ${config.LinuxBionicArm64Cflags}"
+	return FlagsWithDeps{
+		Flags: []string{"${config.Arm64Cflags}", "${config.LinuxBionicArm64Cflags}"},
+	}
 }
 
 func (toolchainLinuxBionicArm64) CrtBeginSharedBinary() []string {
@@ -93,12 +95,12 @@ func linuxBionicArm64ToolchainFactory(arch android.Arch) Toolchain {
 	ret := toolchainLinuxBionicArm64{}
 
 	// add the extra ld and lld flags
-	ret.toolchainArm64.toolchainLdflags = strings.Join([]string{
+	ret.toolchainArm64.toolchainLdflags = []string{
 		"${config.Arm64Ldflags}",
 		"${config.LinuxBionicArm64Ldflags}",
 		extraLdflags,
-	}, " ")
-	ret.toolchainArm64.toolchainCflags = strings.Join(toolchainCflags, " ")
+	}
+	ret.toolchainArm64.toolchainCflags = toolchainCflags
 	return &ret
 }
 

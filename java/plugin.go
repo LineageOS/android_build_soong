@@ -15,6 +15,8 @@
 package java
 
 import (
+	"strings"
+
 	"android/soong/android"
 	"github.com/google/blueprint"
 )
@@ -23,8 +25,10 @@ import (
 
 // @auto-generate: gob
 type JavaPluginInfo struct {
-	ProcessorClass *string
-	GeneratesApi   bool
+	ProcessorClass         *string
+	GeneratesApi           bool
+	PluginOutputOptionName string
+	PluginOutputs          []string
 }
 
 var JavaPluginInfoProvider = blueprint.NewProvider[JavaPluginInfo]()
@@ -80,14 +84,25 @@ type PluginProperties struct {
 	// This necessitates disabling the turbine optimization on modules that use this plugin, which will reduce
 	// parallelism and cause more recompilation for modules that depend on modules that use this plugin.
 	Generates_api *bool
+
+	// The names of files that the annotation processor will generate.
+	// These files will be declared as build outputs and placed in a dedicated directory.
+	Plugin_outputs []string
 }
 
 func (p *Plugin) GenerateAndroidBuildActions(ctx android.ModuleContext) {
 	p.Library.GenerateAndroidBuildActions(ctx)
 
+	for _, pluginOutput := range p.pluginProperties.Plugin_outputs {
+		if strings.Contains(pluginOutput, "/") {
+			ctx.ModuleErrorf("Plugin outputs in subdirectories is not supported.")
+		}
+	}
+
 	android.SetProvider(ctx, JavaPluginInfoProvider, JavaPluginInfo{
 		ProcessorClass: p.pluginProperties.Processor_class,
 		GeneratesApi:   Bool(p.pluginProperties.Generates_api),
+		PluginOutputs:  p.pluginProperties.Plugin_outputs,
 	})
 }
 
@@ -101,3 +116,34 @@ func (p *KotlinPlugin) GenerateAndroidBuildActions(ctx android.ModuleContext) {
 
 	android.SetProvider(ctx, KotlinPluginInfoProvider, KotlinPluginInfo{})
 }
+
+// Helper structs
+type pluginOutputPath struct {
+	option string // Used as -A$(option)
+	output android.WritablePath
+}
+
+type pluginOutputPaths []pluginOutputPath
+
+func (p pluginOutputPaths) Strings() []string {
+	ret := make([]string, len(p))
+	for i, path := range p {
+		ret[i] = path.output.String()
+	}
+	return ret
+}
+
+func (p pluginOutputPaths) Paths() android.Paths {
+	ret := make([]android.Path, len(p))
+	for i, path := range p {
+		ret[i] = path.output
+	}
+	return ret
+}
+
+type pluginOutput struct {
+	option string // Used as -A$(option)
+	output string
+}
+
+type pluginOutputs []pluginOutput

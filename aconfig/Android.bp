@@ -13,6 +13,7 @@ bootstrap_go_package {
         "sbox_proto",
         "soong",
         "soong-android",
+        "soong-java-config",
     ],
     srcs: [
         "aconfig_declarations.go",

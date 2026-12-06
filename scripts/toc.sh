@@ -21,14 +21,13 @@
 #  Arguments:
 #   -i ${file}: input file (required)
 #   -o ${file}: output file (required)
-#   -d ${file}: deps file (required)
 #   --elf | --macho | --pe: format (required)
 
-OPTSTRING=d:i:o:-:
+OPTSTRING=i:o:-:
 
 usage() {
     cat <<EOF
-Usage: toc.sh [options] -i in-file -o out-file -d deps-file
+Usage: toc.sh [options] -i in-file -o out-file
 Options:
 EOF
     exit 1
@@ -37,38 +36,20 @@ EOF
 do_elf() {
     ("${CLANG_BIN}/llvm-readelf" -d "${infile}" | grep SONAME || echo "No SONAME for ${infile}") > "${outfile}.tmp"
     "${CLANG_BIN}/llvm-readelf" --dyn-syms "${infile}" | awk '{$2=""; $3=""; print}' >> "${outfile}.tmp"
-
-    cat <<EOF > "${depsfile}"
-${outfile}: \\
-  ${CLANG_BIN}/llvm-readelf \\
-EOF
 }
 
 do_macho() {
     "${CLANG_BIN}/llvm-objdump" -p "${infile}" | grep LC_ID_DYLIB -A 5 > "${outfile}.tmp"
     "${CLANG_BIN}/llvm-nm" -gP "${infile}" | cut -f1-2 -d" " | (grep -v 'U$' >> "${outfile}.tmp" || true)
-
-    cat <<EOF > "${depsfile}"
-${outfile}: \\
-  ${CLANG_BIN}/llvm-objdump \\
-  ${CLANG_BIN}/llvm-nm \\
-EOF
 }
 
 do_pe() {
     "${CLANG_BIN}/llvm-objdump" -x "${infile}" | grep "^Name" | cut -f3 -d" " > "${outfile}.tmp"
     "${CLANG_BIN}/llvm-nm" -gP "${infile}" | cut -f1-2 -d" " >> "${outfile}.tmp"
-
-    cat <<EOF > "${depsfile}"
-${outfile}: \\
-  ${CLANG_BIN}/llvm-objdump \\
-  ${CLANG_BIN}/llvm-nm \\
-EOF
 }
 
 while getopts $OPTSTRING opt; do
     case "$opt" in
-        d) depsfile="${OPTARG}" ;;
         i) infile="${OPTARG}" ;;
         o) outfile="${OPTARG}" ;;
         -)
@@ -93,10 +74,6 @@ if [ -z "${outfile:-}" ]; then
     usage
 fi
 
-if [ -z "${depsfile:-}" ]; then
-    echo "-d argument is required"
-    usage
-fi
 
 if [ -z "${CLANG_BIN:-}" ]; then
     echo "CLANG_BIN environment variable must be set"
@@ -105,10 +82,6 @@ fi
 
 rm -f "${outfile}.tmp"
 
-cat <<EOF > "${depsfile}"
-${outfile}: \\
-  ${CLANG_BIN}/llvm-readelf \\
-EOF
 
 if [ -n "${elf:-}" ]; then
     do_elf

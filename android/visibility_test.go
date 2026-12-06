@@ -2022,6 +2022,33 @@ var visibilityTests = []struct {
 		},
 		expectedErrors: []string{`unrecognized visibility rule "//visibility:any_unknown_partition"`},
 	},
+	{
+		name: "All errors shown",
+		fs: MockFS{
+			"top/Android.bp": []byte(`
+				mock_library {
+					name: "libexample",
+					visibility: ["//visibility:private"],
+				}`),
+			"other/Android.bp": []byte(`
+				mock_library {
+					name: "a",
+					deps: ["libexample"],
+				}
+				mock_library {
+					name: "b",
+					deps: ["a", "libexample"],
+				}
+				`),
+		},
+		// Normally a mutator would stop after erroring on a, but the visibility enforcer calls .ContinueOnError()
+		expectedErrors: []string{
+			`module "a" variant "android_common": depends on //top:libexample which is not visible to this` +
+				` module\nYou may need to add "//other" to its visibility`,
+			`module "b" variant "android_common": depends on //top:libexample which is not visible to this` +
+				` module\nYou may need to add "//other" to its visibility`,
+		},
+	},
 }
 
 func TestVisibility(t *testing.T) {

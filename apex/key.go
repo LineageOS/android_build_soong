@@ -200,6 +200,14 @@ type allApexCerts struct {
 	android.ModuleBase
 }
 
+func (a *allApexCerts) DepsMutator(ctx android.BottomUpMutatorContext) {
+	ctx.AddDependenciesIgnoringNamespacesIf(
+		[]string{"apex", "apex_test", "apex_vndk"},
+		allApexCertsDepTag,
+		nil,
+	)
+}
+
 func (_ *allApexCerts) GenerateAndroidBuildActions(ctx android.ModuleContext) {
 	if ctx.ModuleName() != "all_apex_certs" || ctx.Namespace().Path != "." {
 		ctx.ModuleErrorf(`all_apex_certs can only be used by a single module named "all_apex_certs" in the root namespace.`)
@@ -208,6 +216,9 @@ func (_ *allApexCerts) GenerateAndroidBuildActions(ctx android.ModuleContext) {
 	var avbpubkeys android.Paths
 	var certificatesPem android.Paths
 	ctx.VisitDirectDepsProxy(func(m android.ModuleProxy) {
+		if !android.OtherModulePointerProviderOrDefault(ctx, m, android.CommonModuleInfoProvider).Enabled {
+			return
+		}
 		if apex, ok := android.OtherModuleProvider(ctx, m, android.ApexBundleTypeInfoProvider); ok {
 			pem := apex.Pem
 			if !android.ExistentPathForSource(ctx, pem.String()).Valid() {

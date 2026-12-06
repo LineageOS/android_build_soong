@@ -114,6 +114,7 @@ func (p *testPackageZip) DepsMutator(ctx android.BottomUpMutatorContext) {
 		}
 	}
 	p.addDeviceBothDeps(ctx, true)
+	ctx.AddHostToolDependencies("soong_zip")
 }
 
 func (p *testPackageZip) addDeviceBothDeps(ctx android.BottomUpMutatorContext, checkIfExist bool) {
@@ -206,9 +207,9 @@ func createOutput(ctx android.ModuleContext, pctx android.PackageContext) androi
 	arch := proptools.String(productVariables.DeviceArch)
 	secondArch := proptools.String(productVariables.DeviceSecondaryArch)
 
-	builder := android.NewRuleBuilder(pctx, ctx).SandboxDisabled()
-	builder.Command().Text("rm").Flag("-rf").Text(stagingDir.String())
-	builder.Command().Text("mkdir").Flag("-p").Output(stagingDir)
+	builder := android.NewRuleBuilder(pctx, ctx)
+	builder.Command().BuiltTool("rm").Flag("-rf").Text(stagingDir.String())
+	builder.Command().BuiltTool("mkdir").Flag("-p").Output(stagingDir)
 	builder.Temporary(stagingDir)
 
 	allTestModules := getAllTestModules(ctx)
@@ -225,7 +226,7 @@ func createOutput(ctx android.ModuleContext, pctx android.PackageContext) androi
 		Flag("-o").Output(output).
 		Flag("-C").Text(stagingDir.String()).
 		Flag("-D").Text(stagingDir.String())
-	builder.Command().Text("rm").Flag("-rf").Text(stagingDir.String())
+	builder.Command().BuiltTool("rm").Flag("-rf").Text(stagingDir.String())
 	builder.Build("test_package", fmt.Sprintf("build test_package for %s", ctx.ModuleName()))
 	return output
 }
@@ -318,10 +319,10 @@ func extendBuilderCommand(ctx android.ModuleContext, m android.ModuleProxy, buil
 		dir := filepath.Dir(f)
 
 		tempOut := android.PathForModuleOut(ctx, "STAGING", f)
-		builder.Command().Text("mkdir").Flag("-p").Text(filepath.Join(stagingDir.String(), dir))
+		builder.Command().BuiltTool("mkdir").Flag("-p").Text(filepath.Join(stagingDir.String(), dir))
 		// Copy srcPath instead of installedFile because some rules like target-files.zip
 		// are non-hermetic and would be affected if we built the installed files.
-		builder.Command().Text("cp").Flag("-Rf").Input(spec.SrcPath()).Output(tempOut)
+		builder.Command().BuiltTool("cp").Flag("-Rf").Input(spec.SrcPath()).Output(tempOut)
 		builder.Temporary(tempOut)
 	}
 }

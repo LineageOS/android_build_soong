@@ -65,6 +65,11 @@ func (mod *Module) PrepareAndroidMKProviderInfo(config android.Config) *android.
 	} else if mod.InProduct() {
 		info.PrimaryInfo.SetBool("LOCAL_IN_PRODUCT", true)
 	}
+
+	if mod.InOtaRecoveryRamdisk() {
+		info.PrimaryInfo.SubName += ".ota_recovery"
+	}
+
 	if mod.Properties.SdkAndPlatformVariantVisibleToMake {
 		// Add the unsuffixed name to SOONG_SDK_VARIANT_MODULES so that Make can rewrite
 		// dependencies to the .sdk suffix when building a module that uses the SDK.

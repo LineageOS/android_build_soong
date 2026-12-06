@@ -329,10 +329,16 @@ class OmitSymbolTest(unittest.TestCase):
 
         s_none = Symbol('foo', Tags())
         s_llndk = Symbol('foo', Tags.from_strs(['llndk']))
+        s_llndk_dep_old = Symbol('foo', Tags.from_strs(['llndk-deprecated=9']))
+        s_llndk_dep_new = Symbol('foo', Tags.from_strs(['llndk-deprecated=14']))
 
         self.assertOmit(f_none, s_llndk)
         self.assertInclude(f_llndk, s_none)
         self.assertInclude(f_llndk, s_llndk)
+        # api level of self.filter is 9. target_api (9) >= deprecated_api (9) -> omit
+        self.assertOmit(f_llndk, s_llndk_dep_old)
+        # target_api (9) < deprecated_api (14) -> include
+        self.assertInclude(f_llndk, s_llndk_dep_new)
 
     def test_omit_apex(self) -> None:
         f_none = self.filter

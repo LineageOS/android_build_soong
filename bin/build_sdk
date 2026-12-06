@@ -1,0 +1,52 @@
+#!/bin/bash
+#
+# Copyright (C) 2026 The Android Open Source Project
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#      http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+# Forward execution to the architecture-specific prebuilt Build SDK binary.
+
+# 1. Resolve host operating system and machine architecture
+UNAME=$(uname)
+MACHINE=$(uname -m)
+if [ "$UNAME" = "Linux" ]; then
+    if [ "$MACHINE" = "aarch64" ]; then
+        PREBUILT_PREFIX="linux-arm64"
+    else
+        PREBUILT_PREFIX="linux-x86"
+    fi
+elif [ "$UNAME" = "Darwin" ]; then
+    PREBUILT_PREFIX="darwin-x86"
+else
+    echo "Error: Unsupported host operating system: $UNAME" >&2
+    exit 1
+fi
+
+# 2. Resolve the top of the AOSP build tree
+if [ -z "$ANDROID_BUILD_TOP" ]; then
+    CURRENT_DIR=$(pwd)
+    while [ "$CURRENT_DIR" != "/" ]; do
+        if [ -f "$CURRENT_DIR/build/soong/soong_ui.bash" ]; then
+            ANDROID_BUILD_TOP="$CURRENT_DIR"
+            break
+        fi
+        CURRENT_DIR=$(dirname "$CURRENT_DIR")
+    done
+fi
+
+if [ -z "$ANDROID_BUILD_TOP" ]; then
+    echo "Error: Could not find ANDROID_BUILD_TOP (build/soong/soong_ui.bash not found)." >&2
+    exit 1
+fi
+
+exec "$ANDROID_BUILD_TOP/prebuilts/build-tools/$PREBUILT_PREFIX/bin/build_sdk_bin" "$@"

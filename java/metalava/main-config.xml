@@ -19,17 +19,133 @@
     xsi:schemaLocation="http://www.google.com/tools/metalava/config ../../../../tools/metalava/metalava/src/main/resources/schemas/config.xsd">
   <api-surfaces>
     <!-- These are hard coded into java_sdk_library. -->
-    <api-surface name="public"/>
-    <api-surface name="system" extends="public"/>
-    <api-surface name="module-lib" extends="system"/>
-    <api-surface name="test" extends="system"/>
-    <api-surface name="system-server" extends="public"/>
+    <api-surface name="public">
+      <selection-criteria unannotated="show">
+        <annotation-rule pattern="android.annotation.Hide" effect="hide"/>
+        <!--
+         ! `LegacyPublicApi` is used to allow items from a `com.android.internal` subpackage to be included in an API
+         ! even though that package is annotated with `@Hide`.
+         !-->
+        <annotation-rule pattern="android.annotation.LegacyPublicApi"/>
+      </selection-criteria>
+    </api-surface>
+    <api-surface name="system" extends="public">
+      <selection-criteria>
+        <annotation-rule pattern="android.annotation.SystemApi(client=android.annotation.SystemApi.Client.PRIVILEGED_APPS)"/>
+      </selection-criteria>
+    </api-surface>
+    <api-surface name="module-lib" extends="system">
+      <selection-criteria>
+        <annotation-rule pattern="android.annotation.SystemApi(client=android.annotation.SystemApi.Client.MODULE_LIBRARIES)"/>
+      </selection-criteria>
+    </api-surface>
+    <api-surface name="test" extends="system">
+      <selection-criteria>
+        <annotation-rule pattern="android.annotation.TestApi"/>
+      </selection-criteria>
+    </api-surface>
+
+    <!--
+     ! While `system-server` does not strictly extend `module-lib` it does have access to all its APIs. Rather than add
+     ! a new mechanism to model that this uses the existing `extends` mechanism.
+     !-->
+    <api-surface name="system-server" extends="module-lib">
+      <selection-criteria>
+        <annotation-rule pattern="android.annotation.SystemApi(client=android.annotation.SystemApi.Client.SYSTEM_SERVER)"/>
+      </selection-criteria>
+    </api-surface>
+
     <!-- This is used in java/core-libraries/Android.bp. -->
-    <api-surface name="core"/>
-    <!-- These are used in libcore, external/conscrypt and external/icu. -->
-    <api-surface name="core-platform" extends="public"/>
-    <api-surface name="core-platform-legacy" extends="public"/>
-    <api-surface name="core-platform-plus-public"/>
-    <api-surface name="intra-core" extends="public"/>
+    <api-surface name="core">
+      <selection-criteria unannotated="show"/>
+    </api-surface>
+
+    <!--
+     ! The `core-platform*` API surfaces are legacy API surfaces separate to the main API hierarchy defined above. They
+     ! are provided by external/conscrypt and external/icu and will eventually be migrated to use one of the above API
+     ! surfaces.
+     !-->
+
+    <!--
+     ! An API surface that avoids having to use `public` defined above.
+     !
+     ! This is not actually used in the build, instead `external/icu` and `external/conscrypt` use `public` which is
+     ! defined above and is identical to this one.
+     !
+     ! This exists solely to separate this hierarchy from the one above. That will allow Metalava to automatically
+     ! compute the surfaces in each hierarchy and treat them as a single unit.
+     !-->
+    <api-surface name="core-platform-public">
+      <selection-criteria unannotated="show">
+        <annotation-rule pattern="android.annotation.Hide" effect="hide"/>
+
+        <!--
+         ! Hide SystemApi and TestApi as they are separate API surfaces.
+         !-->
+        <annotation-rule pattern="android.annotation.SystemApi" effect="hide"/>
+        <annotation-rule pattern="android.annotation.TestApi" effect="hide"/>
+      </selection-criteria>
+    </api-surface>
+
+    <!-- Stable API surface provided by external/icu. -->
+    <api-surface name="core-platform" extends="core-platform-public">
+      <selection-criteria>
+        <annotation-rule pattern="libcore.api.CorePlatformApi(status=libcore.api.CorePlatformApi.Status.STABLE)" recursive="false"/>
+      </selection-criteria>
+    </api-surface>
+
+    <!-- Legacy API surface provided by external/icu. -->
+    <api-surface name="core-platform-legacy" extends="core-platform-public">
+      <selection-criteria>
+        <annotation-rule pattern="libcore.api.CorePlatformApi" recursive="false"/>
+      </selection-criteria>
+    </api-surface>
+
+    <!-- Stable API surface provided by external/conscrypt. -->
+    <api-surface name="core-platform-plus-public" extends="core-platform-public" contents="standalone">
+      <selection-criteria>
+        <annotation-rule pattern="libcore.api.CorePlatformApi(status=libcore.api.CorePlatformApi.Status.STABLE)" recursive="false"/>
+      </selection-criteria>
+    </api-surface>
+
+    <!--
+     ! An API surface that avoids having to use `public` defined above.
+     !
+     ! This is not actually used in the build. It is here to ensure that the public API is included in the intra core
+     ! stubs.
+     !
+     ! This exists solely to separate this hierarchy from the one above. That will allow Metalava to automatically
+     ! compute the surfaces in each hierarchy and treat them as a single unit.
+     !-->
+    <api-surface name="intra-core-public">
+      <selection-criteria unannotated="show">
+        <annotation-rule pattern="android.annotation.Hide" effect="hide"/>
+
+        <!--
+         ! Hide SystemApi and CorePlatformApi as they are separate API surfaces.
+         !-->
+        <annotation-rule pattern="android.annotation.SystemApi" effect="hide"/>
+        <annotation-rule pattern="libcore.api.CorePlatformApi" effect="hide"/>
+      </selection-criteria>
+    </api-surface>
+
+    <!--
+     ! The `intra-core` API surface extends public and provides the necessary APIs to bootstrap the build and resolve
+     ! dependency cycles between the libcore, external/conscrypt and external/icu modules.
+     !-->
+    <api-surface name="intra-core" extends="intra-core-public">
+      <selection-criteria>
+        <annotation-rule pattern="libcore.api.IntraCoreApi" recursive="false"/>
+      </selection-criteria>
+    </api-surface>
+
+    <doc-only>
+      <annotation-rule pattern="android.annotation.DocOnly"/>
+    </doc-only>
+
+    <removed>
+      <annotation-rule pattern="android.annotation.RemovedFromApi"/>
+    </removed>
+
   </api-surfaces>
 </config>

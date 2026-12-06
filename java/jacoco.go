@@ -32,23 +32,22 @@ import (
 //go:generate go run ../../blueprint/gobtools/codegen
 
 func init() {
-	android.InitRegistrationContext.RegisterParallelSingletonType("device_tests_jacoco_zip", deviceTestsJacocoZipSingletonFactory)
+	android.InitRegistrationContext.RegisterParallelSingletonType("device_tests_jacoco_zip", deviceTestsJacocoZipSingletonFactory).AddToolDeps("soong_zip")
 }
 
 var (
 	jacoco = pctx.AndroidStaticRule("jacoco", blueprint.RuleParams{
-		Command: `rm -rf $tmpDir && mkdir -p $tmpDir && ` +
-			`${config.Zip2ZipCmd} -i $in -o $strippedJar $stripSpec && ` +
-			`${config.JavaCmd} ${config.JavaVmFlags} -jar ${config.JacocoCLIJar} ` +
-			`  instrument --quiet --dest $tmpDir $strippedJar && ` +
-			`${config.MergeZipsCmd} --ignore-duplicates -j $out $tmpJar $in`,
+		Command2: blueprint.NewCommand(
+			android.Rm, ` -rf $tmpDir && `,
+			android.Mkdir, ` -p $tmpDir && `,
+			android.Zip2zip, ` -i $in -o $strippedJar $stripSpec && `,
+			config.JavaCmdTool, ` ${config.JavaVmFlags} -jar ${config.JacocoCLIJar} `,
+			`  instrument --quiet --dest $tmpDir $strippedJar && `,
+			android.MergeZips, ` --ignore-duplicates -j $out $tmpJar $in`,
+		),
 		CommandDeps: []string{
-			"${config.Zip2ZipCmd}",
-			"${config.JavaCmd}",
 			"${config.JacocoCLIJar}",
-			"${config.MergeZipsCmd}",
 		},
-		SandboxDisabled: true,
 	},
 		"strippedJar", "stripSpec", "tmpDir", "tmpJar")
 )
@@ -194,7 +193,7 @@ type BuildJacocoZipContext interface {
 }
 
 func BuildJacocoZip(ctx BuildJacocoZipContext, modules []android.ModuleProxy, outputFile android.WritablePath) {
-	jacocoZipBuilder := android.NewRuleBuilder(pctx, ctx).SandboxDisabled()
+	jacocoZipBuilder := android.NewRuleBuilder(pctx, ctx)
 	jacocoZipCmd := jacocoZipBuilder.Command().BuiltTool("soong_zip").
 		FlagWithOutput("-o ", outputFile).
 		Flag("-L 0")

@@ -180,7 +180,7 @@ func (pkm *prebuiltKernelModules) KernelVersion() string {
 }
 
 func (pkm *prebuiltKernelModules) DepsMutator(ctx android.BottomUpMutatorContext) {
-	ctx.AddHostToolDependencies("kernel_modules_builder", "zipsync", "soong_zip", "merge_zips", "depmod")
+	ctx.AddHostToolDependencies("kernel_modules_builder", "zipsync", "soong_zip", "merge_zips", "depmod", "sbox")
 }
 
 func (pkm *prebuiltKernelModules) GenerateAndroidBuildActions(ctx android.ModuleContext) {
@@ -215,13 +215,15 @@ func (pkm *prebuiltKernelModules) GenerateAndroidBuildActions(ctx android.Module
 	tempDir := sboxDir.Join(ctx, "temp")
 
 	builder := android.NewRuleBuilder(pctx, ctx).
-		SandboxDisabled().
 		Sbox(sboxDir, sboxManifest)
 
 	llvmStrip := config.ClangPath(ctx, "bin/llvm-strip")
 	// llvm-strip is a symlink to llvm-objcopy
 	llvmObjcopy := config.ClangPath(ctx, "bin/llvm-objcopy")
-	llvmLib := config.ClangPath(ctx, "lib/x86_64-unknown-linux-gnu/libc++.so")
+	var llvmDeps android.Paths
+	if ctx.Config().PrebuiltOSIsMusl() {
+		llvmDeps = android.Paths{config.ClangPath(ctx, "lib/libc_musl.so")}
+	}
 
 	cmd := builder.Command()
 
@@ -233,7 +235,7 @@ func (pkm *prebuiltKernelModules) GenerateAndroidBuildActions(ctx android.Module
 		Flag("--zipsync").BuiltTool("zipsync").
 		Flag("--merge_zips").BuiltTool("merge_zips").
 		Flag("--depmod").BuiltTool("depmod").
-		Flag("--llvm-strip").Input(llvmStrip).Implicit(llvmLib).Implicit(llvmObjcopy).
+		Flag("--llvm-strip").Input(llvmStrip).Implicit(llvmObjcopy).Implicits(llvmDeps).
 		// depmod needs libc++
 		// TODO: Get this from the depmod dep automatically
 		ImplicitTool(ctx.Config().HostCcSharedLibPath(ctx, "libc++")).
@@ -242,6 +244,7 @@ func (pkm *prebuiltKernelModules) GenerateAndroidBuildActions(ctx android.Module
 		Text(tempDir.String()).
 		Output(loadFile).
 		Output(installsZip).
+		ImplicitBuiltTool("cp").
 		Implicits(deps)
 	builder.Build("zip_modules", "zip kernel modules")
 
@@ -253,6 +256,8 @@ func (pkm *prebuiltKernelModules) GenerateAndroidBuildActions(ctx android.Module
 		installDir = android.PathForModuleInPartitionInstall(ctx, "vendor_ramdisk", "lib", "modules")
 	} else if pkm.InstallInVendorKernelRamdisk() {
 		installDir = android.PathForModuleInPartitionInstall(ctx, "vendor_kernel_ramdisk", "lib", "modules")
+	} else if pkm.InstallInOtaRecoveryDlkm() {
+		installDir = android.PathForModuleInPartitionInstall(ctx, "ota_recovery_dlkm", "lib", "modules")
 	}
 
 	if pkm.KernelVersion() != "" {
@@ -269,7 +274,25 @@ func (pkm *prebuiltKernelModules) GenerateAndroidBuildActions(ctx android.Module
 	installPath := ctx.InstallFileWithExtraFilesZip(installDir, "modules.load", loadFile, installsZip)
 	dests = append(dests, installPath.String())
 
+	// For recovery environments, ensure both modules.load and modules.load.recovery exist physically.
+	if pkm.InstallInOtaRecoveryDlkm() {
+		installPathRecovery := ctx.InstallFile(installDir, "modules.load.recovery", loadFile)
+		dests = append(dests, installPathRecovery.String())
+	}
+
 	ctx.SetOutputFiles(android.Paths{installsZip}, ".modules.zip")
+	ctx.SetOutputFiles(android.Paths{loadFile}, "")
+
+	var moduleSrcs android.Paths
+	moduleSrcs = append(moduleSrcs, android.PathsForModuleSrc(ctx, pkm.properties.Srcs.GetOrDefault(ctx, nil))...)
+	moduleSrcs = append(moduleSrcs, android.PathsForModuleSrc(ctx, pkm.properties.Srcs_16k)...)
+	if proptools.String(pkm.properties.Zip.Src) != "" {
+		moduleSrcs = append(moduleSrcs, android.PathForModuleSrc(ctx, *pkm.properties.Zip.Src))
+	}
+
+	android.SetProvider(ctx, android.PrebuiltSourceInfoProvider, android.PrebuiltSourceInfo{
+		Srcs: moduleSrcs,
+	})
 
 	// TODO(b/466436522): we no longer include the files in the zip file here.
 	android.SetProvider(ctx, android.PrebuiltKernelModulesComplianceMetadataProvider,
@@ -282,7 +305,9 @@ func (pkm *prebuiltKernelModules) GenerateAndroidBuildActions(ctx android.Module
 // Return a string representation of the dlkm partition this module is installed on,
 // for the kernel_modules_builder tool.
 func partition(ctx android.ModuleContext) string {
-	if ctx.InstallInSystemDlkm() {
+	if ctx.InstallInOtaRecoveryDlkm() {
+		return "ota_recovery_dlkm"
+	} else if ctx.InstallInSystemDlkm() {
 		return "system_dlkm"
 	} else if ctx.InstallInVendorDlkm() {
 		return "vendor_dlkm"

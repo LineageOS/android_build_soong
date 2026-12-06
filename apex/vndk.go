@@ -54,27 +54,7 @@ type apexVndkProperties struct {
 }
 
 func apexVndkDepsMutator(mctx android.BottomUpMutatorContext) {
-	if m, ok := mctx.Module().(*cc.Module); ok && cc.IsForVndkApex(mctx, m) {
-		vndkVersion := m.VndkVersion()
-
-		if vndkVersion == "" {
-			return
-		}
-		vndkVersion = "v" + vndkVersion
-
-		vndkApexName := "com.android.vndk." + vndkVersion
-
-		if mctx.OtherModuleExists(vndkApexName) {
-			// Reverse dependencies must exactly specify the variant they want, starting from the
-			// current module's variant. But unlike cc modules, the vndk apex doesn't have
-			// arch/image/link variations, so we explicitly remove them here.
-			mctx.AddReverseVariationDependency([]blueprint.Variation{
-				{Mutator: "arch", Variation: "common"},
-				{Mutator: "image", Variation: ""},
-				{Mutator: "link", Variation: ""},
-			}, sharedLibTag, vndkApexName)
-		}
-	} else if a, ok := mctx.Module().(*apexBundle); ok && a.vndkApex {
+	if a, ok := mctx.Module().(*apexBundle); ok && a.vndkApex {
 		if a.IsNativeBridgeSupported() {
 			mctx.PropertyErrorf("native_bridge_supported", "%q doesn't support native bridge binary.", mctx.ModuleType())
 		}
@@ -98,6 +78,24 @@ func apexVndkDepsMutator(mctx android.BottomUpMutatorContext) {
 					prebuiltTag,
 					cc.VndkLibrariesTxtModules(vndkVersion, mctx)...,
 				)
+
+				for _, target := range targets {
+					libVariations := append(target.Variations(),
+						blueprint.Variation{Mutator: "image", Variation: cc.VendorVariationPrefix + vndkVersion},
+						blueprint.Variation{Mutator: "link", Variation: "shared"},
+					)
+					mctx.AddFarVariationDependenciesIgnoringNamespacesIf(
+						libVariations,
+						[]string{"vndk_prebuilt_shared"},
+						sharedLibTag,
+						func(from blueprint.Module, to blueprint.Module) bool {
+							if m, ok := to.(*cc.Module); ok {
+								return m.VndkVersion() == vndkVersion && cc.IsForVndkApex(mctx, m)
+							}
+							return false
+						},
+					)
+				}
 			}
 		}
 	}

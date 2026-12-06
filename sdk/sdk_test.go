@@ -347,6 +347,7 @@ func TestSnapshot_EnvConfiguration(t *testing.T) {
 	preparer := android.GroupFixturePreparers(
 		prepareForSdkTestWithJava,
 		android.FixtureWithRootAndroidBp(bp),
+		android.PrepareForTestWithHostTools("basename", "dirname"),
 	)
 
 	checkZipFile := func(t *testing.T, result *android.TestResult, expected string) {

@@ -4,14 +4,16 @@ package {
 
 bootstrap_go_package {
     name: "soong-test_suites",
-    pkgPath: "android/soong/test_suites",
+    pkgPath: "android/soong/testsuites",
     deps: [
         "blueprint",
         "blueprint-gobtools",
+        "blueprint-pathtools",
         "blueprint-proptools",
         "soong",
         "soong-android",
         "soong-java",
+        "soong-java-config",
         "soong-phony",
     ],
     srcs: [

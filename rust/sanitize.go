@@ -23,6 +23,7 @@ import (
 
 	"android/soong/android"
 	"android/soong/cc"
+	cc_config "android/soong/cc/config"
 	"android/soong/rust/config"
 )
 
@@ -145,7 +146,8 @@ func (sanitize *sanitize) begin(ctx BaseModuleContext) {
 		}
 	}
 
-	if len(globalSanitizers) > 0 {
+	hasGlobalSanitizers := len(globalSanitizers) > 0
+	if hasGlobalSanitizers {
 		var found bool
 
 		// Global Sanitizers
@@ -177,6 +179,21 @@ func (sanitize *sanitize) begin(ctx BaseModuleContext) {
 		if found, _ = android.RemoveFromList("memtag_heap", globalSanitizersDiag); found &&
 			s.Diag.Memtag_heap == nil && Bool(s.Memtag_heap) {
 			s.Diag.Memtag_heap = proptools.BoolPtr(true)
+		}
+	}
+
+	if Bool(s.Fuzzer) && !hasGlobalSanitizers {
+		// Fuzzer is generally useless if not accompanied by
+		// memory-safety checking, and asan is a safe default. Enable
+		// asan for fuzzer unless (1) asan is explicitly disabled or
+		// (2) hwasan, MTE, is explicitly enabled, or (3) code coverage
+		// is enabled. (2) and (3) are scenarios where we don't want a
+		// fallback sanitizer.
+		asanDisabled := s.Address != nil && !Bool(s.Address)
+		otherSanEnabled := Bool(s.Hwaddress) || Bool(s.Memtag_heap)
+		miscEnabledCase := ctx.DeviceConfig().ClangCoverageEnabled()
+		if !asanDisabled && !otherSanEnabled && !miscEnabledCase {
+			s.Address = proptools.BoolPtr(true)
 		}
 	}
 
@@ -263,36 +280,39 @@ func rustSanitizerRuntimeMutator(mctx android.BottomUpMutatorContext) {
 		if mod.sanitize.Properties.ForceDisable {
 			return
 		}
+		addSharedDeps := func(dep string) {
+			depTag := cc.SharedDepTag()
+			variations := append(mctx.Target().Variations(),
+				blueprint.Variation{Mutator: "link", Variation: "shared"})
+			if mod.Device() {
+				variations = append(variations, mod.ImageVariation())
+			}
+			cc.AddSharedLibDependenciesWithVersions(mctx, mod, variations, depTag, dep, "", true)
+		}
+
+		addStaticDeps := func(dep string, wholeStatic bool) {
+			depTag := cc.StaticDepTag(wholeStatic)
+			variations := append(mctx.Target().Variations(),
+				blueprint.Variation{Mutator: "link", Variation: "static"})
+			if mod.Device() {
+				variations = append(variations, mod.ImageVariation())
+			}
+			mctx.AddFarVariationDependencies(variations, depTag, dep)
+		}
 
 		if Bool(mod.sanitize.Properties.Sanitize.Memtag_heap) && mod.Binary() {
 			noteDep := "note_memtag_heap_async"
 			if Bool(mod.sanitize.Properties.Sanitize.Diag.Memtag_heap) {
 				noteDep = "note_memtag_heap_sync"
 			}
-			depTag := cc.StaticDepTag(true)
-			variations := append(mctx.Target().Variations(),
-				blueprint.Variation{Mutator: "link", Variation: "static"})
-			if mod.Device() {
-				variations = append(variations, mod.ImageVariation())
-			}
-			mctx.AddFarVariationDependencies(variations, depTag, noteDep)
+			addStaticDeps(noteDep, true)
 		}
-
-		variations := mctx.Target().Variations()
-		var depTag blueprint.DependencyTag
-		var deps []string
 
 		if mod.IsSanitizerEnabled(cc.Asan) {
 			if mod.Host() {
-				variations = append(variations,
-					blueprint.Variation{Mutator: "link", Variation: "static"})
-				depTag = cc.StaticDepTag(false)
-				deps = []string{config.LibclangRuntimeLibrary(mod.toolchain(mctx), "asan.static")}
+				addStaticDeps(config.LibclangRuntimeLibrary(mod.toolchain(mctx), "asan.static"), false)
 			} else {
-				variations = append(variations,
-					blueprint.Variation{Mutator: "link", Variation: "shared"})
-				depTag = cc.SharedDepTag()
-				deps = []string{config.LibclangRuntimeLibrary(mod.toolchain(mctx), "asan")}
+				addSharedDeps(config.LibclangRuntimeLibrary(mod.toolchain(mctx), "asan"))
 			}
 		} else if mod.IsSanitizerEnabled(cc.Hwasan) {
 			// TODO(b/204776996): HWASan for static Rust binaries isn't supported yet.
@@ -304,14 +324,11 @@ func rustSanitizerRuntimeMutator(mctx android.BottomUpMutatorContext) {
 
 			// Always link against the shared library -- static binaries will pull in the static
 			// library during final link if necessary
-			variations = append(variations,
-				blueprint.Variation{Mutator: "link", Variation: "shared"})
-			depTag = cc.SharedDepTag()
-			deps = []string{config.LibclangRuntimeLibrary(mod.toolchain(mctx), "hwasan")}
-		}
-
-		if len(deps) > 0 {
-			mctx.AddFarVariationDependencies(variations, depTag, deps...)
+			addSharedDeps(config.LibclangRuntimeLibrary(mod.toolchain(mctx), "hwasan"))
+		} else if mod.IsSanitizerEnabled(cc.Fuzzer) {
+			if !mod.Host() {
+				addSharedDeps(cc_config.UndefinedBehaviorSanitizerRuntimeLibrary())
+			}
 		}
 	}
 }
@@ -475,6 +492,13 @@ func IsSanitizableDependencyTag(tag blueprint.DependencyTag) bool {
 	default:
 		return cc.IsSanitizableDependencyTag(tag)
 	}
+}
+
+func (mod *Module) IsSanitizerProductionSafe() bool {
+	return mod.sanitize == nil ||
+		(!mod.IsSanitizerEnabled(cc.Asan) &&
+			!mod.IsSanitizerEnabled(cc.Hwasan) &&
+			!mod.IsSanitizerEnabled(cc.Fuzzer))
 }
 
 func (m *Module) SanitizableDepTagChecker() cc.SantizableDependencyTagChecker {

@@ -16,17 +16,14 @@ package rust
 
 import (
 	"path/filepath"
-	"runtime"
 	"slices"
 	"strings"
 
 	"github.com/google/blueprint"
-	"github.com/google/blueprint/depset"
 
 	"android/soong/android"
 	"android/soong/cc"
 	cc_config "android/soong/cc/config"
-	"android/soong/remoteexec"
 	"android/soong/rust/config"
 )
 
@@ -34,38 +31,22 @@ var (
 	_            = pctx.SourcePathVariable("rustcCmd", "${config.RustBin}/rustc")
 	rustcWrapper = pctx.HostTool("rustc_wrapper")
 
-	rustc, rustcRbe = pctx.RemoteStaticRules("rustc",
+	rustc = pctx.AndroidStaticRule("rustc",
 		blueprint.RuleParams{
-			Command: "$relPwd $reTemplate ${SoongEnvCmd} -i --allow PWD --allow TMPDIR $envVars ${RustcWrapper} ${rustcCmd} " +
+			Command: "$relPwd ${SoongEnvCmd} -i --allow PWD --allow TMPDIR $envVars ${RustcWrapper} ${rustcCmd} " +
 				"-C linker=${RustcLinkerCmd} -C link-args=\"--android-clang-bin=${config.ClangCmd} ${linkerScriptFlags}\" " +
 				"-C link-args=@${out}.clang.rsp " +
 				"--emit ${emitType} -o $out --emit dep-info=$out.d.raw $in ${libFlags} $rustcFlags" +
 				" && ${DepfileVerifier} --check-suffix-only $out.d ${soongSrcsFile}",
-			CommandDeps:    []string{"$rustcCmd", "${RustcLinkerCmd}", "${config.ClangCmd}", "${DepfileVerifier}", "${RustcWrapper}", "${SoongEnvCmd}"},
+			CommandDeps:    []string{"$rustcCmd", "${RustcLinkerCmd}", "${config.ClangCmd}", "${config.LlvmDlltool}", "${config.LlvmAr}", "${DepfileVerifier}", "${RustcWrapper}", "${SoongEnvCmd}"},
 			Rspfile:        "${out}.clang.rsp",
 			RspfileContent: "${crtBegin} ${earlyLinkFlags} ${linkFlags} ${crtEnd}",
-		}, &remoteexec.REParams{
-			// Until there's a "rust" tool, use clang. This interprets "-L" flags
-			// to help identify potential build dependencies.
-			Labels:               map[string]string{"type": "link", "tool": "clang"},
-			Inputs:               []string{"${out}.clang.rsp"},
-			RSPFiles:             []string{"$rbeRspFile"},
-			OutputFiles:          []string{"${out}.d", "${out}.d.raw", "${out}"},
-			ExecStrategy:         "${config.RERustExecStrategy}",
-			EnvironmentVariables: []string{"PWD"},
-			ToolchainInputs: []string{
-				"${rustcCmd}",
-				"${RustcLinkerCmd}",
-				"${config.ClangCmd}",
-				"${config.LlvmDlltool}",
-				"${DepfileVerifier}",
-				"${RustcWrapper}",
-				"${SoongEnvCmd}",
-			},
-			Platform: map[string]string{remoteexec.PoolKey: "${config.RERustPool}"},
+			Remote:         blueprint.RemoteEnabled,
+			// Some rust actions were OOM'ing on the standard builders, use java16 for the increased memory
+			// moreso than the cores. However on eng builds with codegen-units=16 the cores also help.
+			RemotePlatform: blueprint.RemotePlatformJava16,
 		},
-		[]string{"rustcFlags", "linkerScriptFlags", "earlyLinkFlags", "linkFlags", "libFlags", "crtBegin", "crtEnd", "emitType", "envVars", "soongSrcsFile"},
-		[]string{"rbeRspFile"})
+		"rustcFlags", "linkerScriptFlags", "earlyLinkFlags", "linkFlags", "libFlags", "crtBegin", "crtEnd", "emitType", "envVars", "soongSrcsFile")
 
 	_       = pctx.SourcePathVariable("rustdocCmd", "${config.RustBin}/rustdoc")
 	rustdoc = pctx.AndroidStaticRule("rustdoc",
@@ -89,14 +70,16 @@ var (
 					"$rustcFlags $clippyFlags ", extraFlags, " && ",
 					android.DepfileVerifier, " --check-suffix-only $out.d ${soongSrcsFile}"),
 				CommandDeps: []string{"$clippyCmd"},
+				Remote:      blueprint.RemoteEnabled,
 			},
 			"rustcFlags", "libFlags", "clippyFlags", "envVars", "soongSrcsFile")
 	}
 	clippyDriver = generateClippyRule("clippy", "")
 
 	// Same as clippyDriver, but outputting any errors or warnings in a JSON schema to a
-	// $out.error file. This file will then be parsed by rust_check.py to provide clippy-driver
-	// errors and warnings to rust-analyzer.
+	// $out.error file. This file will then be parsed by grab_clippy.py to provide clippy-driver
+	// errors and warnings to rust-analyzer. grab_clippy.py is added by users to their IDE configs,
+	// as advised by go/android-rust-ide
 	clippyJsonDriver = generateClippyRule("clippyJson", "--error-format=json 2> $out.error")
 
 	cp = pctx.AndroidStaticRule("cp",
@@ -110,8 +93,9 @@ var (
 )
 
 type buildOutput struct {
-	outputFile android.Path
-	kytheFile  android.Path
+	outputFile    android.Path
+	kytheFile     android.Path
+	sAbiDumpFiles android.Paths
 }
 
 func init() {
@@ -133,6 +117,7 @@ type transformProperties struct {
 	inRecovery              bool
 	inRamdisk               bool
 	inVendorRamdisk         bool
+	inOtaRecoveryRamdisk    bool
 	cargoOutDir             android.OptionalPath
 	synthetic               bool
 	crateType               string
@@ -144,14 +129,15 @@ type transformProperties struct {
 func getTransformProperties(ctx ModuleContext, crateType string) transformProperties {
 	module := ctx.RustModule()
 	return transformProperties{
-		crateName:       module.CrateName(),
-		is64Bit:         ctx.toolchain().Is64Bit(),
-		targetTriple:    ctx.toolchain().RustTriple(),
-		bootstrap:       module.Bootstrap(),
-		inRecovery:      module.InRecovery(),
-		inRamdisk:       module.InRamdisk(),
-		inVendorRamdisk: module.InVendorRamdisk(),
-		cargoOutDir:     module.compiler.cargoOutDir(ctx),
+		crateName:            module.CrateName(),
+		is64Bit:              ctx.toolchain().Is64Bit(),
+		targetTriple:         ctx.toolchain().RustTriple(),
+		bootstrap:            module.Bootstrap(),
+		inRecovery:           module.InRecovery(),
+		inRamdisk:            module.InRamdisk(),
+		inVendorRamdisk:      module.InVendorRamdisk(),
+		inOtaRecoveryRamdisk: module.InOtaRecoveryRamdisk(),
+		cargoOutDir:          module.compiler.cargoOutDir(ctx),
 
 		// crateType indicates what type of crate to build
 		crateType: crateType,
@@ -167,9 +153,6 @@ func getTransformProperties(ctx ModuleContext, crateType string) transformProper
 
 func TransformSrcToBinary(ctx ModuleContext, mainSrc android.Path, deps PathDeps, flags Flags,
 	outputFile, checkJsonFile android.WritablePath) buildOutput {
-	if ctx.RustModule().compiler.Thinlto() {
-		flags.GlobalRustFlags = flags.GlobalRustFlags.AppendNoDeps("-C lto=thin")
-	}
 
 	return transformSrctoCrate(ctx, mainSrc, deps, flags, outputFile, checkJsonFile, getTransformProperties(ctx, "bin"))
 }
@@ -184,6 +167,31 @@ func TransformSrcToObject(ctx ModuleContext, mainSrc android.Path, deps PathDeps
 func TransformSrctoRlib(ctx ModuleContext, mainSrc android.Path, deps PathDeps, flags Flags,
 	outputFile, checkJsonFile android.WritablePath) buildOutput {
 	return transformSrctoCrate(ctx, mainSrc, deps, flags, outputFile, checkJsonFile, getTransformProperties(ctx, "rlib"))
+}
+
+func TransformHeaderToAbiDump(ctx android.ModuleContext,
+	srcFile android.Path, exportedHeaderFlags cc_config.FlagsWithDeps, ccFlags cc.Flags,
+	depGeneratedHeaders, orderOnly android.Paths, outputFile android.WritablePath) {
+
+	var cFlags cc_config.FlagsWithDeps
+	cFlags = cFlags.Append(ccFlags.Global.CommonFlags)
+	cFlags = cFlags.Append(ccFlags.Global.CFlags)
+	cFlags = cFlags.Append(ccFlags.Local.CommonFlags)
+	cFlags = cFlags.Append(ccFlags.Local.CFlags)
+	cFlags = cFlags.Append(ccFlags.SystemIncludeFlags)
+	cFlags = cFlags.AppendNoDeps(ccFlags.NoOverrideFlags...)
+
+	cc.TransformSourceToAbiDump(
+		ctx,
+		srcFile,
+		cFlags,
+		exportedHeaderFlags,
+		"--dump-function-declarations",
+		depGeneratedHeaders,
+		orderOnly,
+		outputFile,
+		android.OptionalPathForPath(nil),
+	)
 }
 
 // TransformRlibstoStaticlib is assumed to be callable from the cc module, and
@@ -245,27 +253,18 @@ func TransformRlibstoStaticlib(ctx android.ModuleContext, mainSrc android.Path, 
 
 func TransformSrctoDylib(ctx ModuleContext, mainSrc android.Path, deps PathDeps, flags Flags,
 	outputFile, checkJsonFile android.WritablePath) buildOutput {
-	if ctx.RustModule().compiler.Thinlto() {
-		flags.GlobalRustFlags = flags.GlobalRustFlags.AppendNoDeps("-C lto=thin")
-	}
 
 	return transformSrctoCrate(ctx, mainSrc, deps, flags, outputFile, checkJsonFile, getTransformProperties(ctx, "dylib"))
 }
 
 func TransformSrctoStatic(ctx ModuleContext, mainSrc android.Path, deps PathDeps, flags Flags,
 	outputFile, checkJsonFile android.WritablePath) buildOutput {
-	if ctx.RustModule().compiler.Thinlto() {
-		flags.GlobalRustFlags = flags.GlobalRustFlags.AppendNoDeps("-C lto=thin")
-	}
 
 	return transformSrctoCrate(ctx, mainSrc, deps, flags, outputFile, checkJsonFile, getTransformProperties(ctx, "staticlib"))
 }
 
 func TransformSrctoShared(ctx ModuleContext, mainSrc android.Path, deps PathDeps, flags Flags,
 	outputFile, checkJsonFile android.WritablePath) buildOutput {
-	if ctx.RustModule().compiler.Thinlto() {
-		flags.GlobalRustFlags = flags.GlobalRustFlags.AppendNoDeps("-C lto=thin")
-	}
 
 	return transformSrctoCrate(ctx, mainSrc, deps, flags, outputFile, checkJsonFile, getTransformProperties(ctx, "cdylib"))
 }
@@ -402,7 +401,7 @@ func transformSrctoCrate(ctx android.ModuleContext, main android.Path, deps Path
 	inputs = append(inputs, main)
 
 	// Collect rustc flags
-	rustcFlags = append(rustcFlags, flags.GlobalRustFlags.Flags)
+	rustcFlags = append(rustcFlags, flags.GlobalRustFlags.Flags...)
 	implicits = append(implicits, flags.GlobalRustFlags.Deps...)
 	rustcFlags = append(rustcFlags, flags.RustFlags...)
 	if t.crateType != "" {
@@ -440,14 +439,14 @@ func transformSrctoCrate(ctx android.ModuleContext, main android.Path, deps Path
 		earlyLinkFlags = "-Wl,--as-needed"
 	}
 
-	linkFlags = append(linkFlags, flags.GlobalLinkFlags.Flags)
+	linkFlags = append(linkFlags, flags.GlobalLinkFlags.Flags...)
 	implicits = append(implicits, flags.GlobalLinkFlags.Deps...)
-	linkFlags = append(linkFlags, flags.LinkFlags.Flags)
+	linkFlags = append(linkFlags, flags.LinkFlags.Flags...)
 	implicits = append(implicits, flags.LinkFlags.Deps...)
 	linkerScriptFlags = append(linkerScriptFlags, flags.LinkerScriptFlags...)
 
 	// Check if this module needs to use the bootstrap linker
-	useBootstrap := t.bootstrap && !t.inRecovery && !t.inRamdisk && !t.inVendorRamdisk
+	useBootstrap := t.bootstrap && !t.inRecovery && !t.inRamdisk && !t.inVendorRamdisk && !t.inOtaRecoveryRamdisk
 	if ctx.Config().GetBuildFlagBool("RELEASE_DEPRECATE_RUNTIME_APEX") {
 		useBootstrap = false
 	}
@@ -554,9 +553,12 @@ func transformSrctoCrate(ctx android.ModuleContext, main android.Path, deps Path
 				Rule:        clippyJsonDriver,
 				Description: "clippy check json " + main.Rel(),
 				Output:      checkJsonFile,
-				Inputs:      inputs,
-				Implicits:   implicits,
-				Args:        args,
+				// Add an implicit output so that this file is downloaded if the action
+				// is run on RBE.
+				ImplicitOutput: checkJsonFile.AddExtension(ctx, "error"),
+				Inputs:         inputs,
+				Implicits:      implicits,
+				Args:           args,
 			})
 			ctx.Phony("rustClippyJson", checkJsonFile)
 			clippyFile := android.PathForModuleOut(ctx, outputFile.Base()+".clippy")
@@ -577,39 +579,8 @@ func transformSrctoCrate(ctx android.ModuleContext, main android.Path, deps Path
 		}
 	}
 
-	rule := rustc
-	args := map[string]string{
-		"rustcFlags":        strings.Join(rustcFlags, " "),
-		"linkerScriptFlags": strings.Join(linkerScriptFlags, " "),
-		"earlyLinkFlags":    earlyLinkFlags,
-		"linkFlags":         strings.Join(linkFlags, " "),
-		"libFlags":          strings.Join(libFlags, " "),
-		"crtBegin":          strings.Join(deps.CrtBegin.Strings(), " "),
-		"crtEnd":            strings.Join(deps.CrtEnd.Strings(), " "),
-		"envVars":           rustStringifyEnvVars(envVars),
-		"emitType":          t.emitType,
-		"soongSrcsFile":     soongDepsFile.String(),
-	}
-
-	// If SrcFiles populating is ever tied to some other property being set
-	// (e.g. crate_root), a check against whether its populated should be added here.
-	if ctx.Config().UseREWrapper() && ctx.Config().IsEnvTrue("RBE_RUST") {
-		rule = rustcRbe
-		rbeInputs := android.Paths{}
-		rbeInputs = append(rbeInputs, implicits...)
-		rbeInputs = append(rbeInputs, depset.New(depset.PREORDER, deps.directApexImplementationDeps, deps.transitiveApexImplementationDeps).ToList()...)
-		rbeInputs = append(rbeInputs, depset.New(depset.PREORDER, deps.directNonApexImplementationDeps, deps.transitiveNonApexImplementationDeps).ToList()...)
-		rbeInputs = android.FirstUniquePaths(rbeInputs)
-		// Produce an rsp file for RBE as the inputs list can easily grow too large.
-		rbeRustRspFile := android.PathForModuleOut(ctx, "", outputFile.Base()+".rbe.rsp")
-		android.WriteFileRule(ctx, rbeRustRspFile, strings.Join(rbeInputs.Strings(), "\n"))
-		implicits = append(implicits, rbeRustRspFile)
-
-		args["rbeRspFile"] = rbeRustRspFile.String()
-	}
-
 	ctx.Build(pctx, android.BuildParams{
-		Rule:            rule,
+		Rule:            rustc,
 		Description:     "rustc " + main.Rel(),
 		Output:          outputFile,
 		Inputs:          inputs,
@@ -617,7 +588,18 @@ func transformSrctoCrate(ctx android.ModuleContext, main android.Path, deps Path
 		ImplicitOutputs: implicitOutputs,
 		OrderOnly:       orderOnly,
 		Validations:     validations,
-		Args:            args,
+		Args: map[string]string{
+			"rustcFlags":        strings.Join(rustcFlags, " "),
+			"linkerScriptFlags": strings.Join(linkerScriptFlags, " "),
+			"earlyLinkFlags":    earlyLinkFlags,
+			"linkFlags":         strings.Join(linkFlags, " "),
+			"libFlags":          strings.Join(libFlags, " "),
+			"crtBegin":          strings.Join(deps.CrtBegin.Strings(), " "),
+			"crtEnd":            strings.Join(deps.CrtEnd.Strings(), " "),
+			"envVars":           rustStringifyEnvVars(envVars),
+			"emitType":          t.emitType,
+			"soongSrcsFile":     soongDepsFile.String(),
+		},
 	})
 
 	return output
@@ -629,13 +611,15 @@ func Rustdoc(ctx ModuleContext, main android.Path, deps PathDeps,
 	var implicits android.Paths
 
 	rustdocFlags := slices.Clone(flags.RustdocFlags)
-	rustdocFlags = append(rustdocFlags, flags.GlobalRustFlags.Flags)
+	rustdocFlags = append(rustdocFlags, flags.GlobalRustFlags.Flags...)
 	implicits = append(implicits, flags.GlobalRustFlags.Deps...)
 	rustdocFlags = append(rustdocFlags, "--sysroot=/dev/null")
 
-	// Build an index for all our crates. -Z unstable options is required to use
-	// this flag.
-	rustdocFlags = append(rustdocFlags, "-Z", "unstable-options", "--enable-index-page")
+	// Do not use a shared output dir
+	rustdocFlags = append(rustdocFlags, "-Z", "unstable-options", "--merge=none")
+
+	docPartsDir := android.PathForModuleOut(ctx, "doc.parts")
+	rustdocFlags = append(rustdocFlags, "--parts-out-dir="+docPartsDir.String())
 
 	// Ensure we use any special-case code-paths for Soong.
 	rustdocFlags = append(rustdocFlags, "--cfg", "soong")
@@ -695,16 +679,14 @@ func Rustdoc(ctx ModuleContext, main android.Path, deps PathDeps,
 
 func toolchainImplicitsPhony(ctx android.ModuleContext) android.Path {
 	rustPath := config.RustPath(ctx)
-	clangPath := cc_config.ClangPath(ctx, "").String()
 
-	return ctx.CreateNinjaPhonyOnce("rustToolchainImplicits", []string{
-		filepath.Join(rustPath, "lib/librustc_driver-*.so"),
-		filepath.Join(rustPath, "lib/rustlib/*/lib/**/*"),
-		filepath.Join(rustPath, "lib/libLLVM*"),
-		filepath.Join(rustPath, "lib64/*.so"),
-		filepath.Join(clangPath, "lib/clang/*/include/**/*"),
-		filepath.Join(clangPath, "lib/clang/*/lib", runtime.GOOS, "**/*"),
-		filepath.Join(clangPath, "lib/libxml2.so*"),
-		filepath.Join(clangPath, "bin/**/*"),
+	return ctx.CreateNinjaPhonyOnce(android.CNPOArgs{
+		Name: "rustToolchainImplicits",
+		Globs: []string{
+			filepath.Join(rustPath, "lib/librustc_driver-*.so"),
+			filepath.Join(rustPath, "lib/libLLVM*"),
+			filepath.Join(rustPath, "lib64/*.so"),
+		},
+		Deps: android.Paths{cc.ClangToolchainDepsPhonyForLdRules(ctx)},
 	})
 }

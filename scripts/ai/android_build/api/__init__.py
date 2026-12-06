@@ -13,10 +13,10 @@
 # limitations under the License.
 
 from .env import BuildContext
-from .build import build_targets
+from .build import build_targets, check_build_lock, get_lock_file_path
 from .config import get_build_vars, get_aconfig_flag
 from .ninja import query_ninja_target, depends_on, get_command, NinjaQuery, NinjaTargetNotFoundError
 from .module import get_module_info, ModuleInfo
 from .constants import *
 
-__all__ = ["build_targets", "get_build_vars", "get_aconfig_flag", "query_ninja_target", "depends_on", "get_command", "NinjaQuery", "NinjaTargetNotFoundError", "BuildContext", "get_module_info", "ModuleInfo"]
+__all__ = ["build_targets", "check_build_lock", "get_lock_file_path", "get_build_vars", "get_aconfig_flag", "query_ninja_target", "depends_on", "get_command", "NinjaQuery", "NinjaTargetNotFoundError", "BuildContext", "get_module_info", "ModuleInfo"]

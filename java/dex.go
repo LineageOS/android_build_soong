@@ -22,10 +22,12 @@ import (
 	"strings"
 
 	"github.com/google/blueprint"
+	"github.com/google/blueprint/depset"
 	"github.com/google/blueprint/proptools"
 
 	"android/soong/android"
-	"android/soong/remoteexec"
+	"android/soong/dexpreopt"
+	"android/soong/java/config"
 )
 
 //go:generate go run ../../blueprint/gobtools/codegen
@@ -33,6 +35,8 @@ import (
 func init() {
 	pctx.HostBinToolVariable("symbols_map", "symbols_map")
 }
+
+var symbols_map = pctx.HostTool("symbols_map")
 
 type DexProperties struct {
 	// If set to true, compile dex regardless of installable.  Defaults to false.
@@ -80,14 +84,8 @@ type DexProperties struct {
 		// Whether to continue building even if warnings are emitted.  Defaults to true.
 		Ignore_warnings *bool
 
-		// Whether runtime invisible annotations should be kept by R8. Defaults to false.
-		// This is equivalent to:
-		//   -keepattributes RuntimeInvisibleAnnotations,
-		//                   RuntimeInvisibleParameterAnnotations,
-		//                   RuntimeInvisibleTypeAnnotations
-		// This is only applicable when RELEASE_R8_ONLY_RUNTIME_VISIBLE_ANNOTATIONS is
-		// enabled and will be used to migrate away from keeping runtime invisible
-		// annotations (b/387958004).
+		// Deprecated: Ignored. Runtime-invisible annotations are always stripped.
+		// See b/b/387958004.
 		Keep_runtime_invisible_annotations *bool
 
 		// If true, runs R8 in Proguard compatibility mode, otherwise runs R8 in full mode.
@@ -233,6 +231,9 @@ type dexer struct {
 	// the deps stage (before any R8 dependencies may be added), because it needs
 	// to take the is_stubs_module property into account.
 	optimizeForceDisabled bool
+
+	// Optimization requirements collected from the module and its static dependencies.
+	activeOptimizationRequirements depset.DepSet[OptimizationRequirement]
 }
 
 func (d *dexer) setOptimizeForceDisabled(isStub bool) {
@@ -251,6 +252,10 @@ func (d *dexer) isOptimizeForceDisabled(ctx android.EarlyModuleContext) bool {
 	return proptools.Bool(d.dexProperties.Optimize.Force_disabled_with_source_stubs) && !ctx.Config().BuildFromTextStub()
 }
 
+func (d *dexer) protectApiSurface() bool {
+	return BoolDefault(d.dexProperties.Optimize.Protect_api_surface, false)
+}
+
 func (d *dexer) effectiveOptimizeEnabled(ctx android.ModuleContext) bool {
 	// For eng builds, if Optimize.D8_on_eng is true, then disable optimization.
 	if ctx.Config().Eng() && proptools.Bool(d.dexProperties.Optimize.D8_on_eng) {
@@ -267,7 +272,7 @@ func (d *dexer) resourceShrinkingEnabled(ctx android.ModuleContext) bool {
 	if ctx.Config().Eng() || !d.effectiveOptimizeEnabled(ctx) {
 		return false
 	}
-	shrinkResources := d.dexProperties.Optimize.Shrink_resources.GetOrDefault(ctx, false)
+	shrinkResources := d.dexProperties.Optimize.Shrink_resources.GetOrDefault(ctx, ctx.Config().ReleaseR8ShrinkResourcesByDefault())
 	return d.dexProperties.Optimize.Optimized_shrink_resources.GetOrDefault(ctx, shrinkResources)
 }
 
@@ -313,15 +318,15 @@ var d8IncClean = pctx.AndroidStaticRule("d8Inc-partialcompileclean",
 	}, "outDir", "d8Flags", "d8Deps", "zipFlags", "mergeZipsFlags", "builtOut", "outDepfile",
 )
 
-var d8Inc, d8IncRE = pctx.MultiCommandRemoteStaticRules("d8Inc",
+var d8Inc = pctx.AndroidStaticRule("d8Inc",
 	blueprint.RuleParams{
 		Command: `mkdir -p "$outDir" "$outDir/packages" && ` +
 			`. ${config.UsePartialCompileFile} && ` +
 			`${config.IncrementalDexInputCmd} ` +
 			`--classesJar $in --dexTarget $out --deps $d8Deps --outputDir $outDir --packageOutputDir $outDir/packages && ` +
 			`PATH=${config.JavaToolchain}:$$PATH ` +
-			`$d8Template${config.D8Cmd} ${config.D8Flags} $d8Flags --output $outDir --no-dex-input-jar $in --packages $out.rsp --mod-packages $out.inc.rsp --package-output $outDir/packages && ` +
-			`$zipTemplate${config.SoongZipCmd} $zipFlags -o $outDir/classes.dex.jar -C $outDir -f "$outDir/classes*.dex" && ` +
+			`${config.D8Cmd} ${config.D8Flags} $d8Flags --output $outDir --no-dex-input-jar $in --packages $out.rsp --mod-packages $out.inc.rsp --package-output $outDir/packages && ` +
+			`${config.SoongZipCmd} $zipFlags -o $outDir/classes.dex.jar -C $outDir -f "$outDir/classes*.dex" && ` +
 			`${config.MergeZipsCmd} -D -stripFile "**/*.class" $mergeZipsFlags $out $outDir/classes.dex.jar $in && ` +
 			`if [ -f "$out.input.pc_state.new" ]; then mv "$out.input.pc_state.new" "$out.input.pc_state" && ` +
 			`rm -rf $out.input.pc_state.new; fi && ` +
@@ -338,22 +343,7 @@ var d8Inc, d8IncRE = pctx.MultiCommandRemoteStaticRules("d8Inc",
 			"${config.UsePartialCompileFile}",
 		},
 		SandboxDisabled: true,
-	}, map[string]*remoteexec.REParams{
-		"$d8Template": &remoteexec.REParams{
-			Labels:          map[string]string{"type": "compile", "compiler": "d8"},
-			Inputs:          []string{"${config.D8Jar}"},
-			ExecStrategy:    "${config.RED8ExecStrategy}",
-			ToolchainInputs: []string{"${config.JavaCmd}"},
-			Platform:        map[string]string{remoteexec.PoolKey: "${config.REJavaPool}"},
-		},
-		"$zipTemplate": &remoteexec.REParams{
-			Labels:       map[string]string{"type": "tool", "name": "soong_zip"},
-			Inputs:       []string{"${config.SoongZipCmd}", "$outDir"},
-			OutputFiles:  []string{"$outDir/classes.dex.jar"},
-			ExecStrategy: "${config.RED8ExecStrategy}",
-			Platform:     map[string]string{remoteexec.PoolKey: "${config.REJavaPool}"},
-		},
-	}, []string{"outDir", "d8Flags", "zipFlags", "mergeZipsFlags", "d8Deps"}, nil)
+	}, "outDir", "d8Flags", "zipFlags", "mergeZipsFlags", "d8Deps")
 
 // Include all of the args for d8IncR8, so that we can generate the partialcompileclean target's build using the same list.
 var d8IncR8Clean = pctx.AndroidStaticRule("d8Incr8-partialcompileclean",
@@ -367,83 +357,57 @@ var d8IncR8Clean = pctx.AndroidStaticRule("d8Incr8-partialcompileclean",
 	"outR8ArtProfile", "implicits", "outDepfile",
 )
 
-var d8IncR8, d8IncR8RE = pctx.MultiCommandRemoteStaticRules("d8Incr8",
-	blueprint.RuleParams{
-		Command: `mkdir -p "$outDir" "$outDir/packages" && ` +
-			`rm -rf "$outDict" "$outConfig" "${outUsageDir}" "${outDepfile}" && ` +
-			`mkdir -p $$(dirname ${outUsage}) && ` +
-			`. ${config.UsePartialCompileFile} && ` +
-			`if [ -n "$${SOONG_USE_PARTIAL_COMPILE}" ]; then ` +
-			` for f in "${outConfig}" "${outDict}" "${outUsage}" "${resourcesOutput}"; do ` +
-			`   test -n "$${f}" && test ! -f "$${f}" && mkdir -p "$$(dirname "$${f}")" && touch "$${f}" || true; ` +
-			` done && ` +
-			` ${config.IncrementalDexInputCmd} --classesJar $in --dexTarget $out --deps $d8Deps --outputDir $outDir --packageOutputDir $outDir/packages && ` +
-			` $d8Template${config.D8Cmd} ${config.D8Flags} $d8Flags --output $outDir --no-dex-input-jar $in --packages $out.rsp --mod-packages $out.inc.rsp --package-output $outDir/packages && ` +
-			// outDepfile is expected as an output file but we don't use r8 in this branch
-			` touch ${outDepfile}; ` +
-			`else ` +
-			` rm -rf "$outDir" && mkdir -p "$outDir" && ` +
-			` $r8Template${config.R8Cmd} ${config.R8Flags} $r8Flags -injars $in --output $outDir ` +
-			` --no-data-resources ` +
-			` -printmapping ${outDict} ` +
-			` -printconfiguration ${outConfig} ` +
-			` -printusage ${outUsage} ` +
-			// Reclient seems to have a bug where you can't have a depfile be an outputfile, work
-			// around it by outputting to the output file and copying to the depfile location.
-			` --deps-file ${outDepfile} && ` +
-			` cp ${outDepfile} ${out}.d && ` +
-			` touch "${outDict}" "${outConfig}" "${outUsage}"; ` +
-			`fi && ` +
-			`${config.SoongZipCmd} -o ${outUsageZip} -C ${outUsageDir} -f ${outUsage} && ` +
-			`rm -rf ${outUsageDir} && ` +
-			`$zipTemplate${config.SoongZipCmd} $zipFlags -o $outDir/classes.dex.jar -C $outDir -f "$outDir/classes*.dex" && ` +
-			`${config.MergeZipsCmd} -D -stripFile "**/*.class" $mergeZipsFlags $out $outDir/classes.dex.jar $in && ` +
-			`if [ -f "$out.input.pc_state.new" ]; then mv "$out.input.pc_state.new" "$out.input.pc_state" && ` +
-			`rm -rf $out.input.pc_state.new; fi && ` +
-			`if [ -f "$out.deps.pc_state.new" ]; then mv "$out.deps.pc_state.new" "$out.deps.pc_state" && ` +
-			`rm -rf $out.deps.pc_state.new; fi && ` +
-			`rm -f "$outDir"/classes*.dex "$outDir/classes.dex.jar" `,
-		CommandDeps: []string{
-			"${config.IncrementalDexInputCmd}",
-			"${config.D8Cmd}",
-			"${config.R8Cmd}",
-			"${config.SoongZipCmd}",
-			"${config.MergeZipsCmd}",
-			"${config.UsePartialCompileFile}",
-		},
-		SandboxDisabled: true,
-	}, map[string]*remoteexec.REParams{
-		"$d8Template": &remoteexec.REParams{
-			Labels:          map[string]string{"type": "compile", "compiler": "d8"},
-			Inputs:          []string{"${config.D8Jar}"},
-			ExecStrategy:    "${config.RED8ExecStrategy}",
-			ToolchainInputs: []string{"${config.JavaCmd}"},
-			Platform:        map[string]string{remoteexec.PoolKey: "${config.REJavaPool}"},
-		},
-		"$r8Template": &remoteexec.REParams{
-			Labels:          map[string]string{"type": "compile", "compiler": "r8"},
-			Inputs:          []string{"$implicits", "${config.R8Jar}"},
-			OutputFiles:     []string{"${outUsage}", "${outConfig}", "${outDict}", "${resourcesOutput}", "${outR8ArtProfile}"},
-			ExecStrategy:    "${config.RER8ExecStrategy}",
-			ToolchainInputs: []string{"${config.JavaCmd}"},
-			Platform:        map[string]string{remoteexec.PoolKey: "${config.REJavaPool}"},
-		},
-		"$zipTemplate": &remoteexec.REParams{
-			Labels:       map[string]string{"type": "tool", "name": "soong_zip"},
-			Inputs:       []string{"${config.SoongZipCmd}", "$outDir"},
-			OutputFiles:  []string{"$outDir/classes.dex.jar"},
-			ExecStrategy: "${config.RED8ExecStrategy}",
-			Platform:     map[string]string{remoteexec.PoolKey: "${config.REJavaPool}"},
-		},
-	}, []string{"outDir", "outDict", "outConfig", "outUsage", "outUsageZip", "outUsageDir",
-		"outDepfile", "d8Flags", "d8Deps", "r8Flags", "zipFlags", "mergeZipsFlags",
-		"resourcesOutput", "outR8ArtProfile"}, []string{"implicits"})
+var d8IncR8 = pctx.AndroidStaticRule("d8Incr8", blueprint.RuleParams{
+	Command: `mkdir -p "$outDir" "$outDir/packages" && ` +
+		`rm -rf "$outDict" "$outConfig" "${outUsageDir}" "${outDepfile}" && ` +
+		`mkdir -p $$(dirname ${outUsage}) && ` +
+		`. ${config.UsePartialCompileFile} && ` +
+		`if [ -n "$${SOONG_USE_PARTIAL_COMPILE}" ]; then ` +
+		` for f in "${outConfig}" "${outDict}" "${outUsage}" "${resourcesOutput}"; do ` +
+		`   test -n "$${f}" && test ! -f "$${f}" && mkdir -p "$$(dirname "$${f}")" && touch "$${f}" || true; ` +
+		` done && ` +
+		` ${config.IncrementalDexInputCmd} --classesJar $in --dexTarget $out --deps $d8Deps --outputDir $outDir --packageOutputDir $outDir/packages && ` +
+		` ${config.D8Cmd} ${config.D8Flags} $d8Flags --output $outDir --no-dex-input-jar $in --packages $out.rsp --mod-packages $out.inc.rsp --package-output $outDir/packages && ` +
+		// outDepfile is expected as an output file but we don't use r8 in this branch
+		` touch ${outDepfile}; ` +
+		`else ` +
+		` rm -rf "$outDir" && mkdir -p "$outDir" && ` +
+		` ${config.R8Cmd} ${config.R8Flags} $r8Flags -injars $in --output $outDir ` +
+		` --no-data-resources ` +
+		` -printmapping ${outDict} ` +
+		` -printconfiguration ${outConfig} ` +
+		` -printusage ${outUsage} ` +
+		` --deps-file ${outDepfile} && ` +
+		` touch "${outDict}" "${outConfig}" "${outUsage}"; ` +
+		`fi && ` +
+		`${config.SoongZipCmd} -o ${outUsageZip} -C ${outUsageDir} -f ${outUsage} && ` +
+		`rm -rf ${outUsageDir} && ` +
+		`${config.SoongZipCmd} $zipFlags -o $outDir/classes.dex.jar -C $outDir -f "$outDir/classes*.dex" && ` +
+		`${config.MergeZipsCmd} -D -stripFile "**/*.class" $mergeZipsFlags $out $outDir/classes.dex.jar $in && ` +
+		`if [ -f "$out.input.pc_state.new" ]; then mv "$out.input.pc_state.new" "$out.input.pc_state" && ` +
+		`rm -rf $out.input.pc_state.new; fi && ` +
+		`if [ -f "$out.deps.pc_state.new" ]; then mv "$out.deps.pc_state.new" "$out.deps.pc_state" && ` +
+		`rm -rf $out.deps.pc_state.new; fi && ` +
+		`rm -f "$outDir"/classes*.dex "$outDir/classes.dex.jar" `,
+	CommandDeps: []string{
+		"${config.IncrementalDexInputCmd}",
+		"${config.D8Cmd}",
+		"${config.R8Cmd}",
+		"${config.SoongZipCmd}",
+		"${config.MergeZipsCmd}",
+		"${config.UsePartialCompileFile}",
+	},
+	SandboxDisabled: true,
+}, "outDir", "outDict", "outConfig", "outUsage", "outUsageZip", "outUsageDir",
+	"outDepfile", "d8Flags", "d8Deps", "r8Flags", "zipFlags", "mergeZipsFlags",
+	"resourcesOutput", "outR8ArtProfile")
 
-var d8, d8RE = pctx.MultiCommandRemoteStaticRules("d8",
+var d8 = pctx.AndroidStaticRule("d8",
 	blueprint.RuleParams{
 		Command: `rm -rf "$outDir" && mkdir -p "$outDir" && ` +
-			`$d8Template${config.D8Cmd} ${config.D8Flags} $d8Flags --output $outDir --no-dex-input-jar $in && ` +
-			`$zipTemplate${config.SoongZipCmd} $zipFlags -o $outDir/classes.dex.jar -C $outDir -f "$outDir/classes*.dex" && ` +
+			`PATH=${config.JavaToolchain}:$$PATH ` +
+			`${config.D8Cmd} ${config.D8Flags} $d8Flags --output $outDir --no-dex-input-jar $in && ` +
+			`${config.SoongZipCmd} $zipFlags -o $outDir/classes.dex.jar -C $outDir -f "$outDir/classes*.dex" && ` +
 			`${config.MergeZipsCmd} -D -stripFile "**/*.class" $mergeZipsFlags $out $outDir/classes.dex.jar $in && ` +
 			`rm -f "$outDir"/classes*.dex "$outDir/classes.dex.jar"`,
 		CommandDeps: []string{
@@ -452,23 +416,17 @@ var d8, d8RE = pctx.MultiCommandRemoteStaticRules("d8",
 			"${config.SoongZipCmd}",
 			"${config.MergeZipsCmd}",
 		},
-		SandboxDisabled: true,
-	}, map[string]*remoteexec.REParams{
-		"$d8Template": &remoteexec.REParams{
-			Labels:          map[string]string{"type": "compile", "compiler": "d8"},
-			Inputs:          []string{"${config.D8Jar}"},
-			ExecStrategy:    "${config.RED8ExecStrategy}",
-			ToolchainInputs: []string{"${config.JavaCmd}"},
-			Platform:        map[string]string{remoteexec.PoolKey: "${config.REJavaPool}"},
+		CommandDepsTools: []blueprint.HostTool{
+			android.Rm,
+			android.Mkdir,
+			android.Basename,
+			android.Dirname,
+			android.Expr,
+			config.JavaCmdTool,
 		},
-		"$zipTemplate": &remoteexec.REParams{
-			Labels:       map[string]string{"type": "tool", "name": "soong_zip"},
-			Inputs:       []string{"${config.SoongZipCmd}", "$outDir"},
-			OutputFiles:  []string{"$outDir/classes.dex.jar"},
-			ExecStrategy: "${config.RED8ExecStrategy}",
-			Platform:     map[string]string{remoteexec.PoolKey: "${config.REJavaPool}"},
-		},
-	}, []string{"outDir", "d8Flags", "zipFlags", "mergeZipsFlags"}, nil)
+		Remote:         blueprint.RemoteEnabled,
+		RemotePlatform: blueprint.RemotePlatformJava16,
+	}, "outDir", "d8Flags", "zipFlags", "mergeZipsFlags")
 
 // Include all of the args for d8r8, so that we can generate the partialcompileclean target's build using the same list.
 var d8r8Clean = pctx.AndroidStaticRule("d8r8-partialcompileclean",
@@ -481,132 +439,87 @@ var d8r8Clean = pctx.AndroidStaticRule("d8r8-partialcompileclean",
 	"implicits", "outDepfile",
 )
 
-var d8r8, d8r8RE = pctx.MultiCommandRemoteStaticRules("d8r8",
-	blueprint.RuleParams{
-		Command: `rm -rf "$outDir" && mkdir -p "$outDir" && ` +
-			`rm -f "$outDict" && rm -f "$outConfig" && rm -rf "${outUsageDir}" && ` +
-			`mkdir -p $$(dirname ${outUsage}) && ` +
-			`. ${config.UsePartialCompileFile} && ` +
-			`if [ -n "$${SOONG_USE_PARTIAL_COMPILE}" ]; then ` +
-			` for f in "${outConfig}" "${outDict}" "${outUsage}" "${resourcesOutput}"; do ` +
-			`   test -n "$${f}" && test ! -f "$${f}" && mkdir -p "$$(dirname "$${f}")" && touch "$${f}" || true; ` +
-			` done && ` +
-			` $d8Template${config.D8Cmd} ${config.D8Flags} $d8Flags --output $outDir --no-dex-input-jar $in; ` +
-			`else ` +
-			` $r8Template${config.R8Cmd} ${config.R8Flags} $r8Flags -injars $in --output $outDir ` +
-			` --no-data-resources ` +
-			` -printmapping ${outDict} ` +
-			` -printconfiguration ${outConfig} ` +
-			` -printusage ${outUsage} ` +
-			// Reclient seems to have a bug where you can't have a depfile be an outputfile, work
-			// around it by outputting to the output file and copying to the depfile location.
-			` --deps-file ${outDepfile} && ` +
-			` cp ${outDepfile} ${out}.d && ` +
-			` touch "${outDict}" "${outConfig}" "${outUsage}"; ` +
-			`fi && ` +
-			`${config.SoongZipCmd} -o ${outUsageZip} -C ${outUsageDir} -f ${outUsage} && ` +
-			`rm -rf ${outUsageDir} && ` +
-			`$zipTemplate${config.SoongZipCmd} $zipFlags -o $outDir/classes.dex.jar -C $outDir -f "$outDir/classes*.dex" && ` +
-			`${config.MergeZipsCmd} -D -stripFile "**/*.class" $mergeZipsFlags $out $outDir/classes.dex.jar $in && ` +
-			`rm -f "$outDir"/classes*.dex "$outDir/classes.dex.jar" `,
-		CommandDeps: []string{
-			"${config.D8Cmd}",
-			"${config.D8Jar}",
-			"${config.R8Cmd}",
-			"${config.R8Jar}",
-			"${config.SoongZipCmd}",
-			"${config.MergeZipsCmd}",
-			"${config.UsePartialCompileFile}",
-		},
-		SandboxDisabled: true,
-	}, map[string]*remoteexec.REParams{
-		"$d8Template": &remoteexec.REParams{
-			Labels:          map[string]string{"type": "compile", "compiler": "d8"},
-			Inputs:          []string{"${config.D8Jar}"},
-			ExecStrategy:    "${config.RED8ExecStrategy}",
-			ToolchainInputs: []string{"${config.JavaCmd}"},
-			Platform:        map[string]string{remoteexec.PoolKey: "${config.REJavaPool}"},
-		},
-		"$r8Template": &remoteexec.REParams{
-			Labels:          map[string]string{"type": "compile", "compiler": "r8"},
-			Inputs:          []string{"$implicits", "${config.R8Jar}"},
-			OutputFiles:     []string{"${outDepfile}", "${outUsage}", "${outConfig}", "${outDict}", "${resourcesOutput}", "${outR8ArtProfile}"},
-			ExecStrategy:    "${config.RER8ExecStrategy}",
-			ToolchainInputs: []string{"${config.JavaCmd}"},
-			Platform:        map[string]string{remoteexec.PoolKey: "${config.REJavaPool}"},
-		},
-		"$zipTemplate": &remoteexec.REParams{
-			Labels:       map[string]string{"type": "tool", "name": "soong_zip"},
-			Inputs:       []string{"${config.SoongZipCmd}", "$outDir"},
-			OutputFiles:  []string{"$outDir/classes.dex.jar"},
-			ExecStrategy: "${config.RED8ExecStrategy}",
-			Platform:     map[string]string{remoteexec.PoolKey: "${config.REJavaPool}"},
-		},
-	}, []string{"outDir", "outDict", "outConfig", "outUsage", "outUsageZip", "outUsageDir", "outDepfile",
-		"d8Flags", "r8Flags", "zipFlags", "mergeZipsFlags", "resourcesOutput", "outR8ArtProfile"}, []string{"implicits"})
+var d8r8 = pctx.AndroidStaticRule("d8r8", blueprint.RuleParams{
+	Command: `rm -rf "$outDir" && mkdir -p "$outDir" && ` +
+		`rm -f "$outDict" && rm -f "$outConfig" && rm -rf "${outUsageDir}" && ` +
+		`mkdir -p $$(dirname ${outUsage}) && ` +
+		`. ${config.UsePartialCompileFile} && ` +
+		`if [ -n "$${SOONG_USE_PARTIAL_COMPILE}" ]; then ` +
+		` for f in "${outConfig}" "${outDict}" "${outUsage}" "${resourcesOutput}"; do ` +
+		`   test -n "$${f}" && test ! -f "$${f}" && mkdir -p "$$(dirname "$${f}")" && touch "$${f}" || true; ` +
+		` done && ` +
+		` ${config.D8Cmd} ${config.D8Flags} $d8Flags --output $outDir --no-dex-input-jar $in; ` +
+		`else ` +
+		` ${config.R8Cmd} ${config.R8Flags} $r8Flags -injars $in --output $outDir ` +
+		` --no-data-resources ` +
+		` -printmapping ${outDict} ` +
+		` -printconfiguration ${outConfig} ` +
+		` -printusage ${outUsage} ` +
+		` --deps-file ${outDepfile} && ` +
+		` touch "${outDict}" "${outConfig}" "${outUsage}"; ` +
+		`fi && ` +
+		`${config.SoongZipCmd} -o ${outUsageZip} -C ${outUsageDir} -f ${outUsage} && ` +
+		`rm -rf ${outUsageDir} && ` +
+		`${config.SoongZipCmd} $zipFlags -o $outDir/classes.dex.jar -C $outDir -f "$outDir/classes*.dex" && ` +
+		`${config.MergeZipsCmd} -D -stripFile "**/*.class" $mergeZipsFlags $out $outDir/classes.dex.jar $in && ` +
+		`rm -f "$outDir"/classes*.dex "$outDir/classes.dex.jar" `,
+	CommandDeps: []string{
+		"${config.D8Cmd}",
+		"${config.D8Jar}",
+		"${config.R8Cmd}",
+		"${config.R8Jar}",
+		"${config.SoongZipCmd}",
+		"${config.MergeZipsCmd}",
+		"${config.UsePartialCompileFile}",
+	},
+	SandboxDisabled: true,
+}, "outDir", "outDict", "outConfig", "outUsage", "outUsageZip", "outUsageDir", "outDepfile",
+	"d8Flags", "r8Flags", "zipFlags", "mergeZipsFlags", "resourcesOutput", "outR8ArtProfile")
 
-var r8, r8RE = pctx.MultiCommandRemoteStaticRules("r8",
+var r8 = pctx.AndroidStaticRule("r8",
 	blueprint.RuleParams{
 		Command: `rm -rf "$outDir" && mkdir -p "$outDir" && ` +
 			`rm -f "$outDict" && rm -f "$outConfig" && rm -rf "${outUsageDir}" && ` +
 			`mkdir -p $$(dirname ${outUsage}) && ` +
 			`PATH=${config.JavaToolchain}:$$PATH ` +
-			`$r8Template${config.R8Cmd} ${config.R8Flags} $r8Flags -injars $in --output $outDir ` +
+			`${config.R8Cmd} ${config.R8Flags} $r8Flags -injars $in --output $outDir ` +
 			`--no-data-resources ` +
 			`-printmapping ${outDict} ` +
 			`-printconfiguration ${outConfig} ` +
 			`-printusage ${outUsage} ` +
-			// Reclient seems to have a bug where you can't have a depfile be an outputfile, work
-			// around it by outputting to the output file and copying to the depfile location.
 			`--deps-file ${outDepfile} && ` +
-			`cp ${outDepfile} ${out}.d && ` +
 			`touch "${outDict}" "${outConfig}" "${outUsage}" && ` +
 			`${config.SoongZipCmd} -o ${outUsageZip} -C ${outUsageDir} -f ${outUsage} && ` +
 			`rm -rf ${outUsageDir} && ` +
-			`$zipTemplate${config.SoongZipCmd} $zipFlags -o $outDir/classes.dex.jar -C $outDir -f "$outDir/classes*.dex" && ` +
+			`${config.SoongZipCmd} $zipFlags -o $outDir/classes.dex.jar -C $outDir -f "$outDir/classes*.dex" && ` +
 			`${config.MergeZipsCmd} -D -stripFile "**/*.class" $mergeZipsFlags $out $outDir/classes.dex.jar $in && ` +
 			`rm -f "$outDir"/classes*.dex "$outDir/classes.dex.jar"`,
-		Depfile: "${out}.d",
-		Deps:    blueprint.DepsGCC,
 		CommandDeps: []string{
 			"${config.R8Cmd}",
 			"${config.R8Jar}",
-			"${config.JavaCmd}",
 			"${config.SoongZipCmd}",
 			"${config.MergeZipsCmd}",
 		},
-		SandboxDisabled: true,
-	}, map[string]*remoteexec.REParams{
-		"$r8Template": &remoteexec.REParams{
-			Labels:          map[string]string{"type": "compile", "compiler": "r8"},
-			Inputs:          []string{"$implicits", "${config.R8Jar}"},
-			OutputFiles:     []string{"${outDepfile}", "${outUsage}", "${outConfig}", "${outDict}", "${resourcesOutput}", "${outR8ArtProfile}"},
-			ExecStrategy:    "${config.RER8ExecStrategy}",
-			ToolchainInputs: []string{"${config.JavaCmd}"},
-			Platform:        map[string]string{remoteexec.PoolKey: "${config.REJavaPool}"},
+		CommandDepsTools: []blueprint.HostTool{
+			android.Rm,
+			android.Mkdir,
+			android.Dirname,
+			android.Basename,
+			android.Cp,
+			android.Touch,
+			android.Expr,
+			config.JavaCmdTool,
 		},
-		"$zipTemplate": &remoteexec.REParams{
-			Labels:       map[string]string{"type": "tool", "name": "soong_zip"},
-			Inputs:       []string{"${config.SoongZipCmd}", "$outDir"},
-			OutputFiles:  []string{"$outDir/classes.dex.jar"},
-			ExecStrategy: "${config.RER8ExecStrategy}",
-			Platform:     map[string]string{remoteexec.PoolKey: "${config.REJavaPool}"},
-		},
-		"$zipUsageTemplate": &remoteexec.REParams{
-			Labels:       map[string]string{"type": "tool", "name": "soong_zip"},
-			Inputs:       []string{"${config.SoongZipCmd}", "${outUsage}"},
-			OutputFiles:  []string{"${outUsageZip}"},
-			ExecStrategy: "${config.RER8ExecStrategy}",
-			Platform:     map[string]string{remoteexec.PoolKey: "${config.REJavaPool}"},
-		},
-	}, []string{"outDir", "outDict", "outConfig", "outUsage", "outUsageZip", "outUsageDir", "outDepfile",
-		"r8Flags", "zipFlags", "mergeZipsFlags", "resourcesOutput", "outR8ArtProfile"}, []string{"implicits"})
+		Remote:         blueprint.RemoteEnabled,
+		RemotePlatform: blueprint.RemotePlatformJava16,
+	}, "outDir", "outDict", "outConfig", "outUsage", "outUsageZip", "outUsageDir", "outDepfile",
+	"r8Flags", "zipFlags", "mergeZipsFlags", "resourcesOutput", "outR8ArtProfile")
 
 var proguardDictToProto = pctx.AndroidStaticRule("proguard_dict_to_proto", blueprint.RuleParams{
-	Command:         `${symbols_map} -r8 $in -location $location -write_if_changed $out`,
-	Restat:          true,
-	CommandDeps:     []string{"${symbols_map}"},
-	SandboxDisabled: true,
+	Command2: blueprint.NewCommand(
+		symbols_map, ` -r8 $in -location $location -write_if_changed $out`,
+	),
+	Restat: true,
 }, "location")
 
 func (d *dexer) dexCommonFlags(ctx android.ModuleContext,
@@ -621,6 +534,16 @@ func (d *dexer) dexCommonFlags(ctx android.ModuleContext,
 	for _, f := range android.PathsForModuleSrc(ctx, d.dexProperties.Main_dex_rules) {
 		flags = append(flags, "--main-dex-rules", f.String())
 		deps = append(deps, f)
+	}
+
+	// This should maybe be a dedicated property like main_dex_rules above, but there
+	// are already users via raw flags.
+	for i, f := range flags {
+		if f == "--main-dex-list" && i+1 < len(flags) {
+			deps = append(deps, android.PathForSource(ctx, flags[i+1]))
+		} else if after, ok := strings.CutPrefix(f, "--main-dex-list "); ok {
+			deps = append(deps, android.PathForSource(ctx, after))
+		}
 	}
 
 	var requestReleaseMode, requestDebugMode bool
@@ -641,11 +564,18 @@ func (d *dexer) dexCommonFlags(ctx android.ModuleContext,
 		flags = append(flags, "--release")
 	} else if ctx.Config().Eng() {
 		flags = append(flags, "--debug")
-	} else if !d.effectiveOptimizeEnabled(ctx) && d.dexProperties.Optimize.EnabledByDefault {
+	} else if !d.effectiveOptimizeEnabled(ctx) {
 		// D8 uses --debug by default, whereas R8 uses --release by default.
-		// For targets that default to R8 usage (e.g., apps), but override this default, we still
-		// want D8 to run in release mode, preserving semantics as much as possible between the two.
-		flags = append(flags, "--release")
+		// Override this D8 default for the following scenarios:
+		//   - Targets that normally default to R8 (e.g., apps) but have optimizations disabled.
+		//     This preserves semantics as much as possible between the R8/D8 runs.
+		//   - Non-test targets that default to D8 (e.g., libraries) when the build flag is enabled.
+		//     Release mode for tests is unnecessary and fragile when statically linking platform libs.
+		if d.dexProperties.Optimize.EnabledByDefault {
+			flags = append(flags, "--release")
+		} else if ctx.Config().GetBuildFlagBool("RELEASE_D8_RELEASE_MODE_BY_DEFAULT") && !ctx.InstallInTestcases() {
+			flags = append(flags, "--release")
+		}
 	}
 
 	// Supplying the platform build flag disables various features like API modeling and desugaring.
@@ -782,11 +712,7 @@ func (d *dexer) r8Flags(ctx android.ModuleContext, dexParams *compileDexParams, 
 	// that defaults to a filegroup populated based on build flags.
 	flagFiles := android.Paths{
 		android.PathForSource(ctx, "build/make/core/proguard.flags"),
-	}
-
-	if ctx.Config().UseR8GlobalCheckNotNullFlags() {
-		flagFiles = append(flagFiles, android.PathForSource(ctx,
-			"build/make/core/proguard/checknotnull.flags"))
+		android.PathForSource(ctx, "build/make/core/proguard/checknotnull.flags"),
 	}
 
 	if ctx.Config().OmitR8GlobalEnumKeeps() {
@@ -842,15 +768,11 @@ func (d *dexer) r8Flags(ctx android.ModuleContext, dexParams *compileDexParams, 
 		r8Flags = append(r8Flags, "--ignore-library-extends-program")
 	}
 
-	if !ctx.Config().UseR8OnlyRuntimeVisibleAnnotations() && BoolDefault(opt.Keep_runtime_invisible_annotations, false) {
-		r8Flags = append(r8Flags, "--keep-runtime-invisible-annotations")
-	}
-
 	if opt.Proguard_compatibility.GetOrDefault(ctx, false) {
 		r8Flags = append(r8Flags, "--force-proguard-compatibility")
 	}
 
-	if BoolDefault(opt.Protect_api_surface, false) {
+	if d.protectApiSurface() {
 		r8Flags = append(r8Flags, "--protect-api-surface")
 	}
 
@@ -912,9 +834,7 @@ func (d *dexer) r8Flags(ctx android.ModuleContext, dexParams *compileDexParams, 
 		}
 	}
 
-	if ctx.Config().UseR8StoreStoreFenceConstructorInlining() {
-		r8Flags = append(r8Flags, "--store-store-fence-constructor-inlining")
-	}
+	r8Flags = append(r8Flags, "--store-store-fence-constructor-inlining")
 
 	if opt.Exclude != nil {
 		excludeFile := android.PathForModuleSrc(ctx, *opt.Exclude)
@@ -932,12 +852,14 @@ func (d *dexer) r8Flags(ctx android.ModuleContext, dexParams *compileDexParams, 
 }
 
 type compileDexParams struct {
-	flags           javaBuilderFlags
-	sdkVersion      android.SdkSpec
-	minSdkVersion   android.ApiLevel
-	classesJar      android.Path
-	jarName         string
-	artProfileInput *string
+	flags                   javaBuilderFlags
+	sdkVersion              android.SdkSpec
+	minSdkVersion           android.ApiLevel
+	classesJar              android.Path
+	jarName                 string
+	jarDir                  string
+	artProfileInput         *string
+	artProfileForValidation *string
 }
 
 // Adds --art-profile to r8/d8 command.
@@ -959,13 +881,44 @@ func (d *dexer) addArtProfile(ctx android.ModuleContext, dexParams *compileDexPa
 
 }
 
+func (d *dexer) profileCheckRule(ctx android.ModuleContext, profilePath android.Path, validationJar android.Path) android.ModuleOutPath {
+	stampFile := android.PathForModuleOut(ctx, "profile_check.stamp")
+	globalSoong := dexpreopt.GetGlobalSoongConfig(ctx)
+
+	rule := android.NewRuleBuilder(pctx, ctx)
+	rule.Command().BuiltTool("rm").Flag("-f").Output(stampFile)
+	rule.Command().
+		BuiltTool("check_profile").
+		Flag("--profman ").Tool(globalSoong.Profman).
+		FlagWithInput("--apk ", validationJar).
+		FlagWithInput("--profile ", profilePath)
+	rule.Command().BuiltTool("touch").Output(stampFile)
+	rule.Build("check_profile_symbols", "Checks that the generated profile is valid")
+
+	return stampFile
+}
+
+func (d *dexer) DexOptimizationInfo(ctx android.ModuleContext) DexOptimizationInfo {
+	return DexOptimizationInfo{
+		Enabled:            d.effectiveOptimizeEnabled(ctx),
+		Shrink:             d.shrinkEnabled(ctx),
+		Optimize:           d.dexProperties.Optimize.Optimize.GetOrDefault(ctx, d.dexProperties.Optimize.OptimizeByDefault),
+		Obfuscate:          d.dexProperties.Optimize.Obfuscate.GetOrDefault(ctx, false),
+		InstallInTestcases: ctx.Module().InstallInTestcases(),
+	}
+}
+
 // Return the compiled dex jar and (optional) profile _after_ r8 optimization
 func (d *dexer) compileDex(ctx android.ModuleContext, dexParams *compileDexParams) (android.Path, android.Path) {
+	jarDir := "dex"
+	if dexParams.jarDir != "" {
+		jarDir = dexParams.jarDir
+	}
 
 	// Compile classes.jar into classes.dex and then javalib.jar
-	javalibJar := android.PathForModuleOut(ctx, "dex", dexParams.jarName).OutputPath
-	cleanPhonyPath := android.PathForModuleOut(ctx, "dex", dexParams.jarName+"-partialcompileclean").OutputPath
-	outDir := android.PathForModuleOut(ctx, "dex")
+	javalibJar := android.PathForModuleOut(ctx, jarDir, dexParams.jarName).OutputPath
+	cleanPhonyPath := android.PathForModuleOut(ctx, jarDir, dexParams.jarName+"-partialcompileclean").OutputPath
+	outDir := android.PathForModuleOut(ctx, jarDir)
 
 	zipFlags := "--ignore_missing_files --quiet"
 	if proptools.Bool(d.dexProperties.Uncompress_dex) {
@@ -984,8 +937,6 @@ func (d *dexer) compileDex(ctx android.ModuleContext, dexParams *compileDexParam
 	useD8 := !useR8 || ctx.Config().PartialCompileFlags().Use_d8
 	// d8Inc is applicable only when d8 is allowed.
 	useD8Inc := useD8 && ctx.Config().PartialCompileFlags().Enable_inc_d8 && incD8Compatible
-	rbeR8 := ctx.Config().UseREWrapper() && ctx.Config().IsEnvTrue("RBE_R8")
-	rbeD8 := ctx.Config().UseREWrapper() && ctx.Config().IsEnvTrue("RBE_D8")
 	var rule blueprint.Rule
 	var description string
 	var artProfileOutputPath *android.OutputPath
@@ -1022,14 +973,17 @@ func (d *dexer) compileDex(ctx android.ModuleContext, dexParams *compileDexParam
 		if ctx.Config().IsEnvTrue("R8_DUMP_INPUT") {
 			r8Inputs := android.PathForModuleOut(ctx, "r8inputs.zip")
 			r8JvmFlags = append(r8JvmFlags, "-JDcom.android.tools.r8.dumpinputtofile="+r8Inputs.String())
+			implicitOutputs = append(implicitOutputs, r8Inputs)
 		}
-		if ctx.Config().IsEnvTrue("R8_DUMP_BLAST_RADIUS") {
-			r8BlastRadius := android.PathForModuleOut(ctx, "r8blastradius.pb")
-			r8JvmFlags = append(r8JvmFlags, "-JDcom.android.tools.r8.dumpblastradiustofile="+r8BlastRadius.String())
+		if ctx.Config().IsEnvTrue("R8_DUMP_KEEP_RADIUS") {
+			r8KeepRadius := android.PathForModuleOut(ctx, "r8keepradius.pb")
+			r8JvmFlags = append(r8JvmFlags, "-JDcom.android.tools.r8.dumpkeepradiustofile="+r8KeepRadius.String())
+			implicitOutputs = append(implicitOutputs, r8KeepRadius)
 		}
 		if ctx.Config().IsEnvTrue("R8_DUMP_PERFETTO_TRACE") {
 			r8PerfettoTrace := android.PathForModuleOut(ctx, "r8trace.ptrace")
 			r8JvmFlags = append(r8JvmFlags, "-JDcom.android.tools.r8.dumptracetofile="+r8PerfettoTrace.String())
+			implicitOutputs = append(implicitOutputs, r8PerfettoTrace)
 		}
 
 		args["r8Flags"] = strings.Join(slices.Concat(r8JvmFlags, commonFlags, r8Flags), " ")
@@ -1050,10 +1004,6 @@ func (d *dexer) compileDex(ctx android.ModuleContext, dexParams *compileDexParam
 		}
 
 		rule = r8
-		if rbeR8 {
-			rule = r8RE
-			args["implicits"] = strings.Join(deps.Strings(), ",")
-		}
 	}
 	cleanupD8R8, cleanupD8IncR8, cleanupD8Inc := false, false, false
 	if useD8 {
@@ -1086,24 +1036,6 @@ func (d *dexer) compileDex(ctx android.ModuleContext, dexParams *compileDexParam
 			rule = d8r8
 			cleanupD8R8 = true
 			description = "d8r8"
-		// rbeR8 is the selected rule, useD8Inc is the override
-		case useR8 && rule == r8RE && useD8Inc:
-			rule = d8IncR8RE
-			cleanupD8IncR8 = true
-			description = "d8IncR8"
-		// rbeR8 is the selected rule, useD8 is the override
-		case useR8 && rule == r8RE && rbeD8:
-			rule = d8r8RE
-			cleanupD8R8 = true
-			description = "d8r8"
-		// rbeD8 is the selected rule, useD8Inc is the override
-		case rbeD8 && useD8Inc:
-			rule = d8IncRE
-			cleanupD8Inc = true
-			description = "d8Inc"
-		// rbeD8 is the selected rule
-		case rbeD8:
-			rule = d8RE
 		// D8 is the selected rule, useD8Inc is the override
 		case useD8Inc:
 			rule = d8Inc
@@ -1133,6 +1065,47 @@ func (d *dexer) compileDex(ctx android.ModuleContext, dexParams *compileDexParam
 		android.DepfileVerifierRule(ctx, depfileVerifier, depfile, append(deps, dexParams.classesJar))
 	}
 
+	var validations android.Paths
+	if depfileVerifier != nil {
+		validations = append(validations, depfileVerifier)
+	}
+
+	if dexParams.artProfileForValidation != nil {
+		var validationJar android.Path
+		profilePath := android.PathForModuleSrc(ctx, *dexParams.artProfileForValidation)
+
+		if useR8 {
+			// The main compile was optimized. We need to compile an extra
+			// unoptimized DEX for the validation check.
+			unoptimizedDexer := *d
+			// Disable optimization on the cloned dexer
+			unoptimizedDexer.dexProperties.Optimize.Enabled = proptools.NewSimpleConfigurable(false)
+			unoptimizedJarName := strings.TrimSuffix(dexParams.jarName, ".jar") + "_unoptimized.jar"
+
+			unoptimizedParams := &compileDexParams{
+				flags:                   dexParams.flags,
+				sdkVersion:              dexParams.sdkVersion,
+				minSdkVersion:           dexParams.minSdkVersion,
+				classesJar:              dexParams.classesJar,
+				jarName:                 unoptimizedJarName,
+				jarDir:                  "dex_unoptimized",
+				artProfileInput:         nil,
+				artProfileForValidation: nil,
+			}
+
+			// Compile unoptimized DEX
+			unoptimizedDexFile, _ := unoptimizedDexer.compileDex(ctx, unoptimizedParams)
+			validationJar = unoptimizedDexFile
+		} else {
+			// The main compile was already unoptimized (D8). We can run the check
+			// directly on its output.
+			validationJar = javalibJar
+		}
+
+		profileCheckStamp := d.profileCheckRule(ctx, profilePath, validationJar)
+		validations = append(validations, profileCheckStamp)
+	}
+
 	ctx.Build(pctx, android.BuildParams{
 		Rule:            rule,
 		Description:     description,
@@ -1141,7 +1114,7 @@ func (d *dexer) compileDex(ctx android.ModuleContext, dexParams *compileDexParam
 		Input:           dexParams.classesJar,
 		Implicits:       deps,
 		Args:            args,
-		Validation:      depfileVerifier,
+		Validations:     validations,
 	})
 	// Run cleanup when d8r8 was used
 	if cleanupD8R8 {
@@ -1184,7 +1157,11 @@ func (d *dexer) compileDex(ctx android.ModuleContext, dexParams *compileDexParam
 	}
 
 	if proptools.Bool(d.dexProperties.Uncompress_dex) {
-		alignedJavalibJar := android.PathForModuleOut(ctx, "aligned", dexParams.jarName).OutputPath
+		alignedDir := "aligned"
+		if dexParams.jarDir != "" {
+			alignedDir = dexParams.jarDir + "_aligned"
+		}
+		alignedJavalibJar := android.PathForModuleOut(ctx, alignedDir, dexParams.jarName).OutputPath
 		TransformZipAlign(ctx, alignedJavalibJar, javalibJar, nil)
 		javalibJar = alignedJavalibJar
 	}
@@ -1200,17 +1177,17 @@ type ProguardZips struct {
 
 func BuildProguardZips(ctx android.ModuleContext, modules []android.ModuleProxy) ProguardZips {
 	dictZip := android.PathForModuleOut(ctx, "proguard-dict.zip")
-	dictZipBuilder := android.NewRuleBuilder(pctx, ctx).SandboxDisabled()
+	dictZipBuilder := android.NewRuleBuilder(pctx, ctx)
 	dictZipCmd := dictZipBuilder.Command().BuiltTool("soong_zip").Flag("-d").FlagWithOutput("-o ", dictZip)
 
 	dictMapping := android.PathForModuleOut(ctx, "proguard-dict-mapping.textproto")
-	dictMappingBuilder := android.NewRuleBuilder(pctx, ctx).SandboxDisabled()
+	dictMappingBuilder := android.NewRuleBuilder(pctx, ctx)
 	dictMappingCmd := dictMappingBuilder.Command().BuiltTool("symbols_map").Flag("-merge").Output(dictMapping)
 
 	protosDir := android.PathForModuleOut(ctx, "proguard_mapping_protos")
 
 	usageZip := android.PathForModuleOut(ctx, "proguard-usage.zip")
-	usageZipBuilder := android.NewRuleBuilder(pctx, ctx).SandboxDisabled()
+	usageZipBuilder := android.NewRuleBuilder(pctx, ctx)
 	usageZipCmd := usageZipBuilder.Command().BuiltTool("merge_zips").Output(usageZip)
 
 	visitedProguardInfo := make(map[string]bool)
@@ -1275,3 +1252,127 @@ type ProguardInfo struct {
 type ProguardInfos []ProguardInfo
 
 var ProguardProvider = blueprint.NewProvider[ProguardInfos]()
+
+func GetTransitiveOptimizationRequirements(ctx android.ModuleContext, localReqs RequiredDownstreamOptimization) depset.DepSet[OptimizationRequirement] {
+	hasLocalReqs := proptools.Bool(localReqs.Enabled) || proptools.Bool(localReqs.Shrink) || proptools.Bool(localReqs.Optimize) || proptools.Bool(localReqs.Obfuscate)
+
+	// Default empty set, used as an optimization.
+	var emptyDepSet depset.DepSet[OptimizationRequirement]
+
+	var depReqs []depset.DepSet[OptimizationRequirement]
+	ctx.VisitDirectDepsProxyWithTag(staticLibTag, func(m android.ModuleProxy) {
+		if dep, ok := android.OtherModuleProvider(ctx, m, JavaInfoProvider); ok {
+			if dep.TransitiveOptimizationRequirements != emptyDepSet {
+				depReqs = append(depReqs, dep.TransitiveOptimizationRequirements)
+			}
+		}
+	})
+
+	// As an optimization for the common case, skip new DepSet creation if unnecessary.
+	if !hasLocalReqs {
+		if len(depReqs) == 0 {
+			return emptyDepSet
+		}
+		if len(depReqs) == 1 {
+			return depReqs[0]
+		}
+	}
+
+	builder := depset.NewBuilder[OptimizationRequirement](depset.PREORDER)
+
+	if proptools.Bool(localReqs.Enabled) {
+		builder.Direct(OptimizationRequirement{Type: "enabled", Origin: ctx.ModuleName()})
+	}
+	if proptools.Bool(localReqs.Shrink) {
+		builder.Direct(OptimizationRequirement{Type: "shrink", Origin: ctx.ModuleName()})
+	}
+	if proptools.Bool(localReqs.Optimize) {
+		builder.Direct(OptimizationRequirement{Type: "optimize", Origin: ctx.ModuleName()})
+	}
+	if proptools.Bool(localReqs.Obfuscate) {
+		builder.Direct(OptimizationRequirement{Type: "obfuscate", Origin: ctx.ModuleName()})
+	}
+
+	for _, dr := range depReqs {
+		builder.Transitive(dr)
+	}
+
+	return builder.Build()
+}
+
+func CheckOptimizationRequirements(ctx android.ModuleContext, modules []android.ModuleProxy) {
+	if !ctx.Device() || ctx.Config().Eng() {
+		return
+	}
+
+	for _, module := range modules {
+		// If we're not generating any dex, skip any optimization requirement checks.
+		optInfo, ok := android.OtherModuleProvider(ctx, module, DexOptimizationInfoProvider)
+		if !ok {
+			continue
+		}
+
+		javaInfo, ok := android.OtherModuleProvider(ctx, module, JavaInfoProvider)
+		if !ok {
+			continue
+		}
+
+		reqs := javaInfo.TransitiveOptimizationRequirements.ToList()
+		if len(reqs) == 0 {
+			continue
+		}
+
+		unmetReqs := make(map[string][]string) // feature -> origins
+		for _, req := range reqs {
+			var met bool
+			switch req.Type {
+			case "enabled":
+				met = optInfo.Enabled
+			case "shrink":
+				met = optInfo.Shrink
+			case "optimize":
+				met = optInfo.Optimize
+			case "obfuscate":
+				met = optInfo.Obfuscate
+			default:
+				ctx.ModuleErrorf("Unknown downstream optimization requirement '%s' from module '%s' to '%s'.", req.Type, req.Origin, ctx.OtherModuleName(module))
+				continue
+			}
+
+			if !met {
+				unmetReqs[req.Type] = append(unmetReqs[req.Type], req.Origin)
+			}
+		}
+
+		if len(unmetReqs) > 0 {
+			if ctx.Config().IsEnvTrue("DISABLE_JAVA_OPTIMIZE_REQUIREMENTS") ||
+				LegacyOptimizationRequirementExemptionAllowlist[ctx.OtherModuleName(module)] {
+				continue
+			}
+
+			var features []string
+			for feat := range unmetReqs {
+				features = append(features, fmt.Sprintf("%s: true", feat))
+			}
+			slices.Sort(features)
+
+			allOrigins := make(map[string]bool)
+			for _, orgs := range unmetReqs {
+				for _, o := range orgs {
+					allOrigins[o] = true
+				}
+			}
+			var originList []string
+			for o := range allOrigins {
+				originList = append(originList, o)
+			}
+			slices.Sort(originList)
+
+			msg := fmt.Sprintf("Module '%s' should set `optimize: { %s }` due to its static dependency on %s and associated optimization requirements. Please fix.",
+				ctx.OtherModuleName(module),
+				strings.Join(features, ", "),
+				strings.Join(originList, ", "))
+			ctx.ModuleErrorf(msg)
+		}
+	}
+}

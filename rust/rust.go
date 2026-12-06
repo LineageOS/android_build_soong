@@ -56,6 +56,7 @@ type CompilerInfo struct {
 	LibraryInfo            *LibraryInfo
 	BuildTarget            android.Path
 	CheckTarget            android.OptionalPath
+	Srcs                   android.Paths
 }
 
 // @auto-generate: gob
@@ -84,7 +85,16 @@ type RustInfo struct {
 	XrefRustFiles                 android.Paths
 	DocTimestampFile              android.OptionalPath
 	CollectDoc                    bool
+	DocPartsDir                   android.OptionalPath
 }
+
+// @auto-generate: gob
+type rustProtoInfo struct {
+	protoFiles  android.Paths
+	includeDirs []string
+}
+
+var RustProtoInfoProvider = blueprint.NewProvider[rustProtoInfo]()
 
 var RustInfoProvider = blueprint.NewProvider[*RustInfo]()
 
@@ -138,13 +148,14 @@ type BaseProperties struct {
 	RustSubName string `blueprint:"mutated"`
 
 	// Set by imageMutator
-	ProductVariantNeeded       bool     `blueprint:"mutated"`
-	VendorVariantNeeded        bool     `blueprint:"mutated"`
-	CoreVariantNeeded          bool     `blueprint:"mutated"`
-	VendorRamdiskVariantNeeded bool     `blueprint:"mutated"`
-	RamdiskVariantNeeded       bool     `blueprint:"mutated"`
-	RecoveryVariantNeeded      bool     `blueprint:"mutated"`
-	ExtraVariants              []string `blueprint:"mutated"`
+	ProductVariantNeeded            bool     `blueprint:"mutated"`
+	VendorVariantNeeded             bool     `blueprint:"mutated"`
+	CoreVariantNeeded               bool     `blueprint:"mutated"`
+	VendorRamdiskVariantNeeded      bool     `blueprint:"mutated"`
+	OtaRecoveryRamdiskVariantNeeded bool     `blueprint:"mutated"`
+	RamdiskVariantNeeded            bool     `blueprint:"mutated"`
+	RecoveryVariantNeeded           bool     `blueprint:"mutated"`
+	ExtraVariants                   []string `blueprint:"mutated"`
 
 	// Allows this module to use non-APEX version of libraries. Useful
 	// for building binaries that are started before APEXes are activated.
@@ -186,6 +197,9 @@ type BaseProperties struct {
 
 	// Make this module available when building for recovery
 	Recovery_available *bool
+
+	// Make this module available when building for ota_recovery
+	Ota_recovery_ramdisk_available *bool
 
 	// The API level that this module is built against. The APIs of this API level will be
 	// visible at build time, but use of any APIs newer than min_sdk_version will render the
@@ -269,6 +283,10 @@ type Module struct {
 
 	// Shared flags among stubs build rules of this module
 	sharedFlags cc.SharedFlags
+
+	sabi          *cc.SAbiProperties
+	sAbiDiff      android.Paths
+	sAbiDumpFiles android.Paths
 }
 
 func (mod *Module) Header() bool {
@@ -447,6 +465,11 @@ func (mod *Module) IsVndkPrebuiltLibrary() bool {
 	return false
 }
 
+func (mod *Module) IsVndkPrebuiltLibraryEnabled() bool {
+	// Rust modules do not provide VNDK prebuilts
+	return false
+}
+
 func (mod *Module) IsVendorPublicLibrary() bool {
 	// Rust modules do not currently support vendor_public_library
 	return false
@@ -456,33 +479,36 @@ func (mod *Module) SdkAndPlatformVariantVisibleToMake() bool {
 	return mod.Properties.SdkAndPlatformVariantVisibleToMake
 }
 
-func (c *Module) IsVndkPrivate() bool {
+func (mod *Module) IsVndkPrivate() bool {
 	// Rust modules do not currently support VNDK variants
 	return false
 }
 
-func (c *Module) IsLlndk() bool {
-	// Rust modules do not currently support LLNDK variants
-	return false
+func (mod *Module) IsLlndk() bool {
+	return mod.VendorProperties.IsLLNDK
+}
+
+func (mod *Module) SetVendorIsLlndk() {
+	mod.VendorProperties.IsLLNDK = true
 }
 
 func (mod *Module) KernelHeadersDecorator() bool {
 	return false
 }
 
-func (m *Module) NeedsLlndkVariants() bool {
-	// Rust modules do not currently support LLNDK variants
-	return false
+func (mod *Module) NeedsLlndkVariants() bool {
+	lib := cc.ModuleVersionedInterface(mod)
+	return lib != nil && (lib.HasLLNDKStubs() || lib.HasLLNDKHeaders())
 }
 
-func (m *Module) NeedsVendorPublicLibraryVariants() bool {
+func (mod *Module) NeedsVendorPublicLibraryVariants() bool {
 	// Rust modules do not currently support vendor_public_library
 	return false
 }
 
 func (mod *Module) HasLlndkStubs() bool {
-	// Rust modules do not currently support LLNDK stubs
-	return false
+	lib := cc.ModuleVersionedInterface(mod)
+	return lib != nil && lib.HasLLNDKStubs()
 }
 
 func (mod *Module) SdkVersion() string {
@@ -501,27 +527,40 @@ func (mod *Module) SplitPerApiLevel() bool {
 	return cc.CanUseSdk(mod) && mod.IsCrt()
 }
 
+func (m *Module) SplitAllImageVariants() bool {
+	// Keep the frontloaded variant creation for llndk libraries to ensure
+	// vendor variants are created when depended on by llndk_libraries_txt.
+	return m.NeedsLlndkVariants()
+}
+
 func (mod *Module) XrefRustFiles() android.Paths {
 	return mod.kytheFiles
 }
 
 type Deps struct {
-	Dylibs          []string
-	Rlibs           []string
-	Rustlibs        []string
-	NoStdRlibs      []string
-	Stdlibs         []string
-	ProcMacros      []string
-	SharedLibs      []string
-	StaticLibs      []string
-	WholeStaticLibs []string
-	HeaderLibs      []string
+	Dylibs             []string
+	Rlibs              []string
+	Rustlibs           []string
+	NoStdRlibs         []string
+	Stdlibs            []string
+	ProcMacros         []string
+	SharedLibs         []string
+	StaticLibs         []string
+	WholeStaticLibs    []string
+	HeaderLibs         []string
+	ExportedHeaderLibs []string
 
 	// Used for data dependencies adjacent to tests
 	DataLibs []string
 	DataBins []string
 
 	CrtBegin, CrtEnd []string
+
+	// LLNDK headers for the ABI checker to check LLNDK implementation library.
+	// An LLNDK implementation is the core variant. LLNDK header libs are reexported by the vendor variant.
+	// The core variant cannot depend on the vendor variant because of the order of imageTransitionMutator.Split().
+	// Instead, the LLNDK implementation depends on the LLNDK header libs.
+	LlndkHeaderLibs []string
 }
 
 type PathDeps struct {
@@ -539,9 +578,18 @@ type PathDeps struct {
 	depLinkFlags []string
 
 	// track cc static-libs that have Rlib dependencies
-	reexportedCcRlibDeps      []cc.RustRlibDep
-	reexportedWholeCcRlibDeps []cc.RustRlibDep
-	ccRlibDeps                []cc.RustRlibDep
+	reexportedCcRlibDeps       []cc.RustRlibDep
+	reexportedWholeCcRlibDeps  []cc.RustRlibDep
+	reexportedHeaderLibHeaders android.Paths
+	ccRlibDeps                 []cc.RustRlibDep
+
+	// Re-exported header dirs for LLNDK libraries
+	reexportedLlndkIncludeDirs       android.Paths
+	reexportedLlndkSystemIncludeDirs android.Paths
+
+	// Include dirs for LLNDK ABI check
+	LlndkIncludeDirs       android.Paths
+	LlndkSystemIncludeDirs android.Paths
 
 	// linkDirs are link paths passed via -L to rustc. linkObjects are objects passed directly to the linker
 	// Both of these are exported and propagate to dependencies.
@@ -555,14 +603,18 @@ type PathDeps struct {
 	// exportedLinkDirs are exported linkDirs for direct rlib dependencies to
 	// cc_library_static dependants of rlibs.
 	// Track them separately from linkDirs so superfluous -L flags don't get emitted.
-	exportedLinkDirs     []string
-	exportedLinkDirsDeps []android.Path
+	exportedLinkDirs       []string
+	exportedLinkDirsDeps   []android.Path
+	reexportedLinkDirsDeps []android.Path
 
 	// Used by bindgen modules which call clang
 	depClangFlags         []string
 	depIncludePaths       android.Paths
 	depGeneratedHeaders   android.Paths
 	depSystemIncludePaths android.Paths
+
+	RustProtoDeps        android.Paths
+	RustProtoIncludeDirs []string
 
 	CrtBegin android.Paths
 	CrtEnd   android.Paths
@@ -691,6 +743,13 @@ func (mod *Module) EnableCoverageIfNeeded() {
 	mod.coverage.Properties.CoverageEnabled = mod.coverage.Properties.NeedCoverageBuild
 }
 
+func (mod *Module) IsCoverageVariant() bool {
+	if mod.coverage != nil {
+		return mod.coverage.Properties.IsCoverageVariant
+	}
+	return false
+}
+
 func defaultsFactory() android.Module {
 	return DefaultsFactory()
 }
@@ -723,6 +782,7 @@ func DefaultsFactory(props ...any) android.Module {
 		&ClippyProperties{},
 		&SanitizeProperties{},
 		&cc.StripProperties{},
+		&cc.SAbiProperties{},
 		&fuzz.FuzzProperties{},
 	)
 
@@ -899,6 +959,123 @@ func (mod *Module) RustApexExclude() bool {
 	return mod.ApexExclude()
 }
 
+func (mod *Module) ApexAvailableFor() []string {
+	list := mod.ApexModuleBase.ApexAvailable()
+	if lib, ok := mod.compiler.(*libraryDecorator); ok {
+		list = append(list, lib.apexAvailable()...)
+	}
+
+	return android.FirstUniqueStrings(list)
+}
+
+func (mod *Module) LlndkSymbolFile() *string {
+	if library, ok := mod.compiler.(*libraryDecorator); ok {
+		return library.Properties.Llndk.Symbol_file
+	}
+	return nil
+}
+
+func (mod *Module) OverrideExportIncludeDirs() []string {
+	if library, ok := mod.compiler.(*libraryDecorator); ok {
+		return library.Properties.Llndk.Override_export_include_dirs
+	}
+	return nil
+}
+
+func (mod *Module) ExportedIncludes(ctx android.ModuleContext) (android.Paths, android.Paths) {
+	if library, ok := mod.compiler.(*libraryDecorator); ok {
+		return android.PathsForModuleSrc(ctx, library.Properties.Export_include_dirs), nil
+	}
+	return nil, nil
+}
+
+func (mod *Module) ExportedSystemIncludes(ctx android.ModuleContext) android.Paths {
+	// Rust does not export system includes
+	return nil
+}
+
+func (mod *Module) ExportHeadersAsSystem() *bool {
+	if library, ok := mod.compiler.(*libraryDecorator); ok {
+		return library.Properties.Llndk.Export_headers_as_system
+	}
+	return nil
+}
+
+func (mod *Module) ShouldCreateSourceAbiDump() bool {
+	return mod.sabi != nil && mod.sabi.ShouldCreateSourceAbiDump
+}
+
+func (mod *Module) SetShouldCreateSourceAbiDump() {
+	if mod.sabi != nil {
+		mod.sabi.ShouldCreateSourceAbiDump = true
+	}
+}
+
+func (mod *Module) SabiProperties() *cc.SAbiProperties {
+	return mod.sabi
+}
+
+func (mod *Module) ExportedIncludeDirsForAbiCheck(ctx android.ModuleContext) ([]string, android.Paths) {
+	if library, ok := mod.compiler.(*libraryDecorator); ok {
+		var includeDirs []string
+		if library.Properties.Llndk.Override_export_include_dirs != nil {
+			includeDirs = append(includeDirs, android.PathsForModuleSrc(
+				ctx, library.Properties.Llndk.Override_export_include_dirs).Strings()...)
+		} else {
+			includeDirs = append(includeDirs, android.PathsForModuleSrc(
+				ctx, library.Properties.Export_include_dirs).Strings()...)
+		}
+		return android.FirstUniqueStrings(includeDirs), nil
+	}
+	return nil, nil
+}
+
+func (mod *Module) GetHeaderAbiCheckerProperties() cc.HeaderAbiCheckerProperties {
+	if library, ok := mod.compiler.(*libraryDecorator); ok {
+		return library.Properties.Header_abi_checker
+	}
+	return cc.HeaderAbiCheckerProperties{}
+}
+
+func (mod *Module) SymbolFileForAbiCheck(ctx android.ModuleContext) *string {
+	if library, ok := mod.compiler.(*libraryDecorator); ok {
+		if library.Properties.Header_abi_checker.Symbol_file != nil {
+			return library.Properties.Header_abi_checker.Symbol_file
+		}
+		if library.HasLLNDKStubs() {
+			return library.Properties.Llndk.Symbol_file
+		}
+	}
+	return nil
+}
+
+func (mod *Module) SetSAbiDiff(sAbiDiff android.Paths) {
+	mod.sAbiDiff = sAbiDiff
+}
+
+func (mod *Module) SAbiDiff() android.Paths {
+	return mod.sAbiDiff
+}
+
+func (mod *Module) IsNDKStubLibrary() bool {
+	// Rust does not yet support NDK libraries
+	return false
+}
+
+func (mod *Module) StubsSymbolFile() *string {
+	if library, ok := mod.compiler.(*libraryDecorator); ok {
+		return library.Properties.Stubs.Symbol_file
+	}
+	return nil
+}
+
+func (mod *Module) IsImplementationForLLNDKPublic() bool {
+	if library, ok := mod.compiler.(*libraryDecorator); ok {
+		return library.HasLLNDKStubs() && !Bool(library.Properties.Llndk.Private)
+	}
+	return false
+}
+
 func (mod *Module) getSharedFlags() *cc.SharedFlags {
 	shared := &mod.sharedFlags
 	if shared.FlagsMap == nil {
@@ -955,6 +1132,9 @@ func (mod *Module) Init() android.Module {
 	mod.AddProperties(&mod.Properties)
 	mod.AddProperties(&mod.VendorProperties)
 
+	mod.sabi = &cc.SAbiProperties{}
+	mod.AddProperties(mod.sabi)
+
 	if mod.afdo != nil {
 		mod.AddProperties(mod.afdo.props()...)
 	}
@@ -999,6 +1179,8 @@ func newModule(hod android.HostOrDeviceSupported, multilib android.Multilib) *Mo
 type ModuleContext interface {
 	android.ModuleContext
 	ModuleContextIntf
+
+	IsLlndk() bool
 }
 
 type BaseModuleContext interface {
@@ -1034,6 +1216,18 @@ func (ctx *moduleContext) RustModule() *Module {
 
 func (ctx *moduleContext) toolchain() config.Toolchain {
 	return ctx.RustModule().toolchain(ctx)
+}
+
+func (ctx *moduleContext) IsLlndk() bool {
+	return ctx.RustModule().IsLlndk()
+}
+
+func (mod *Module) LlndkFilename() string {
+	if mod.OutputFile().Valid() {
+		return mod.OutputFile().Path().Base()
+	}
+	panic(fmt.Errorf("LldnkFilename() called on invalid OutputFile for module %s\n", mod.Name()))
+
 }
 
 func (ctx *depsContext) RustModule() *Module {
@@ -1191,6 +1385,7 @@ func (mod *Module) GenerateAndroidBuildActions(actx android.ModuleContext) {
 			return
 		}
 		mod.outputFile = android.OptionalPathForPath(buildOutput.outputFile)
+		mod.sAbiDumpFiles = buildOutput.sAbiDumpFiles
 		ctx.CheckbuildFile(buildOutput.outputFile)
 		if buildOutput.kytheFile != nil {
 			mod.kytheFiles = append(mod.kytheFiles, buildOutput.kytheFile)
@@ -1247,6 +1442,7 @@ func (mod *Module) GenerateAndroidBuildActions(actx android.ModuleContext) {
 		linkableInfo.StubsVersion = lib.StubsVersion()
 	}
 	linkableInfo.FuzzDependencies = cc.PropagateSharedLibraryFuzzerDependencies(ctx, android.OptionalPath{}, false)
+	linkableInfo.SAbiDumpFiles = mod.sAbiDumpFiles
 
 	android.SetProvider(ctx, cc.LinkableInfoProvider, linkableInfo)
 
@@ -1258,7 +1454,11 @@ func (mod *Module) GenerateAndroidBuildActions(actx android.ModuleContext) {
 		DocTimestampFile:              mod.docTimestampFile,
 		CollectDoc:                    config.DocConfigForDir(ctx.ModuleDir()),
 	}
+	if mod.docTimestampFile.Valid() {
+		rustInfo.DocPartsDir = android.OptionalPathForPath(android.PathForModuleOut(ctx, "doc.parts"))
+	}
 	if mod.compiler != nil {
+		compilerProps := mod.compiler.baseCompilerProps()
 		rustInfo.CompilerInfo = &CompilerInfo{
 			NoStdlibs:              mod.compiler.noStdlibs(),
 			CrateName:              mod.compiler.crateName(),
@@ -1270,6 +1470,7 @@ func (mod *Module) GenerateAndroidBuildActions(actx android.ModuleContext) {
 			StdLinkageForNonDevice: mod.compiler.stdLinkage(false),
 			BuildTarget:            mod.compiler.unstrippedOutputFilePath(),
 			CheckTarget:            mod.compiler.checkJsonFilePath(),
+			Srcs:                   android.PathsForModuleSrc(ctx, compilerProps.Srcs.GetOrDefault(ctx, nil)),
 		}
 		if lib, ok := mod.compiler.(libraryInterface); ok {
 			rustInfo.CompilerInfo.LibraryInfo = &LibraryInfo{
@@ -1385,7 +1586,7 @@ func (mod *Module) setSymbolsInfoProvider(ctx android.ModuleContext) {
 			infos.AppendSymbols(mod.getSymbolInfo(ctx, mod.sanitize, mod.baseSymbolInfo(ctx)))
 		}
 
-		cc.CopySymbolsAndSetSymbolsInfoProvider(ctx, infos)
+		cc.CopySymbolsAndAppendSymbolicOutputInfo(ctx, infos)
 	}
 }
 
@@ -1460,6 +1661,9 @@ func (mod *Module) deps(ctx DepsContext) Deps {
 	deps.Rustlibs = android.LastUniqueStrings(deps.Rustlibs)
 	deps.NoStdRlibs = android.LastUniqueStrings(deps.NoStdRlibs)
 	deps.ProcMacros = android.LastUniqueStrings(deps.ProcMacros)
+	deps.HeaderLibs = android.LastUniqueStrings(deps.HeaderLibs)
+	deps.ExportedHeaderLibs = android.LastUniqueStrings(deps.ExportedHeaderLibs)
+	deps.LlndkHeaderLibs = android.LastUniqueStrings(deps.LlndkHeaderLibs)
 	deps.SharedLibs = android.LastUniqueStrings(deps.SharedLibs)
 	deps.StaticLibs = android.LastUniqueStrings(deps.StaticLibs)
 	deps.Stdlibs = android.LastUniqueStrings(deps.Stdlibs)
@@ -1525,6 +1729,16 @@ func IsRlibDepTag(depTag blueprint.DependencyTag) bool {
 	return ok && tag == rlibDepTag
 }
 
+func IsDataBinDepTag(depTag blueprint.DependencyTag) bool {
+	tag, ok := depTag.(dependencyTag)
+	return ok && tag == dataBinDepTag
+}
+
+func IsDataLibDepTag(depTag blueprint.DependencyTag) bool {
+	tag, ok := depTag.(dependencyTag)
+	return ok && tag == dataLibDepTag
+}
+
 type autoDep struct {
 	variation string
 	depTag    dependencyTag
@@ -1577,7 +1791,11 @@ func (mod *Module) Prebuilt() *android.Prebuilt {
 }
 
 func (mod *Module) Symlinks() []string {
-	// TODO update this to return the list of symlinks when Rust supports defining symlinks
+	if p, ok := mod.compiler.(interface {
+		symlinkList() []string
+	}); ok {
+		return p.symlinkList()
+	}
 	return nil
 }
 
@@ -1635,6 +1853,10 @@ func (mod *Module) depsToPaths(ctx android.ModuleContext) (PathDeps, []string) {
 		depTag := ctx.OtherModuleDependencyTag(dep)
 		modStdLinkage := mod.compiler.stdLinkage(ctx.Device())
 
+		if depTag == android.HostToolDepTag {
+			return
+		}
+
 		if _, exists := skipModuleList[depName]; exists {
 			return
 		}
@@ -1650,6 +1872,11 @@ func (mod *Module) depsToPaths(ctx android.ModuleContext) (PathDeps, []string) {
 		if hasRustInfo && !linkableInfo.Static && !linkableInfo.Shared {
 			//Handle Rust Modules
 			makeLibName := rustMakeLibName(rustInfo, linkableInfo, commonInfo, depName+rustInfo.RustSubName)
+
+			if protoInfo, hasProtoInfo := android.OtherModuleProvider(ctx, dep, RustProtoInfoProvider); hasProtoInfo {
+				depPaths.RustProtoDeps = append(depPaths.RustProtoDeps, protoInfo.protoFiles...)
+				depPaths.RustProtoIncludeDirs = append(depPaths.RustProtoIncludeDirs, protoInfo.includeDirs...)
+			}
 
 			switch {
 			case depTag == dylibDepTag:
@@ -1938,6 +2165,21 @@ func (mod *Module) depsToPaths(ctx android.ModuleContext) (PathDeps, []string) {
 				depPaths.depSystemIncludePaths = append(depPaths.depSystemIncludePaths, exportedInfo.SystemIncludeDirs...)
 				depPaths.depGeneratedHeaders = append(depPaths.depGeneratedHeaders, exportedInfo.GeneratedHeaders...)
 				mod.Properties.AndroidMkHeaderLibs = append(mod.Properties.AndroidMkHeaderLibs, makeLibName)
+
+				if cc.IsReexportedHeader(depTag) {
+					if mod.IsLlndk() {
+						depPaths.reexportedLlndkIncludeDirs = append(depPaths.reexportedLlndkIncludeDirs, exportedInfo.IncludeDirs...)
+						depPaths.reexportedLlndkSystemIncludeDirs = append(depPaths.reexportedLlndkSystemIncludeDirs, exportedInfo.SystemIncludeDirs...)
+					} else {
+						depPaths.reexportedHeaderLibHeaders = append(depPaths.reexportedHeaderLibHeaders, exportedInfo.IncludeDirs...)
+					}
+
+				}
+			case depTag == cc.LlndkHeaderLibTag:
+				exportedInfo, _ := android.OtherModuleProvider(ctx, dep, cc.FlagExporterInfoProvider)
+				depPaths.LlndkIncludeDirs = append(depPaths.LlndkIncludeDirs, exportedInfo.IncludeDirs...)
+				depPaths.LlndkSystemIncludeDirs = append(depPaths.LlndkSystemIncludeDirs, exportedInfo.SystemIncludeDirs...)
+
 			case depTag == cc.CrtBeginDepTag:
 				depPaths.CrtBegin = append(depPaths.CrtBegin, ccLibPath.Path())
 			case depTag == cc.CrtEndDepTag:
@@ -2054,6 +2296,9 @@ func (mod *Module) depsToPaths(ctx android.ModuleContext) (PathDeps, []string) {
 	depPaths.reexportedWholeCcRlibDeps = android.FirstUniqueFunc(depPaths.reexportedWholeCcRlibDeps, cc.EqRustRlibDeps)
 	depPaths.ccRlibDeps = android.FirstUniqueFunc(depPaths.ccRlibDeps, cc.EqRustRlibDeps)
 
+	depPaths.RustProtoDeps = android.FirstUniquePaths(depPaths.RustProtoDeps)
+	depPaths.RustProtoIncludeDirs = android.FirstUniqueStrings(depPaths.RustProtoIncludeDirs)
+
 	makeNames := append(mod.transitiveAndroidMkSharedLibs.ToList(), mod.Properties.AndroidMkDylibs...)
 	return depPaths, makeNames
 }
@@ -2075,6 +2320,10 @@ func (mod *Module) InstallInVendorRamdisk() bool {
 
 func (mod *Module) InstallInRecovery() bool {
 	return mod.InRecovery()
+}
+
+func (mod *Module) InstallInOtaRecoveryRamdisk() bool {
+	return mod.InOtaRecoveryRamdisk()
 }
 
 func linkPathFromFilePath(filepath android.Path) string {
@@ -2278,7 +2527,32 @@ func (mod *Module) DepsMutator(actx android.BottomUpMutatorContext) {
 		}, depTag, lib)
 	}
 
+	// Modules which use the Header_libs property are SourceProviders, which never
+	// produce rust_ffi modules and thus can never be a stubs module. Thus we don't
+	// have to handle the IsStubs() case as we do for Exported_header_libs.
 	actx.AddVariationDependencies(nil, cc.HeaderDepTag(), deps.HeaderLibs...)
+
+	for _, lib := range deps.ExportedHeaderLibs {
+		// This isn't combined as in CC with HeaderLibs because these
+		// properties are used for different purposes. HeaderLibs is
+		// used for rust_bindgen modules, whereas this is used for rust_ffi
+		depTag := cc.ReexportedHeaderDepTag()
+		if mod.IsStubs() {
+			actx.AddFarVariationDependencies(append(ctx.Target().Variations(), mod.ImageVariation()),
+				depTag, lib)
+		} else {
+			actx.AddVariationDependencies(nil, depTag, lib)
+		}
+	}
+
+	// If this module is an LLNDK implementation library, let it depend on LlndkHeaderLibs.
+	if mod.ImageVariation().Variation == android.CoreVariation && mod.Device() &&
+		mod.Target().NativeBridge == android.NativeBridgeDisabled {
+		actx.AddVariationDependencies(
+			[]blueprint.Variation{{Mutator: "image", Variation: android.VendorVariation}},
+			cc.LlndkHeaderLibTag,
+			deps.LlndkHeaderLibs...)
+	}
 
 	crtVariations := cc.GetCrtVariations(ctx, mod)
 	for _, crt := range deps.CrtBegin {
@@ -2317,6 +2591,10 @@ func (mod *Module) DepsMutator(actx android.BottomUpMutatorContext) {
 	actx.AddFarVariationDependencies(ctx.Config().BuildOSTarget.Variations(), procMacroDepTag, deps.ProcMacros...)
 
 	mod.afdo.addDep(ctx, actx)
+
+	if mod.IsStubs() {
+		ctx.AddHostToolDependencies("ndk_api_coverage_parser")
+	}
 }
 
 func BeginMutator(ctx android.BottomUpMutatorContext) {

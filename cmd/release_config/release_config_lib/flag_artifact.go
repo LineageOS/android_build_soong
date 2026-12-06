@@ -53,8 +53,8 @@ type FlagArtifact struct {
 // Key is flag name.
 type FlagArtifacts map[string]*FlagArtifact
 
-func FlagArtifactFactory(declPath string, dirIndex int) (fa *FlagArtifact, err error) {
-	fd, err := FlagDeclarationFactory(declPath)
+func FlagArtifactFactory(fUsage *FileUsageContext, declPath string, dirIndex int, defaultContainers []string) (fa *FlagArtifact, err error) {
+	fd, err := FlagDeclarationFactory(fUsage, declPath, defaultContainers)
 	if err != nil {
 		return nil, err
 	}
@@ -69,14 +69,19 @@ func FlagArtifactFactory(declPath string, dirIndex int) (fa *FlagArtifact, err e
 		fa.Value = fd.GetValue()
 		fa.Traces = append(fa.Traces, &rc_proto.Tracepoint{Source: source, Value: fa.Value})
 	}
+	if fa.Redacted {
+		return nil, fmt.Errorf("%s may not be redacted by default.", *fa.FlagDeclaration.Name)
+	}
 	return fa, nil
 }
 
-func FlagArtifactsFactory(artifactsPath string) *FlagArtifacts {
+func FlagArtifactsFactory(fUsage *FileUsageContext, artifactsPath string) (*FlagArtifacts, error) {
 	ret := make(FlagArtifacts)
 	if artifactsPath != "" {
 		fas := &rc_proto.FlagArtifacts{}
-		LoadMessage(artifactsPath, fas)
+		if err := LoadMessage(fUsage, artifactsPath, fas); err != nil {
+			return nil, err
+		}
 		for _, fa_pb := range fas.Flags {
 			fa := &FlagArtifact{}
 			fa.FlagDeclaration = fa_pb.GetFlagDeclaration()
@@ -89,7 +94,7 @@ func FlagArtifactsFactory(artifactsPath string) *FlagArtifacts {
 			ret[*fa.FlagDeclaration.Name] = fa
 		}
 	}
-	return &ret
+	return &ret, nil
 }
 
 func (fas *FlagArtifacts) SortedFlagNames() []string {
@@ -126,14 +131,16 @@ func (fa *FlagArtifact) GenerateFlagDeclarationArtifact() *rc_proto.FlagDeclarat
 	return ret
 }
 
-func FlagDeclarationArtifactsFactory(path string) *rc_proto.FlagDeclarationArtifacts {
+func FlagDeclarationArtifactsFactory(fUsage *FileUsageContext, path string) (*rc_proto.FlagDeclarationArtifacts, error) {
 	ret := &rc_proto.FlagDeclarationArtifacts{}
 	if path != "" {
-		LoadMessage(path, ret)
+		if err := LoadMessage(fUsage, path, ret); err != nil {
+			return nil, err
+		}
 	} else {
 		ret.FlagDeclarationArtifactList = []*rc_proto.FlagDeclarationArtifact{}
 	}
-	return ret
+	return ret, nil
 }
 
 func (fas *FlagArtifacts) GenerateFlagDeclarationArtifacts(intermediates []*rc_proto.FlagDeclarationArtifacts) *rc_proto.FlagDeclarationArtifacts {

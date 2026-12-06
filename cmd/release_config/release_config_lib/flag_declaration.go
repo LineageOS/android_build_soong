@@ -22,12 +22,18 @@ import (
 	rc_proto "android/soong/cmd/release_config/release_config_proto"
 )
 
-func FlagDeclarationFactory(protoPath string) (fd *rc_proto.FlagDeclaration, err error) {
+func FlagDeclarationFactory(fUsage *FileUsageContext, protoPath string, defaultContainers []string) (fd *rc_proto.FlagDeclaration, err error) {
 	fd = &rc_proto.FlagDeclaration{}
 	if protoPath == "" {
 		return fd, nil
 	}
-	LoadMessage(protoPath, fd)
+	if err = LoadMessage(fUsage, protoPath, fd); err != nil {
+		return nil, err
+	}
+
+	if fd.Containers == nil {
+		fd.Containers = defaultContainers
+	}
 
 	switch {
 	case fd.Name == nil:

@@ -203,19 +203,6 @@ var (
 		Description: "app bundle",
 	}, "abi", "config")
 
-	diffApexContentRule = pctx.StaticRule("diffApexContentRule", blueprint.RuleParams{
-		Command2: blueprint.NewCommand(
-			`diff --unchanged-group-format='' \`,
-			`--changed-group-format='%<' \`,
-			`${image_content_file} ${allowed_files_file} || (`,
-			android.Echo, ` "New unexpected files were added to ${apex_module_name}." `,
-			` "To fix the build run following command:" && `,
-			android.Echo, ` "system/apex/tools/update_allowed_list.sh ${allowed_files_file} ${image_content_file}" && `,
-			`exit 1); `, android.Touch, ` ${out}`,
-		),
-		Description: "Diff ${image_content_file} and ${allowed_files_file}",
-	}, "image_content_file", "allowed_files_file", "apex_module_name")
-
 	generateAPIsUsedbyApexRule = pctx.StaticRule("generateAPIsUsedbyApexRule", blueprint.RuleParams{
 		Command2: blueprint.NewCommand(
 			android.Rm, ` -rf ${out}.image && `, android.Mkdir, ` -p ${out}.image && `,
@@ -233,11 +220,11 @@ var (
 	apexSepolicyTestsRule = pctx.StaticRule("apexSepolicyTestsRule", blueprint.RuleParams{
 		Command2: blueprint.NewCommand(
 			apex_ls, ` -Z ${in} > ${out}.fc`,
-			` &&`, apex_sepolicy_tests, ` -f ${out}.fc --partition ${partition_tag}`,
+			` &&`, apex_sepolicy_tests, ` -f ${out}.fc --partition ${partition_tag} --apex_name ${apex_name}`,
 			` &&`, android.Touch, ` ${out}`,
 		),
 		Description: "run apex_sepolicy_tests",
-	}, "partition_tag")
+	}, "partition_tag", "apex_name")
 
 	apexLinkerconfigValidationRule = pctx.StaticRule("apexLinkerconfigValidationRule", blueprint.RuleParams{
 		Command2: blueprint.NewCommand(
@@ -479,8 +466,8 @@ func (a *apexBundle) buildFileContexts(ctx android.ModuleContext) android.Path {
 
 	labelForRoot := "u:object_r:system_file:s0"
 	labelForManifest := "u:object_r:system_file:s0"
-	if a.SocSpecific() && !a.vndkApex {
-		// APEX on /vendor should label ./ and ./apex_manifest.pb as vendor file.
+	if (a.SocSpecific() || a.DeviceSpecific()) && !a.vndkApex {
+		// APEX on /vendor or /odm should label ./ and ./apex_manifest.pb as vendor file.
 		labelForRoot = "u:object_r:vendor_file:s0"
 		labelForManifest = "u:object_r:vendor_apex_metadata_file:s0"
 	}
@@ -494,7 +481,7 @@ func (a *apexBundle) buildFileContexts(ctx android.ModuleContext) android.Path {
 	rule.Command().BuiltTool("echo").Text("/apex_manifest\\\\.pb").Text(labelForManifest).Text(">>").Output(output)
 	rule.Command().BuiltTool("echo").Text("/").Text(labelForRoot).Text(">>").Output(output)
 
-	rule.Build("file_contexts."+a.Name(), "Generate file_contexts")
+	rule.Build("apex_file_contexts", "Generate file_contexts")
 	return output
 }
 
@@ -517,7 +504,7 @@ func (a *apexBundle) buildInstalledFilesFile(ctx android.ModuleContext, builtApe
 		BuiltTool("sort").
 		Text("-nr > ").
 		Output(output)
-	rule.Build("installed-files."+a.Name(), "Installed files")
+	rule.Build("apex_installed_files", "Installed files")
 	return output
 }
 
@@ -674,11 +661,11 @@ func (a *apexBundle) buildApex(ctx android.ModuleContext) {
 	// TODO(jiyong): use the RuleBuilder
 	var copyCommands []string
 	var implicitInputs []android.Path
-	rmCmd, _, _ := android.Rm.GetValueAndDeps(ctx.Config())
-	mkdirCmd, _, _ := android.Mkdir.GetValueAndDeps(ctx.Config())
-	lnCmd, _, _ := android.Ln.GetValueAndDeps(ctx.Config())
-	cpCmd, _, _ := android.Cp.GetValueAndDeps(ctx.Config())
-	zipSyncCmd, _, _ := android.ZipSync.GetValueAndDeps(ctx.Config())
+	rmCmd, _, _, _ := android.Rm.GetValueAndDeps(ctx.Config())
+	mkdirCmd, _, _, _ := android.Mkdir.GetValueAndDeps(ctx.Config())
+	lnCmd, _, _, _ := android.Ln.GetValueAndDeps(ctx.Config())
+	cpCmd, _, _, _ := android.Cp.GetValueAndDeps(ctx.Config())
+	zipSyncCmd, _, _, _ := android.ZipSync.GetValueAndDeps(ctx.Config())
 	apexDir := android.PathForModuleInPartitionInstall(ctx, "apex", apexName)
 	for _, fi := range a.filesInfo {
 		destPath := imageDir.Join(ctx, fi.path()).String()
@@ -693,7 +680,7 @@ func (a *apexBundle) buildApex(ctx android.ModuleContext) {
 
 		// Copy the built file to the directory. But if the symlink optimization is turned
 		// on, place a symlink to the corresponding file in /system partition instead.
-		if a.linkToSystemLib && fi.transitiveDep && fi.availableToPlatform() {
+		if fi.linkToSystemLib {
 			pathOnDevice := filepath.Join("/", fi.partition, fi.path())
 			copyCommands = append(copyCommands, lnCmd+" -sfn "+pathOnDevice+" "+destPath)
 		} else {
@@ -758,48 +745,6 @@ func (a *apexBundle) buildApex(ctx android.ModuleContext) {
 		ctx.SetLicenseInstallMap(installs)
 	}
 
-	////////////////////////////////////////////////////////////////////////////////////////////
-	// Step 1.a: Write the list of files in this APEX to a txt file and compare it against
-	// the allowed list given via the allowed_files property. Build fails when the two lists
-	// differ.
-	//
-	// TODO(jiyong): consider removing this. Nobody other than com.android.apex.cts.shim.* seems
-	// to be using this at this moment. Furthermore, this looks very similar to what
-	// buildInstalledFilesFile does. At least, move this to somewhere else so that this doesn't
-	// hurt readability.
-	if a.overridableProperties.Allowed_files != nil {
-		// Build content.txt
-		var contentLines []string
-		imageContentFile := android.PathForModuleOut(ctx, "content.txt")
-		contentLines = append(contentLines, "./apex_manifest.pb")
-		minSdkVersion := a.minSdkVersion(ctx)
-		if minSdkVersion.EqualTo(android.SdkVersion_Android10) {
-			contentLines = append(contentLines, "./apex_manifest.json")
-		}
-		for _, fi := range a.filesInfo {
-			contentLines = append(contentLines, "./"+fi.path())
-		}
-		sort.Strings(contentLines)
-		android.WriteFileRule(ctx, imageContentFile, strings.Join(contentLines, "\n"))
-		implicitInputs = append(implicitInputs, imageContentFile)
-
-		// Compare content.txt against allowed_files.
-		allowedFilesFile := android.PathForModuleSrc(ctx, proptools.String(a.overridableProperties.Allowed_files))
-		phonyOutput := android.PathForModuleOut(ctx, a.Name()+"-diff-phony-output")
-		ctx.Build(pctx, android.BuildParams{
-			Rule:        diffApexContentRule,
-			Implicits:   implicitInputs,
-			Output:      phonyOutput,
-			Description: "diff apex image content",
-			Args: map[string]string{
-				"allowed_files_file": allowedFilesFile.String(),
-				"image_content_file": imageContentFile.String(),
-				"apex_module_name":   a.Name(),
-			},
-		})
-		implicitInputs = append(implicitInputs, phonyOutput)
-	}
-
 	unsignedOutputFile := android.PathForModuleOut(ctx, a.Name()+suffix+".unsigned")
 	outHostBinDir := ctx.Config().HostToolPath(ctx, "").String()
 	prebuiltSdkToolsBinDir := filepath.Join("prebuilts", "sdk", "tools", runtime.GOOS, "bin")
@@ -848,22 +793,41 @@ func (a *apexBundle) buildApex(ctx android.ModuleContext) {
 	// bundletool doesn't understand what "current" is. We need to transform it to
 	// codename
 	if moduleMinSdkVersion.IsCurrent() || moduleMinSdkVersion.IsNone() {
-		minSdkVersion = ctx.Config().DefaultAppTargetSdk(ctx).String()
-
-		if useApiFingerprint, fingerprintMinSdkVersion, fingerprintDeps :=
-			java.UseApiFingerprint(ctx); useApiFingerprint {
-			minSdkVersion = fingerprintMinSdkVersion
-			implicitInputs = append(implicitInputs, fingerprintDeps)
+		if ctx.Config().PlatformSdkFinal() && (a.SocSpecific() || a.DeviceSpecific()) {
+			// Vendor APEX should map "current" to the SDK version of the current Vendor API Level
+			sdkVersion, err := android.GetSdkVersionForVendorApiLevel(ctx.Config().VendorApiLevel())
+			if err != nil {
+				ctx.ModuleErrorf("Can't map Vendor API Level %q to SDK Version: %s",
+					ctx.Config().VendorApiLevel(), err)
+			}
+			minSdkVersion = sdkVersion.String()
+		} else {
+			minSdkVersion = ctx.Config().DefaultAppTargetSdk(ctx).String()
+			if useApiFingerprint, fingerprintMinSdkVersion, fingerprintDeps :=
+				java.UseApiFingerprint(ctx); useApiFingerprint {
+				minSdkVersion = fingerprintMinSdkVersion
+				implicitInputs = append(implicitInputs, fingerprintDeps)
+			}
 		}
 	}
-	// apex module doesn't have a concept of target_sdk_version, hence for the time
-	// being targetSdkVersion == default targetSdkVersion of the branch.
-	targetSdkVersion := strconv.Itoa(ctx.Config().DefaultAppTargetSdk(ctx).FinalOrFutureInt())
-
-	if useApiFingerprint, fingerprintTargetSdkVersion, fingerprintDeps :=
-		java.UseApiFingerprint(ctx); useApiFingerprint {
-		targetSdkVersion = fingerprintTargetSdkVersion
-		implicitInputs = append(implicitInputs, fingerprintDeps)
+	var targetSdkVersion string
+	if ctx.Config().PlatformSdkFinal() && (a.SocSpecific() || a.DeviceSpecific()) {
+		// Vendor APEX use the SDK version of the current Vendor API Level as target_sdk_version
+		sdkVersion, err := android.GetSdkVersionForVendorApiLevel(ctx.Config().VendorApiLevel())
+		if err != nil {
+			ctx.ModuleErrorf("Can't map Vendor API Level %q to SDK Version: %s",
+				ctx.Config().VendorApiLevel(), err)
+		}
+		targetSdkVersion = sdkVersion.String()
+	} else {
+		// apex module doesn't have a concept of target_sdk_version, hence for the time
+		// being targetSdkVersion == default targetSdkVersion of the branch.
+		targetSdkVersion = strconv.Itoa(ctx.Config().DefaultAppTargetSdk(ctx).FinalOrFutureInt())
+		if useApiFingerprint, fingerprintTargetSdkVersion, fingerprintDeps :=
+			java.UseApiFingerprint(ctx); useApiFingerprint {
+			targetSdkVersion = fingerprintTargetSdkVersion
+			implicitInputs = append(implicitInputs, fingerprintDeps)
+		}
 	}
 	optFlags = append(optFlags, "--target_sdk_version "+targetSdkVersion)
 	optFlags = append(optFlags, "--min_sdk_version "+minSdkVersion)
@@ -1044,20 +1008,12 @@ func (a *apexBundle) buildApex(ctx android.ModuleContext) {
 
 	////////////////////////////////////////////////////////////////////////////////////
 	// Step 4: Sign the APEX using signapk
+	// APEX files should be aligned as APK but with an additional requirement:
+	// the apex_payload.img should be at a 16k boundary, which is handled by signapk.
 	signedOutputFile := android.PathForModuleOut(ctx, a.Name()+suffix)
 
 	pem, key := a.getCertificateAndPrivateKey(ctx)
-	rule := java.Signapk
-	args := map[string]string{
-		"certificates": pem.String() + " " + key.String(),
-		"flags":        "--disable-v1 -a 4096 --align-file-size", //alignment
-	}
 	implicits := android.Paths{pem, key}
-	if ctx.Config().UseREWrapper() && ctx.Config().IsEnvTrue("RBE_SIGNAPK") {
-		rule = java.SignapkRE
-		args["implicits"] = strings.Join(implicits.Strings(), ",")
-		args["outCommaList"] = signedOutputFile.String()
-	}
 	var validations android.Paths
 	validations = append(validations, runApexLinkerconfigValidation(ctx, signedOutputFile, imageZipOut))
 	if !a.skipValidation(apexSepolicyTests) && android.InList(a.payloadFsType, []fsType{ext4, erofs}) {
@@ -1071,12 +1027,15 @@ func (a *apexBundle) buildApex(ctx android.ModuleContext) {
 		validations = append(validations, runApexHostVerifier(ctx, a, signedOutputFile))
 	}
 	ctx.Build(pctx, android.BuildParams{
-		Rule:        rule,
+		Rule:        java.Signapk,
 		Description: "signapk",
 		Output:      signedOutputFile,
 		Input:       unsignedOutputFile,
 		Implicits:   implicits,
-		Args:        args,
+		Args: map[string]string{
+			"certificates": pem.String() + " " + key.String(),
+			"flags":        "--disable-v1 --align-file-size",
+		},
 		Validations: validations,
 	})
 	if suffix == imageApexSuffix {
@@ -1107,16 +1066,16 @@ func (a *apexBundle) buildApex(ctx android.ModuleContext) {
 		compressRule.Build("compressRule", "Generate unsigned compressed APEX file")
 
 		signedCompressedOutputFile := android.PathForModuleOut(ctx, a.Name()+imageCapexSuffix)
-		if ctx.Config().UseREWrapper() && ctx.Config().IsEnvTrue("RBE_SIGNAPK") {
-			args["outCommaList"] = signedCompressedOutputFile.String()
-		}
 		ctx.Build(pctx, android.BuildParams{
-			Rule:        rule,
+			Rule:        java.Signapk,
 			Description: "sign compressedApex",
 			Output:      signedCompressedOutputFile,
 			Input:       unsignedCompressedOutputFile,
 			Implicits:   implicits,
-			Args:        args,
+			Args: map[string]string{
+				"certificates": pem.String() + " " + key.String(),
+				"flags":        "--disable-v1 -a 4096 --align-file-size", //alignment
+			},
 		})
 		a.outputFile = signedCompressedOutputFile
 		installSuffix = imageCapexSuffix
@@ -1401,6 +1360,7 @@ func runApexSepolicyTests(ctx android.ModuleContext, a *apexBundle, apexFile and
 		Output: timestamp,
 		Args: map[string]string{
 			"partition_tag": a.partition(),
+			"apex_name":     ctx.ModuleName(),
 		},
 	})
 	return timestamp

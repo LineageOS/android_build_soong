@@ -63,6 +63,52 @@ func TestFlagValueFactory(t *testing.T) {
 			},
 			err: fmt.Errorf("does not set name"),
 		},
+		{
+			name:      "missingValue",
+			protoPath: "build/release/flag_values/test/RELEASE_FOO.textproto",
+			data:      []byte(`name: "RELEASE_FOO"`),
+			expected: rc_proto.FlagValue{
+				Name: proto.String("RELEASE_FOO"),
+			},
+			err: fmt.Errorf("neither sets a value nor redacts"),
+		},
+		{
+			name:      "reservedFlag",
+			protoPath: "build/release/flag_values/test/RELEASE_ACONFIG_VALUE_SETS.textproto",
+			data:      []byte(`name: "RELEASE_ACONFIG_VALUE_SETS" value {string_value: "BAR"}`),
+			expected: rc_proto.FlagValue{
+				Name:  proto.String("RELEASE_ACONFIG_VALUE_SETS"),
+				Value: &rc_proto.Value{Val: &rc_proto.Value_StringValue{"BAR"}},
+			},
+			err: fmt.Errorf("is a reserved build flag"),
+		},
+		{
+			name:      "incorrectFlagName",
+			protoPath: "build/release/flag_values/test/RELEASE_FOO.textproto",
+			data:      []byte(`name: "RELEASE_BAR" value {string_value: "BAR"}`),
+			expected: rc_proto.FlagValue{
+				Name:  proto.String("RELEASE_BAR"),
+				Value: &rc_proto.Value{Val: &rc_proto.Value_StringValue{"BAR"}},
+			},
+			err: fmt.Errorf("incorrectly sets value for flag RELEASE_BAR"),
+		},
+		{
+			name:      "redacted",
+			protoPath: "build/release/flag_values/test/RELEASE_FOO.textproto",
+			data:      []byte(`name: "RELEASE_FOO" redacted: true`),
+			expected: rc_proto.FlagValue{
+				Name:     proto.String("RELEASE_FOO"),
+				Redacted: proto.Bool(true),
+			},
+			err: nil,
+		},
+		{
+			name:      "badProto",
+			protoPath: "build/release/flag_values/test/RELEASE_FOO.textproto",
+			data:      []byte(`invalid_field: "BAR"`),
+			expected:  rc_proto.FlagValue{},
+			err:       fmt.Errorf("unknown field"),
+		},
 	}
 	for _, tc := range testCases {
 		var err error
@@ -74,7 +120,9 @@ func TestFlagValueFactory(t *testing.T) {
 		if err = os.WriteFile(path, tc.data, 0644); err != nil {
 			t.Fatal(err)
 		}
-		actual, err := FlagValueFactory(path)
+		fUsage := FileUsageFactory()
+		actual, err := FlagValueFactory(fUsage, path)
+		fUsage.Finish()
 		if tc.err == nil {
 			android.AssertSame(t, "Expected %v got %v", tc.err, err)
 			tc.assertProtoEqual(t, &tc.expected, &actual.proto)

@@ -86,8 +86,8 @@ class RunToolWithLoggingTest(unittest.TestCase):
 
     test_tool.assert_called_once_with_args("arg1 arg2")
     expected_logger_args = (
-        "--tool_tag=FAKE_TOOL --start_timestamp=\d+\.\d+ --end_timestamp="
-        "\d+\.\d+ --tool_args=arg1 arg2 --exit_code=0"
+        r"--tool_tag=FAKE_TOOL --start_timestamp=\d+\.\d+ --end_timestamp="
+        r"\d+\.\d+ --tool_args=arg1 arg2 --exit_code=0"
     )
     test_logger.assert_called_once_with_args(expected_logger_args)
 
@@ -159,8 +159,8 @@ class RunToolWithLoggingTest(unittest.TestCase):
     self.assertEqual(returncode, INTERRUPTED_RETURN_CODE)
 
     expected_logger_args = (
-        "--tool_tag=FAKE_TOOL --start_timestamp=\d+\.\d+ --end_timestamp="
-        "\d+\.\d+ --tool_args=arg1 arg2 --exit_code=130"
+        r"--tool_tag=FAKE_TOOL --start_timestamp=\d+\.\d+ --end_timestamp="
+        r"\d+\.\d+ --tool_args=arg1 arg2 --exit_code=130"
     )
     test_logger.assert_called_once_with_args(expected_logger_args)
 
@@ -195,7 +195,7 @@ class RunToolWithLoggingTest(unittest.TestCase):
     self._run_script_and_wait(f"""
       export TMPDIR="{self.working_dir.name}"
       export ANDROID_TOOL_LOGGER="{logger_path}"
-      export ANDROID_TOOL_LOGGER_EXTRA_ARGS="--dry_run"
+      export ANDROID_TOOL_LOGGER_EXTRA_ARGS="--dry_run --debug"
       {self.logging_script_path} "FAKE_TOOL" {test_tool.executable} arg1 arg2
     """)
 
@@ -208,7 +208,7 @@ class RunToolWithLoggingTest(unittest.TestCase):
     self._run_script_and_wait(f"""
       export TMPDIR="{self.working_dir.name}"
       export ANDROID_TOOL_LOGGER="{logger_path}"
-      export ANDROID_TOOL_LOGGER_EXTRA_ARGS="--dry_run"
+      export ANDROID_TOOL_LOGGER_EXTRA_ARGS="--dry_run --debug"
       {self.logging_script_path} "FAKE_TOOL" {test_tool.executable} --tool-arg1
     """)
 

@@ -109,6 +109,9 @@ type shBinaryProperties struct {
 	Vendor_ramdisk_available *bool
 
 	// Make this module available when building for recovery.
+	Ota_recovery_ramdisk_available *bool
+
+	// Make this module available when building for recovery.
 	Recovery_available *bool
 
 	// The name of the image this module is built for
@@ -254,7 +257,7 @@ func (s *ShBinary) ProductVariantNeeded(ctx android.ImageInterfaceContext) bool 
 }
 
 func (s *ShBinary) CoreVariantNeeded(ctx android.ImageInterfaceContext) bool {
-	return !s.InstallInRecovery() && !s.InstallInRamdisk() && !s.InstallInVendorRamdisk() && !s.ModuleBase.InstallInVendor()
+	return !s.InstallInRecovery() && !s.InstallInRamdisk() && !s.InstallInVendorRamdisk() && !s.ModuleBase.InstallInOtaRecoveryRamdisk() && !s.ModuleBase.InstallInVendor()
 }
 
 func (s *ShBinary) RamdiskVariantNeeded(ctx android.ImageInterfaceContext) bool {
@@ -263,6 +266,10 @@ func (s *ShBinary) RamdiskVariantNeeded(ctx android.ImageInterfaceContext) bool 
 
 func (s *ShBinary) VendorRamdiskVariantNeeded(ctx android.ImageInterfaceContext) bool {
 	return proptools.Bool(s.properties.Vendor_ramdisk_available) || s.InstallInVendorRamdisk()
+}
+
+func (s *ShBinary) OtaRecoveryRamdiskVariantNeeded(ctx android.ImageInterfaceContext) bool {
+	return proptools.Bool(s.properties.Ota_recovery_ramdisk_available) || s.ModuleBase.InstallInOtaRecoveryRamdisk()
 }
 
 func (s *ShBinary) DebugRamdiskVariantNeeded(ctx android.ImageInterfaceContext) bool {
@@ -293,6 +300,12 @@ func (s *ShBinary) InstallInRamdisk() bool {
 func (s *ShBinary) InstallInVendorRamdisk() bool {
 	return s.ModuleBase.InstallInVendorRamdisk() ||
 		(proptools.Bool(s.properties.Vendor_ramdisk_available) && s.properties.ImageVariation == android.VendorRamdiskVariation)
+}
+
+// Overrides ModuleBase.InstallInOtaRecoveryRamdisk() so that the install rule respects
+// Ota_recovery_ramdisk_available property for vendor ramdisk variant
+func (s *ShBinary) InstallInOtaRecoveryRamdisk() bool {
+	return s.InOtaRecoveryRamdisk()
 }
 
 // Overrides ModuleBase.InstallInRecovery() so that the install rule respects
@@ -643,6 +656,7 @@ func (s *ShTest) AndroidMkEntries() []android.AndroidMkEntries {
 
 func initShBinaryModule(s *ShBinary) {
 	s.AddProperties(&s.properties)
+	s.SetCreateAllSupportedOsVariants(proptools.BoolPtr(true))
 }
 
 // sh_binary is for a shell script or batch file to be installed as an

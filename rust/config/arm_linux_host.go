@@ -58,8 +58,12 @@ func (t *toolchainLinuxArm64) Name() string {
 func (t *toolchainLinuxArm64) ToolchainLinkFlags(ctx ToolchainFlagsContext) cc_config.FlagsWithDeps {
 	// Prepend the lld flags from cc_config so we stay in sync with cc
 	return cc_config.FlagsWithDeps{
-		Flags: "${cc_config.LinuxLdflags} ${cc_config.LinuxArm64Ldflags} " +
-			"${config.LinuxToolchainLinkFlags} ${config.LinuxToolchainArm64LinkFlags}",
+		Flags: []string{
+			"${cc_config.LinuxLdflags}",
+			"${cc_config.LinuxArm64Ldflags}",
+			"${config.LinuxToolchainLinkFlags}",
+			"${config.LinuxToolchainArm64LinkFlags}",
+		},
 	}
 }
 
@@ -79,7 +83,7 @@ func (t *toolchainLinuxMuslArm64) RustTriple() string {
 
 func (t *toolchainLinuxMuslArm64) ToolchainLinkFlags(ctx ToolchainFlagsContext) cc_config.FlagsWithDeps {
 	linuxMusl := cc_config.FlagsWithDeps{
-		Flags: "${config.LinuxMuslToolchainLinkFlags}",
+		Flags: []string{"${config.LinuxMuslToolchainLinkFlags}"},
 	}
 	return t.toolchainLinuxArm64.ToolchainLinkFlags(ctx).Append(linuxMusl)
 }
@@ -120,8 +124,12 @@ func (toolchainLinuxArm64) LibclangRuntimeLibraryArch() string {
 func (t *toolchainLinuxArm) ToolchainLinkFlags(ctx ToolchainFlagsContext) cc_config.FlagsWithDeps {
 	// Prepend the lld flags from cc_config so we stay in sync with cc
 	return cc_config.FlagsWithDeps{
-		Flags: "${cc_config.LinuxLdflags} ${cc_config.LinuxArmLdflags} " +
-			"${config.LinuxToolchainLinkFlags} ${config.LinuxToolchainArmLinkFlags}",
+		Flags: []string{
+			"${cc_config.LinuxLdflags}",
+			"${cc_config.LinuxArmLdflags}",
+			"${config.LinuxToolchainLinkFlags}",
+			"${config.LinuxToolchainArmLinkFlags}",
+		},
 	}
 }
 
@@ -141,7 +149,7 @@ func (t *toolchainLinuxMuslArm) RustTriple() string {
 
 func (t *toolchainLinuxMuslArm) ToolchainLinkFlags(ctx ToolchainFlagsContext) cc_config.FlagsWithDeps {
 	linuxMusl := cc_config.FlagsWithDeps{
-		Flags: "${config.LinuxMuslToolchainLinkFlags}",
+		Flags: []string{"${config.LinuxMuslToolchainLinkFlags}"},
 	}
 	return t.toolchainLinuxArm.ToolchainLinkFlags(ctx).Append(linuxMusl)
 }

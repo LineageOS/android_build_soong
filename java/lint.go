@@ -24,7 +24,6 @@ import (
 	"github.com/google/blueprint/proptools"
 
 	"android/soong/android"
-	"android/soong/java/config"
 	"android/soong/remoteexec"
 )
 
@@ -230,6 +229,8 @@ func (l *linter) deps(ctx android.BottomUpMutatorContext) {
 
 	ctx.AddFarVariationDependencies(ctx.Config().BuildOSCommonTarget.Variations(),
 		extraLintCheckTag, extraCheckModules...)
+
+	ctx.AddHostToolDependencies("sbox", "soong_zip", "lint", "zipsync", "lint_project_xml", "lint_strict_updatability_checks")
 }
 
 // lintPaths contains the paths to lint's inputs and outputs to make it easier to pass them
@@ -332,16 +333,16 @@ func (l *linter) writeLintProjectXML(ctx android.ModuleContext, rule *android.Ru
 }
 
 func VerifyStrictUpdatabilityChecks(ctx android.ModuleContext, baselines android.Paths) android.Path {
-	rule := android.NewRuleBuilder(pctx, ctx).SandboxDisabled()
+	rule := android.NewRuleBuilder(pctx, ctx)
 	baselineRspFile := android.PathForModuleOut(ctx, "lint_strict_updatability_check_baselines.rsp")
 	outputFile := android.PathForModuleOut(ctx, "lint_strict_updatability_check.stamp")
-	rule.Command().Text("rm -f").Output(outputFile)
+	rule.Command().BuiltTool("rm").Flag("-f").Output(outputFile)
 	rule.Command().
 		BuiltTool("lint_strict_updatability_checks").
 		FlagWithArg("--name ", ctx.ModuleName()).
 		FlagWithRspFileInputList("--baselines ", baselineRspFile, baselines).
 		FlagForEachArg("--disallowed_issues ", updatabilityChecks)
-	rule.Command().Text("touch").Output(outputFile)
+	rule.Command().BuiltTool("touch").Output(outputFile)
 	rule.Build("lint_strict_updatability_checks", "lint strict updatability checks")
 
 	return outputFile
@@ -434,20 +435,11 @@ func (l *linter) lint(ctx android.ModuleContext) {
 	depSets := depSetsBuilder.Build()
 
 	rule := android.NewRuleBuilder(pctx, ctx).
-		SandboxDisabled().
 		Sbox(android.PathForModuleOut(ctx, "lint"),
-			android.PathForModuleOut(ctx, "lint.sbox.textproto"))
-
-	if ctx.Config().UseREWrapper() && ctx.Config().IsEnvTrue("RBE_LINT") {
-		pool := ctx.Config().GetenvWithDefault("RBE_LINT_POOL", "java16")
-		rule.Remoteable(android.RemoteRuleSupports{RBE: true})
-		rule.Rewrapper(&remoteexec.REParams{
-			Labels:          map[string]string{"type": "tool", "name": "lint"},
-			ExecStrategy:    lintRBEExecStrategy(ctx),
-			ToolchainInputs: []string{config.JavaCmd(ctx).String()},
-			Platform:        map[string]string{remoteexec.PoolKey: pool},
+			android.PathForModuleOut(ctx, "lint.sbox.textproto")).
+		Remote(android.RuleBuilderRemoteOptions{
+			Platform: blueprint.RemotePlatformJava16,
 		})
-	}
 
 	if l.manifest == nil {
 		manifest := l.generateManifest(ctx, rule)
@@ -457,15 +449,15 @@ func (l *linter) lint(ctx android.ModuleContext) {
 
 	srcsList := android.PathForModuleOut(ctx, "lint", "lint-srcs.list")
 	srcsListRsp := android.PathForModuleOut(ctx, "lint-srcs.list.rsp")
-	rule.Command().Text("cp").FlagWithRspFileInputList("", srcsListRsp, l.srcs).Output(srcsList).Implicits(l.compile_data)
+	rule.Command().BuiltTool("cp").FlagWithRspFileInputList("", srcsListRsp, l.srcs).Output(srcsList).Implicits(l.compile_data)
 
 	baselines := depSets.Baseline.ToList()
 
 	lintPaths := l.writeLintProjectXML(ctx, rule, srcsList, baselines)
 
-	rule.Command().Text("rm -rf").Flag(lintPaths.cacheDir.String()).Flag(lintPaths.homeDir.String())
-	rule.Command().Text("mkdir -p").Flag(lintPaths.cacheDir.String()).Flag(lintPaths.homeDir.String())
-	rule.Command().Text("rm -f").Output(html).Output(text).Output(xml)
+	rule.Command().BuiltTool("rm").Flag("-rf").Flag(lintPaths.cacheDir.String()).Flag(lintPaths.homeDir.String())
+	rule.Command().BuiltTool("mkdir").Flag("-p").Flag(lintPaths.cacheDir.String()).Flag(lintPaths.homeDir.String())
+	rule.Command().BuiltTool("rm").Flag("-f").Output(html).Output(text).Output(xml)
 
 	files, ok := allLintDatabasefiles[l.compileSdkKind]
 	if !ok {
@@ -480,12 +472,24 @@ func (l *linter) lint(ctx android.ModuleContext) {
 		apiVersionsXMLPath = copiedLintDatabaseFilesPath(ctx, files.apiVersionsCopiedName)
 	}
 
-	cmd := rule.Command()
-
-	cmd.Flag(`JAVA_OPTS="-Xmx8192m --add-opens java.base/java.util=ALL-UNNAMED"`).
+	cmd := rule.Command().
+		Flag(`JAVA_OPTS="-Xmx8192m --add-opens java.base/java.util=ALL-UNNAMED"`).
 		FlagWithArg("ANDROID_SDK_HOME=", lintPaths.homeDir.String()).
 		FlagWithInput("SDK_ANNOTATIONS=", annotationsZipPath).
 		FlagWithInput("LINT_OPTS=-DLINT_API_DATABASE=", apiVersionsXMLPath)
+
+	// TODO(b/475013705): Cleanup awk deps. Ideally add it in lint's bp definition, or at least
+	// add a .ImplicitHostTool() to RuleBuilder to do this more easily.
+	_, awkDeps, awkOrderOnlyDeps, err := android.Awk.GetValueAndDeps(ctx.Config())
+	if err != nil {
+		ctx.ModuleErrorf("Can't get awk deps: %s", err)
+	}
+	if len(awkOrderOnlyDeps) > 0 {
+		ctx.ModuleErrorf("Didn't expect any order-only deps for awk")
+	}
+	for _, awkDep := range awkDeps {
+		cmd.Implicit(android.PathForSource(ctx, awkDep))
+	}
 
 	cmd.BuiltTool("lint").ImplicitTool(ctx.Config().HostJavaToolPath(ctx, "lint.jar")).
 		Flag("--quiet").
@@ -532,12 +536,12 @@ func (l *linter) lint(ctx android.ModuleContext) {
 		FlagWithArg("-C ", cmd.PathForInput(android.PathForSource(ctx))).
 		FlagWithInput("-r ", srcsList)
 
-	cmd.Text("; if [ $EXITCODE != 0 ]; then if [ -e").Input(text).Text("]; then cat").Input(text).Text("; fi; exit $EXITCODE; fi")
+	cmd.Text("; if [ $EXITCODE != 0 ]; then if [ -e").Input(text).Text("]; then ").BuiltTool("cat").Input(text).Text("; fi; exit $EXITCODE; fi")
 
-	rule.Command().Text("rm -rf").Flag(lintPaths.cacheDir.String()).Flag(lintPaths.homeDir.String())
+	rule.Command().BuiltTool("rm").Flag("-rf").Flag(lintPaths.cacheDir.String()).Flag(lintPaths.homeDir.String())
 
 	// The HTML output contains a date, remove it to make the output deterministic.
-	rule.Command().Text(`sed -i.tmp -e 's|Check performed at .*\(</nav>\)|\1|'`).Output(html)
+	rule.Command().BuiltTool("sed").Text(`-i.tmp -e 's|Check performed at .*\(</nav>\)|\1|'`).Output(html)
 
 	rule.Build("lint", "lint")
 
@@ -734,7 +738,17 @@ func (l *lintSingleton) generateLintReportZips(ctx android.SingletonContext) {
 
 func init() {
 	android.RegisterParallelSingletonType("lint",
-		func() android.Singleton { return &lintSingleton{} })
+		func() android.Singleton { return &lintSingleton{} }).
+		SupportsPartial().
+		AddToolDeps("api_versions_public").
+		AddToolDeps("sdk-annotations.zip").
+		AddToolDeps("api_versions_system").
+		AddToolDeps("sdk-annotations-system.zip").
+		AddToolDeps("api_versions_module_lib").
+		AddToolDeps("sdk-annotations-module-lib.zip").
+		AddToolDeps("api_versions_system_server").
+		AddToolDeps("sdk-annotations-system-server.zip").
+		AddToolDeps("soong_zip")
 }
 
 func lintZip(ctx android.BuilderContext, paths android.Paths, outputPath android.WritablePath, validations android.Paths) {
@@ -744,7 +758,7 @@ func lintZip(ctx android.BuilderContext, paths android.Paths, outputPath android
 		return paths[i].String() < paths[j].String()
 	})
 
-	rule := android.NewRuleBuilder(pctx, ctx).SandboxDisabled()
+	rule := android.NewRuleBuilder(pctx, ctx)
 
 	rule.Command().BuiltTool("soong_zip").
 		FlagWithOutput("-o ", outputPath).

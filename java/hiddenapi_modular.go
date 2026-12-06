@@ -20,6 +20,7 @@ import (
 
 	"android/soong/android"
 	"android/soong/dexpreopt"
+	"android/soong/java/config"
 
 	"github.com/google/blueprint"
 )
@@ -333,7 +334,7 @@ var HIDDENAPI_FLAGS_CSV_IMPL_FLAGS = []string{"blocked"}
 // name.
 func buildRuleToGenerateHiddenAPIStubFlagsFile(ctx android.BuilderContext, name, desc string, outputPath android.WritablePath, bootDexJars android.Paths, input HiddenAPIFlagInput, stubFlagSubsets SignatureCsvSubsets) {
 	// Singleton rule which applies hiddenapi on all boot class path dex files.
-	rule := android.NewRuleBuilder(pctx, ctx).SandboxDisabled()
+	rule := android.NewRuleBuilder(pctx, ctx)
 
 	tempPath := tempPathForRestat(ctx, outputPath)
 
@@ -344,7 +345,7 @@ func buildRuleToGenerateHiddenAPIStubFlagsFile(ctx android.BuilderContext, name,
 	dependencyStubDexJars = append(dependencyStubDexJars, input.AdditionalStubDexJarsByScope.StubDexJarsForWidestAPIScope()...)
 
 	command := rule.Command().
-		Tool(ctx.Config().HostToolPath(ctx, "hiddenapi")).
+		BuiltTool("hiddenapi").
 		Text("list").
 		FlagForEachInput("--dependency-stub-dex=", dependencyStubDexJars).
 		FlagForEachInput("--boot-dex=", bootDexJars)
@@ -1001,7 +1002,7 @@ func buildRuleToGenerateHiddenApiFlags(ctx android.BuilderContext, name, desc st
 
 	// Create the rule that will generate the flag files.
 	tempPath := tempPathForRestat(ctx, outputPath)
-	rule := android.NewRuleBuilder(pctx, ctx).SandboxDisabled()
+	rule := android.NewRuleBuilder(pctx, ctx)
 	command := rule.Command().
 		BuiltTool("generate_hiddenapi_lists").
 		FlagWithInput("--csv ", baseFlagsPath).
@@ -1077,7 +1078,7 @@ func buildRuleSignaturePatternsFile(
 
 	patternsFile := android.PathForModuleOut(ctx, hiddenApiSubDir, "signature-patterns.csv")
 	// Create a rule to validate the output from the following rule.
-	rule := android.NewRuleBuilder(pctx, ctx).SandboxDisabled()
+	rule := android.NewRuleBuilder(pctx, ctx)
 
 	// Quote any * in the packages to avoid them being expanded by the shell.
 	quotedSplitPackages := []string{}
@@ -1112,20 +1113,20 @@ func buildRuleRemoveSignaturesWithImplementationFlags(ctx android.BuilderContext
 	name string, desc string, inputPath android.Path, filteredPath android.WritablePath,
 	implementationFlags []string) {
 
-	rule := android.NewRuleBuilder(pctx, ctx).SandboxDisabled()
+	rule := android.NewRuleBuilder(pctx, ctx)
 	implementationFlagPattern := ""
 	for _, implementationFlag := range implementationFlags {
 		implementationFlagPattern = implementationFlagPattern + "," + implementationFlag
 	}
 	rule.Command().
-		Text(`grep -vE "^[^,]+` + implementationFlagPattern + `$"`).Input(inputPath).
+		BuiltTool("grep").Text(`-vE "^[^,]+` + implementationFlagPattern + `$"`).Input(inputPath).
 		Text(">").Output(filteredPath).
 		// Grep's exit code depends on whether it finds anything. It is 0 (build success) when it finds
 		// something and 1 (build failure) when it does not and 2 (when it encounters an error).
 		// However, while it is unlikely it is not an error if this does not find any matches. The
 		// following will only run if the grep does not find something and in that case it will treat
 		// an exit code of 1 as success and anything else as failure.
-		Text("|| test $? -eq 1")
+		Text("|| ").BuiltTool("test").Text("$? -eq 1")
 	rule.Build(name, desc)
 }
 
@@ -1263,8 +1264,9 @@ func buildRuleToGenerateRemovedDexSignatures(ctx android.ModuleContext, suffix s
 
 	output := android.PathForModuleOut(ctx, "module-hiddenapi"+suffix, "removed-dex-signatures.txt")
 
-	rule := android.NewRuleBuilder(pctx, ctx).SandboxDisabled()
+	rule := android.NewRuleBuilder(pctx, ctx)
 	rule.Command().
+		Text(fmt.Sprintf("PATH=%s:$PATH", config.JavaToolchain(ctx))).
 		BuiltTool("metalava").
 		Text("signature-to-dex").
 		Inputs(removedTxtFiles).

@@ -14,6 +14,8 @@
 
 package android
 
+//go:generate go run ../../blueprint/gobtools/codegen
+
 import (
 	"reflect"
 
@@ -27,6 +29,8 @@ type defaultsDependencyTag struct {
 
 var DefaultsDepTag defaultsDependencyTag
 
+// TODO(b/525555730): Expand `copyfrom` annotation usage to additional common properties.
+// @auto-generate: copyfrom
 type defaultsProperties struct {
 	Defaults []string
 }
@@ -274,8 +278,8 @@ func (defaultable *DefaultableModuleBase) applyDefaultProperties(ctx BottomUpMut
 }
 
 func RegisterDefaultsPreArchMutators(ctx RegisterMutatorsContext) {
-	ctx.BottomUp("defaults_deps", defaultsDepsMutator)
-	ctx.BottomUp("defaults", defaultsMutator).UsesCreateModule()
+	ctx.BottomUp("defaults_deps", defaultsDepsMutator).SkipRerunOnDemand()
+	ctx.BottomUp("defaults", defaultsMutator).UsesCreateModule().SkipRerunOnDemand()
 }
 
 func defaultsDepsMutator(ctx BottomUpMutatorContext) {

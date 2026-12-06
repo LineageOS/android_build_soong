@@ -78,7 +78,8 @@ func TestRuntimeResourceOverlay(t *testing.T) {
 	}
 
 	// Check overlay.list output for static_libs dependency.
-	overlayList := android.PathsRelativeToTop(m.Output("aapt2/overlay.list").Inputs)
+	overlayListContent := android.ContentFromFileRuleForTests(t, result.TestContext, m.Output("aapt2/overlay.list"))
+	overlayList := android.StringPathsRelativeToTop(result.TestContext.Config().SoongOutDir(), strings.Fields(overlayListContent))
 	staticLibPackage := "out/soong/.intermediates/bar/android_common/package-res.apk"
 	if !inList(staticLibPackage, overlayList) {
 		t.Errorf("Stactic lib res package %q missing in overlay list: %q", staticLibPackage, overlayList)

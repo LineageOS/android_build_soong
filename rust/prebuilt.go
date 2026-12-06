@@ -16,6 +16,7 @@ package rust
 
 import (
 	"android/soong/android"
+	"strings"
 
 	"github.com/google/blueprint/proptools"
 )
@@ -184,12 +185,18 @@ func (prebuilt *prebuiltLibraryDecorator) compile(ctx ModuleContext, flags Flags
 	linkDirs = android.FirstUniqueInPlace(linkDirs)
 	var linkDirsDeps []android.Path
 	for _, linkDir := range linkDirs {
-		linkDirsDeps = append(linkDirsDeps, android.PathsForModuleSrc(ctx, []string{linkDir + "/*.rlib"})...)
+		linkDirsDeps = append(linkDirsDeps, ctx.CreateNinjaPhonyOnce(android.CNPOArgs{
+			Name:  "rustLinkDir_" + strings.ReplaceAll(linkDir, "/", "_"),
+			Globs: []string{linkDir + "/*.rlib"},
+		}))
 	}
 	prebuilt.flagExporter.exportLinkDirs(linkDirs, linkDirsDeps)
 	prebuilt.flagExporter.setRustProvider(ctx)
 	srcPath := prebuiltPath(ctx, prebuilt)
 	prebuilt.baseCompiler.unstrippedOutputFile = srcPath
+	android.SetProvider(ctx, android.PrebuiltSourceInfoProvider, android.PrebuiltSourceInfo{
+		Srcs: android.PathsForModuleSrc(ctx, prebuilt.Properties.Srcs.GetOrDefault(ctx, nil)),
+	})
 	return buildOutput{outputFile: srcPath}
 }
 
@@ -248,6 +255,9 @@ func (prebuilt *prebuiltProcMacroDecorator) compile(ctx ModuleContext, flags Fla
 	prebuilt.flagExporter.setRustProvider(ctx)
 	srcPath := prebuiltPath(ctx, prebuilt)
 	prebuilt.baseCompiler.unstrippedOutputFile = srcPath
+	android.SetProvider(ctx, android.PrebuiltSourceInfoProvider, android.PrebuiltSourceInfo{
+		Srcs: android.PathsForModuleSrc(ctx, prebuilt.Properties.Srcs.GetOrDefault(ctx, nil)),
+	})
 	return buildOutput{outputFile: srcPath}
 }
 

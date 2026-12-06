@@ -33,6 +33,7 @@ func DefaultsFactory() android.Module {
 		&BaseProperties{},
 		&android.ProtoProperties{},
 		&BinaryProperties{},
+		&MypyProperties{},
 	)
 
 	android.InitDefaultsModule(module)

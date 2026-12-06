@@ -54,6 +54,8 @@ type SystemOtherImageProperties struct {
 type systemOtherImage struct {
 	android.ModuleBase
 	android.DefaultableModuleBase
+	android.PackagingBase
+	blueprint.ModuleUsesIncrementalWalkDeps
 	properties SystemOtherImageProperties
 }
 
@@ -64,8 +66,10 @@ type systemOtherImage struct {
 func SystemOtherImageFactory() android.Module {
 	module := &systemOtherImage{}
 	module.AddProperties(&module.properties)
+	module.PackagingBase.AllowHighPriorityDeps = true
 	android.InitAndroidArchModule(module, android.DeviceSupported, android.MultilibCommon)
 	android.InitDefaultableModule(module)
+	android.InitPackageModule(module)
 	return module
 }
 
@@ -88,6 +92,8 @@ func (m *systemOtherImage) DepsMutator(ctx android.BottomUpMutatorContext) {
 	}
 	ctx.AddDependency(ctx.Module(), systemImageDependencyTag, *m.properties.System_image)
 	ctx.AddDependency(ctx.Module(), dexpreoptDependencyTag, m.properties.Preinstall_dexpreopt_files_from...)
+	ctx.AddHostToolDependencies("build_image", "fec", "fileslist", "fs_config")
+	m.AddDeps(ctx, dependencyTag)
 }
 
 func (m *systemOtherImage) GenerateAndroidBuildActions(ctx android.ModuleContext) {
@@ -99,13 +105,14 @@ func (m *systemOtherImage) GenerateAndroidBuildActions(ctx android.ModuleContext
 	}
 
 	output := android.PathForModuleOut(ctx, "system_other.img")
-	stagingDir := android.PathForModuleOut(ctx, "system_other").OutputPath
+	stagingDir := android.PathForModuleOutDir(ctx, "system_other")
 	stagingDirTimestamp := android.PathForModuleOut(ctx, "staging_dir.timestamp")
 
-	builder := android.NewRuleBuilder(pctx, ctx).SandboxDisabled()
-	builder.Command().Textf("rm -rf %s && mkdir -p %s", stagingDir, stagingDir)
+	builder := android.NewRuleBuilder(pctx, ctx)
+	builder.Command().BuiltTool("rm").Flag("-rf").Text(stagingDir.String())
+	builder.Command().BuiltTool("mkdir").Flag("-p").Text(stagingDir.String())
 
-	specs := make(map[string]android.PackagingSpec)
+	specs := m.GatherPackagingSpecs(ctx)
 	for _, otherPartition := range m.properties.Preinstall_dexpreopt_files_from {
 		dexModule := ctx.GetDirectDepProxyWithTag(otherPartition, dexpreoptDependencyTag)
 		fsInfo, ok := android.OtherModuleProvider(ctx, dexModule, FilesystemProvider)
@@ -123,8 +130,7 @@ func (m *systemOtherImage) GenerateAndroidBuildActions(ctx android.ModuleContext
 		}
 	}
 
-	// TOOD: CopySpecsToDir only exists on PackagingBase, but doesn't use any fields from it. Clean this up.
-	(&android.PackagingBase{}).CopySpecsToDir(ctx, builder, specs, stagingDir)
+	m.CopySpecsToDir(ctx, builder, specs, stagingDir)
 
 	fullInstallPaths := []FullInstallPathInfo{}
 	for _, mod := range android.SortedKeys(specs) {
@@ -139,8 +145,17 @@ func (m *systemOtherImage) GenerateAndroidBuildActions(ctx android.ModuleContext
 
 	platformGenerated := []string{}
 	if len(m.properties.Preinstall_dexpreopt_files_from) > 0 {
-		builtPath := android.PathForModuleOut(ctx, "system_other", "system-other-odex-marker")
-		builder.Command().Textf("touch").Output(builtPath)
+		// To satisfy Siso's directory ownership rules (a directory output owns
+		// its entire tree and cannot contain separately declared file outputs)
+		// and to pass Soong's static dangling rules check, we build to a
+		// private intermediate file outside the staging directory, then copy
+		// it over as raw text without registering it as a Ninja output.
+		// Downstream installation rules automatically read from the intermediate
+		// file via the filesystem provider's metadata.
+		builtPath := android.PathForModuleOut(ctx, "system-other-odex-marker")
+		builder.Command().BuiltTool("touch").Output(builtPath)
+		stagingPath := stagingDir.Join(ctx, "system-other-odex-marker")
+		builder.Command().BuiltTool("cp").Input(builtPath).Text(stagingPath.String())
 		installPath := android.PathForModuleInPartitionInstall(ctx, "system_other", "system-other-odex-marker")
 		fullInstallPaths = append(fullInstallPaths, FullInstallPathInfo{
 			FullInstallPath: installPath,
@@ -148,7 +163,7 @@ func (m *systemOtherImage) GenerateAndroidBuildActions(ctx android.ModuleContext
 		})
 		platformGenerated = append(platformGenerated, installPath.String())
 	}
-	builder.Command().Textf("touch").Output(stagingDirTimestamp)
+	builder.Command().BuiltTool("touch").Output(stagingDirTimestamp).ImplicitDirectoryOutput(stagingDir)
 	builder.Build("assemble_filesystem_staging_dir", "Assemble filesystem staging dir")
 
 	// Most of the time, if build_image were to call a host tool, it accepts the path to the
@@ -168,32 +183,37 @@ func (m *systemOtherImage) GenerateAndroidBuildActions(ctx android.ModuleContext
 		Output: propFile,
 	})
 
-	builder = android.NewRuleBuilder(pctx, ctx).SandboxDisabled()
+	builder = android.NewRuleBuilder(pctx, ctx)
 	builder.Command().
 		Textf("PATH=%s:$PATH", strings.Join(pathToolDirs, ":")).
 		BuiltTool("build_image").
 		Text(stagingDir.String()). // input directory
 		Input(propFile).
 		Implicits(systemInfo.BuildImagePropFileDeps).
-		Implicit(fec).
 		Implicit(stagingDirTimestamp).
+		ImplicitDirectory(stagingDir).
+		ImplicitBuiltTool("fec").
+		ImplicitBuiltTool("du").
+		ImplicitBuiltTool("find").
+		ImplicitBuiltTool("openssl").
 		Output(output).
 		Text(stagingDir.String())
-
 	builder.Build("build_system_other", "build system other")
 
 	fsInfo := FilesystemInfo{
 		Output:              output,
 		RootDir:             stagingDir,
 		ModuleName:          ctx.ModuleName(),
-		FilesystemConfig:    m.generateFilesystemConfig(ctx, stagingDir, stagingDirTimestamp),
+		FilesystemConfig:    m.generateFilesystemConfig(ctx, stagingDir, stagingDirTimestamp, systemInfo.RebasedDir),
 		PropFileForMiscInfo: m.buildPropFileForMiscInfo(ctx),
 		InstalledFilesDepSet: depset.New(
 			depset.POSTORDER,
-			[]InstalledFilesStruct{buildInstalledFiles(ctx, "system-other", stagingDir, output)},
+			[]InstalledFilesStruct{buildInstalledFiles(ctx, "system-other", stagingDir, stagingDir)},
 			nil,
 		),
-		FullInstallPaths: fullInstallPaths,
+		FullInstallPaths:       fullInstallPaths,
+		RootDirTimestamp:       stagingDirTimestamp,
+		PlatformGeneratedFiles: platformGenerated,
 	}
 
 	android.SetProvider(ctx, FilesystemProvider, fsInfo)
@@ -211,16 +231,15 @@ func (m *systemOtherImage) GenerateAndroidBuildActions(ctx android.ModuleContext
 	complianceMetadataInfo.SetPlatformGeneratedFiles(platformGenerated)
 }
 
-func (s *systemOtherImage) generateFilesystemConfig(ctx android.ModuleContext, stagingDir, stagingDirTimestamp android.Path) android.Path {
+func (s *systemOtherImage) generateFilesystemConfig(ctx android.ModuleContext, stagingDir android.WritableDirectoryPath, stagingDirTimestamp android.Path, systemRebasedDir android.WritableDirectoryPath) android.Path {
 	out := android.PathForModuleOut(ctx, "filesystem_config.txt")
-	ctx.Build(pctx, android.BuildParams{
-		Rule:   fsConfigRule,
-		Input:  stagingDirTimestamp, // assemble the staging directory
-		Output: out,
-		Args: map[string]string{
-			"rootDir": stagingDir.String(),
-			"prefix":  "system/",
-		},
+	buildFsConfig(ctx, fsConfigParams{
+		rootDir:             stagingDir.String(),
+		stagingDir:          stagingDir,
+		prefix:              "system/",
+		productOut:          systemRebasedDir.String(),
+		stagingDirTimestamp: stagingDirTimestamp,
+		output:              out,
 	})
 	return out
 }

@@ -20,6 +20,7 @@ import (
 	"android/soong/fuzz"
 	"android/soong/rust/config"
 	"path/filepath"
+	"strings"
 )
 
 func init() {
@@ -125,6 +126,9 @@ func (fuzzer *fuzzDecorator) stdLinkage(device bool) StdLinkage {
 }
 
 func (fuzzer *fuzzDecorator) autoDep(ctx android.BottomUpMutatorContext) autoDep {
+	if len(fuzzer.fuzzPackagedModule.FuzzProperties.Corpus_zip) > 0 {
+		ctx.AddHostToolDependencies("zipsync")
+	}
 	return rlibAutoDep
 }
 
@@ -162,6 +166,20 @@ func (fuzz *fuzzDecorator) install(ctx ModuleContext) {
 		"fuzz", ctx.Target().Arch.ArchType.String(), ctx.ModuleName())
 	fuzz.dir64 = filepath.Join(
 		"fuzz", ctx.Target().Arch.ArchType.String(), ctx.ModuleName())
+
+	if len(fuzz.fuzzPackagedModule.Corpus_zip) > 0 {
+		corpusInstallPath := fuzz.installDir(ctx).Join(ctx, "corpus")
+		for _, zip := range fuzz.fuzzPackagedModule.Corpus_zip {
+			sanitizedZipPath := strings.ReplaceAll(zip.String(), "/", "_")
+			dummyFile := android.PathForModuleOut(ctx, "corpus_zip_unpacked_"+sanitizedZipPath+".stamp")
+			android.WriteFileRule(ctx, dummyFile, "dummy")
+			installedZipMarker := ctx.InstallFileWithExtraFilesZip(corpusInstallPath, dummyFile.Base(), dummyFile, zip)
+			fuzz.installDeps = append(
+				fuzz.installDeps,
+				installedZipMarker,
+			)
+		}
+	}
 	fuzz.installTestData(ctx, fuzzData)
 
 	fuzz.baseCompiler.install(ctx)

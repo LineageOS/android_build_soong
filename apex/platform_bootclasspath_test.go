@@ -402,6 +402,8 @@ func TestPlatformBootclasspathDependencies(t *testing.T) {
 
 		// Needed for generating the boot image.
 		`platform:dex2oatd`,
+		`platform:profman`,
+		`platform:construct_context`,
 
 		// The configured contents of BootJars, via their apexes if necessary.
 		`platform:com.android.art`,
@@ -417,6 +419,26 @@ func TestPlatformBootclasspathDependencies(t *testing.T) {
 
 		// Impl lib of sdk_library for transitive srcjar generation
 		`platform:foo.impl`,
+
+		// The boot jars package check rule.
+		"platform:check_boot_jars",
+
+		// The tool that extracts non-SDK API information.
+		"platform:class2nonsdklist",
+
+		// The rule that generates the lists of hidden API flags.
+		"platform:generate_hiddenapi_lists",
+
+		// The tool that encodes hidden API flags into dex files.
+		"platform:hiddenapi",
+
+		// The tool that merges multiple CSV files for hidden API processing.
+		"platform:merge_csv",
+
+		"platform:verify_overlaps",
+
+		// The classpaths protobuf conversion tool.
+		"platform:conv_classpaths_proto",
 	})
 }
 
@@ -571,6 +593,26 @@ func TestPlatformBootclasspath_AlwaysUsePrebuiltSdks(t *testing.T) {
 
 		// Impl lib of sdk_library for transitive srcjar generation
 		"platform:foo.impl",
+
+		// The boot jars package check rule.
+		"platform:check_boot_jars",
+
+		// The tool that extracts non-SDK API information.
+		"platform:class2nonsdklist",
+
+		// The rule that generates the lists of hidden API flags.
+		"platform:generate_hiddenapi_lists",
+
+		// The tool that encodes hidden API flags into dex files.
+		"platform:hiddenapi",
+
+		// The tool that merges multiple CSV files for hidden API processing.
+		"platform:merge_csv",
+
+		"platform:verify_overlaps",
+
+		// The classpaths protobuf conversion tool.
+		"platform:conv_classpaths_proto",
 	})
 }
 

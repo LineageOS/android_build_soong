@@ -40,10 +40,10 @@ import (
 
 	"android/soong/shared"
 
-	"google.golang.org/protobuf/proto"
-
 	soong_metrics_proto "android/soong/ui/metrics/metrics_proto"
 	mk_metrics_proto "android/soong/ui/metrics/mk_metrics_proto"
+
+	"google.golang.org/protobuf/proto"
 )
 
 const (
@@ -147,6 +147,12 @@ func (m *Metrics) SetFatalOrPanicMessage(errMsg string) {
 // BuildConfig stores information about the build configuration.
 func (m *Metrics) BuildConfig(b *soong_metrics_proto.BuildConfig) {
 	m.metrics.BuildConfig = b
+}
+
+// SoongEnvVars.SoongSisoRacing reflects the value of SOONG_SISO_RACING.
+// SisoRacing can also be enabled by the build flag RELEASE_SISO_RACING.
+func (m *Metrics) SetSisoRacing(value bool) {
+	m.metrics.BuildConfig.SisoRacing = proto.Bool(value)
 }
 
 // SystemResourceInfo stores information related to the host system such
@@ -263,4 +269,10 @@ func (m *Metrics) Begin(name, desc string) *Event {
 
 func (m *Metrics) SetNinjaFileSize(size *int64) {
 	m.metrics.NinjaFileSize = size
+}
+
+func (m *Metrics) SetBuildActionMetrics(bam *soong_metrics_proto.BuildActionMetrics) {
+	m.Lock()
+	defer m.Unlock()
+	m.metrics.BuildActionMetrics = bam
 }

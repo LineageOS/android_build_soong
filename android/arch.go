@@ -487,26 +487,8 @@ func (o *osTransitionMutator) split(ctx BaseModuleContext) ([]string, *allOsInfo
 	return osNames, allOsInfo
 }
 
-var splitAllAllowlist = []string{
-	"okio-lib",   // source library in root namespace with a prebuilt in a non root namespace.
-	"libtonemap", // source library in root namespace with a prebuilt in a non root namespace.
-}
-
 // splitAllOsArchCommon returns true if all the supported variants should be created upfront.
 func splitAllOsArchCommon(ctx BaseModuleContext) bool {
-	if p := GetEmbeddedPrebuilt(ctx.Module()); p != nil {
-		return true
-	}
-	if ctx.OtherModuleExists("prebuilt_" + ctx.ModuleName()) {
-		// Os and Arch run before the prebuilts mutators.
-		// This uses a naming convention to determine if this is a source module.
-		//
-		// This does not handle cases where the prebuilt exists in a non root namespace.
-		return true
-	}
-	if InList(ctx.ModuleName(), splitAllAllowlist) {
-		return true
-	}
 	if strings.Contains(ctx.ModuleType(), "test") {
 		// Keep the frontloaded variant creation for all tests for compatibility with atest,
 		// and test_suites.go which creates the test suites using a singleton.
@@ -532,6 +514,9 @@ func productInstalledModules(ctx BaseModuleContext, makefile string) *map[string
 		addListEntriesToMap := func(l []string) {
 			for _, e := range l {
 				allInstalledModules[e] = true
+				allInstalledModules[strings.TrimSuffix(e, ".recovery")] = true
+				allInstalledModules[strings.TrimSuffix(e, ".vendor_ramdisk")] = true
+				allInstalledModules[strings.TrimSuffix(e, ".native_bridge")] = true
 			}
 		}
 		addListEntriesToMap(productPkg.ProductPackages)
@@ -570,6 +555,9 @@ func productInstalledModules(ctx BaseModuleContext, makefile string) *map[string
 
 func (o *osTransitionMutator) splitAll(ctx BaseModuleContext) bool {
 	if splitAllOsArchCommon(ctx) {
+		return true
+	}
+	if proptools.Bool(ctx.Module().base().commonProperties.CreateAllSupportedOsVariants) {
 		return true
 	}
 	// Soong benchmark builds
@@ -832,6 +820,12 @@ func (a *archTransitionMutator) split(ctx BaseModuleContext) ([]string, *allArch
 
 func (a *archTransitionMutator) splitAll(ctx BaseModuleContext) bool {
 	if splitAllOsArchCommon(ctx) {
+		return true
+	}
+	if ctx.Module().base().IsNativeBridgeSupported() {
+		// TODO (b/448182248): Without this special-case, the native bridge
+		// libraries are not packaged correctly in the soong-only generated
+		// system.img of native bridge supported devices (e.g. cf_x86_64_phone)
 		return true
 	}
 	// Soong benchmark builds
@@ -1622,6 +1616,14 @@ func getArchProperties(ctx BaseModuleContext, archProperties interface{}, arch A
 		//         key: value,
 		//     },
 		// },
+		if os.Linux() && os.Class == Host {
+			field := "Host_linux_" + archType.Name
+			userFriendlyField := "target.host_linux_" + archType.Name
+			if osArchProperties, ok := getChildPropertyStruct(ctx, targetProp, field, userFriendlyField); ok {
+				result = append(result, osArchProperties)
+			}
+		}
+
 		field := GetCompoundTargetField(os, archType)
 		userFriendlyField := "target." + os.Name + "_" + archType.Name
 		if osArchProperties, ok := getChildPropertyStruct(ctx, targetProp, field, userFriendlyField); ok {
@@ -1630,7 +1632,7 @@ func getArchProperties(ctx BaseModuleContext, archProperties interface{}, arch A
 
 		if os == Linux {
 			field := "Glibc_" + archType.Name
-			userFriendlyField := "target.glibc_" + "_" + archType.Name
+			userFriendlyField := "target.glibc_" + archType.Name
 			if osArchProperties, ok := getChildPropertyStruct(ctx, targetProp, field, userFriendlyField); ok {
 				result = append(result, osArchProperties)
 			}
@@ -1638,7 +1640,7 @@ func getArchProperties(ctx BaseModuleContext, archProperties interface{}, arch A
 
 		if os == LinuxMusl {
 			field := "Musl_" + archType.Name
-			userFriendlyField := "target.musl_" + "_" + archType.Name
+			userFriendlyField := "target.musl_" + archType.Name
 			if osArchProperties, ok := getChildPropertyStruct(ctx, targetProp, field, userFriendlyField); ok {
 				result = append(result, osArchProperties)
 			}
@@ -1713,7 +1715,7 @@ func determineBuildOS(config *config) {
 	config.BuildOS = func() OsType {
 		switch runtime.GOOS {
 		case "linux":
-			if Bool(config.productVariables.HostMusl) || runtime.GOARCH == "arm64" {
+			if config.UseHostMusl() {
 				return LinuxMusl
 			}
 			return Linux
@@ -1738,6 +1740,9 @@ func determineBuildOS(config *config) {
 		case "darwin":
 			switch runtime.GOARCH {
 			case "amd64":
+				return X86_64
+			case "arm64":
+				// TODO(490514232): use X86_64 for now even on Arm64 hosts.
 				return X86_64
 			default:
 				panic(fmt.Sprintf("unsupported arch: %s", runtime.GOARCH))

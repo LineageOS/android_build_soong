@@ -38,6 +38,9 @@ bootstrap_go_package {
 
         "android.go",
     ],
+    testData: [
+        "testdata/**/*",
+    ],
     testSrcs: [
         "android_test.go",
         "reader_test.go",

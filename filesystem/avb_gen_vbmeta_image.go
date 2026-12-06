@@ -56,8 +56,12 @@ func (a *avbGenVbmetaImage) installFileName() string {
 	return a.Name() + ".img"
 }
 
+func (a *avbGenVbmetaImage) DepsMutator(ctx android.BottomUpMutatorContext) {
+	ctx.AddHostToolDependencies("avbtool")
+}
+
 func (a *avbGenVbmetaImage) GenerateAndroidBuildActions(ctx android.ModuleContext) {
-	builder := android.NewRuleBuilder(pctx, ctx).SandboxDisabled()
+	builder := android.NewRuleBuilder(pctx, ctx)
 	cmd := builder.Command().BuiltTool("avbtool").Text("add_hash_footer")
 	cmd.Flag("--dynamic_partition_size")
 	cmd.Flag("--do_not_append_vbmeta_image")

@@ -28,6 +28,7 @@ func init() {
 
 var PrepareForTestWithNoticeXmlBuildComponents = android.GroupFixturePreparers(
 	android.FixtureRegisterWithContext(RegisterNoticeXmlBuildComponents),
+	android.PrepareForTestWithHostTools("gen_notice_xml"),
 )
 
 var PrepareForTestWithNoticeXml = android.GroupFixturePreparers(
@@ -41,14 +42,14 @@ func RegisterNoticeXmlBuildComponents(ctx android.RegistrationContext) {
 var (
 	pctx = android.NewPackageContext("android/soong/compliance")
 
-	genNoticeXml = pctx.HostBinToolVariable("genNoticeXml", "gen_notice_xml")
+	genNoticeXml = pctx.HostTool("gen_notice_xml")
 
 	// Command to generate NOTICE.xml.gz for a partition
 	genNoticeXmlRule = pctx.AndroidStaticRule("genNoticeXmlRule", blueprint.RuleParams{
-		Command: "rm -rf $out && " +
-			"${genNoticeXml} --output_file ${out} --metadata ${in} --partition ${partition} --product_out ${productOut} --soong_out ${soongOut}",
-		CommandDeps:     []string{"${genNoticeXml}"},
-		SandboxDisabled: true,
+		Command2: blueprint.NewCommand(
+			android.Rm, " -rf ${out} && ",
+			genNoticeXml, " --output_file ${out} --metadata ${in} --partition ${partition} --product_out ${productOut} --soong_out ${soongOut}",
+		),
 	}, "partition", "productOut", "soongOut")
 )
 
@@ -75,6 +76,10 @@ func (nx *NoticeXmlModule) UseGenericConfig() bool {
 	return false
 }
 
+func (nx *NoticeXmlModule) DepsMutator(ctx android.BottomUpMutatorContext) {
+	ctx.AddHostToolDependencies("gen_notice_xml")
+}
+
 func (nx *NoticeXmlModule) GenerateAndroidBuildActions(ctx android.ModuleContext) {
 	// No build action needs to be done in notice_xml module type if notice xml generation is disabled
 	if ctx.Config().DisableNoticeXmlGeneration() {
@@ -83,7 +88,7 @@ func (nx *NoticeXmlModule) GenerateAndroidBuildActions(ctx android.ModuleContext
 	}
 
 	buildFingerprintFile := ctx.Config().BuildFingerprintFile(ctx)
-	implicits := []android.Path{buildFingerprintFile}
+	implicits := []android.Path{buildFingerprintFile, android.AllComplianceFilesPhony(ctx)}
 
 	output := android.PathForModuleOut(ctx, "NOTICE.xml.gz")
 	metadataDb := android.PathForOutput(ctx, "compliance-metadata", ctx.Config().DeviceProduct(), "compliance-metadata.db")
@@ -100,6 +105,7 @@ func (nx *NoticeXmlModule) GenerateAndroidBuildActions(ctx android.ModuleContext
 	})
 
 	nx.outputFile = output.OutputPath
+	ctx.SetOutputFiles([]android.Path{nx.outputFile}, "")
 
 	installPath := android.PathForModuleInPartitionInstall(ctx, nx.props.Partition_name, "etc")
 	ctx.InstallFile(installPath, "NOTICE.xml.gz", nx.outputFile)

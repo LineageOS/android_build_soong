@@ -476,6 +476,7 @@ func registerTestPrebuiltBuildComponents(ctx RegistrationContext) {
 	RegisterPrebuiltMutators(ctx)
 	ctx.PostDepsMutators(RegisterOverrideDepsPostDepsMutators)
 	ctx.PostDepsMutators(RegisterReplaceDepsPostDepsMutators)
+	ctx.FinalDepsMutators(RegisterOverrideFinalDepsMutators)
 }
 
 var prepareForTestWithFakePrebuiltModules = FixtureRegisterWithContext(registerTestPrebuiltModules)

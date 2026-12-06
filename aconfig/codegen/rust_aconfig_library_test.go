@@ -61,6 +61,7 @@ func TestRustAconfigLibrary(t *testing.T) {
 	sourceVariant := result.ModuleForTests(t, "libmy_rust_aconfig_library", "android_arm64_armv8-a_source")
 	rule := sourceVariant.Rule("rust_aconfig_library")
 	android.AssertStringEquals(t, "rule must contain production mode", rule.Args["mode"], "production")
+	android.AssertStringEquals(t, "rule must contain package", rule.Args["package"], "com.example.package")
 
 	dylibVariant := result.ModuleForTests(t, "libmy_rust_aconfig_library", "android_arm64_armv8-a_dylib")
 	rlibRlibStdVariant := result.ModuleForTests(t, "libmy_rust_aconfig_library", "android_arm64_armv8-a_rlib_rlib-std")
@@ -147,6 +148,7 @@ func testRustCodegenModeHelper(t *testing.T, bpMode string, ruleMode string) {
 	module := result.ModuleForTests(t, "libmy_rust_aconfig_library", "android_arm64_armv8-a_source")
 	rule := module.Rule("rust_aconfig_library")
 	android.AssertStringEquals(t, "rule must contain test mode", rule.Args["mode"], ruleMode)
+	android.AssertStringEquals(t, "rule must contain package", rule.Args["package"], "com.example.package")
 }
 
 var incorrectRustCodegenModeTestData = []struct {

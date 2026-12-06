@@ -15,6 +15,7 @@
 package android
 
 import (
+	"android/soong/shared"
 	"fmt"
 	"path/filepath"
 	"reflect"
@@ -270,11 +271,14 @@ func isSubsetOf(subname, supername string, sub, super partialCompileFlags) bool 
 
 func TestPartialCompile(t *testing.T) {
 	mockConfig := func(value string) *config {
+		// TestConfig("out", nil, "", nil)
 		c := &config{
-			env: map[string]string{
-				"SOONG_PARTIAL_COMPILE": value,
+			env: shared.EnvFileData{
+				IsTest: true,
+				Entries: map[string]string{
+					"SOONG_PARTIAL_COMPILE": value,
+				},
 			},
-			envDeps: &envDeps{},
 		}
 		return c
 	}

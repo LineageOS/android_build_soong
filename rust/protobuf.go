@@ -19,6 +19,8 @@ import (
 	"strconv"
 	"strings"
 
+	"github.com/google/blueprint/proptools"
+
 	"android/soong/android"
 	"android/soong/cc"
 )
@@ -36,6 +38,8 @@ type PluginType int
 func init() {
 	android.RegisterModuleType("rust_protobuf", RustProtobufFactory)
 	android.RegisterModuleType("rust_protobuf_host", RustProtobufHostFactory)
+
+	android.AddMandatoryTargets("protoc-gen-rs", "grpc_rust_plugin")
 }
 
 var _ SourceProvider = (*protobufDecorator)(nil)
@@ -57,6 +61,9 @@ type ProtobufProperties struct {
 
 	// List of exported include paths containing proto files for dependent rust_protobuf modules.
 	Exported_include_dirs []string
+
+	// Flag to specify if canonical path from root should be used for string names
+	Canonical_path_from_root *bool `android:"arch_variant"`
 }
 
 type protobufDecorator struct {
@@ -72,25 +79,63 @@ type protobufDecorator struct {
 }
 
 func (proto *protobufDecorator) GenerateSource(ctx ModuleContext, deps PathDeps) android.Path {
-	var protoFlags android.ProtoFlags
-	var grpcProtoFlags android.ProtoFlags
-	var commonProtoFlags []string
-
 	outDir := android.PathForModuleOut(ctx)
 	protoFiles := android.PathsForModuleSrc(ctx, proto.Properties.Protos)
 	grpcFiles := android.PathsForModuleSrc(ctx, proto.Properties.Grpc_protos)
 
+	if len(protoFiles) == 0 && len(grpcFiles) == 0 {
+		ctx.PropertyErrorf("protos",
+			"at least one protobuf must be defined in either protos or grpc_protos.")
+	}
+
 	protoPluginPath := ctx.Config().HostToolPath(ctx, "protoc-gen-rs")
 
-	commonProtoFlags = append(commonProtoFlags, defaultProtobufFlags...)
-	commonProtoFlags = append(commonProtoFlags, proto.Properties.Proto_flags...)
-	commonProtoFlags = append(commonProtoFlags, "--plugin=protoc-gen-rs="+protoPluginPath.String())
+	var protoProps android.ProtoProperties
+	var includeDirs []string
+	for _, dir := range extractIncludeDirs(proto.Properties.Proto_flags) {
+		// This check is currently needed as android.GetProtoFlags expect all include_dirs
+		// to be source paths.
+		// TODO(jihoonkang): remove once all rust_protobuf modules remove $OUT_DIR hack.
+		if !strings.Contains(dir, "$") {
+			includeDirs = append(includeDirs, dir)
+		}
+	}
+	protoProps.Proto.Include_dirs = includeDirs
+	protoProps.Proto.Canonical_path_from_root = proptools.BoolPtr(proptools.BoolDefault(proto.Properties.Canonical_path_from_root, false))
+
+	protoFlags := android.GetProtoFlags(ctx, &protoProps)
+	protoFlags.Flags = append(protoFlags.Flags, "--plugin=protoc-gen-rs="+protoPluginPath.String())
+	protoFlags.Deps = append(protoFlags.Deps, protoPluginPath)
+
+	// Add exported dependency include paths
+	for _, include := range deps.depIncludePaths {
+		protoFlags.Flags = append(protoFlags.Flags, "-I"+include.String())
+		// TODO(jihoonkang): remove this phony path reconstruction logic once native modules
+		// provide proto include paths via a provider.
+		if _, ok := include.(android.SourcePath); ok {
+			if phony := android.CreatePhonyForIncludeDir(ctx, include.String()); phony != nil {
+				protoFlags.Deps = append(protoFlags.Deps, phony)
+			}
+		}
+	}
+
+	// Add transitive proto dependencies from Rust libraries
+	for _, include := range deps.RustProtoIncludeDirs {
+		protoFlags.Flags = append(protoFlags.Flags, "-I"+include)
+	}
+	protoFlags.Deps = append(protoFlags.Deps, deps.RustProtoDeps...)
+
+	// Append raw proto_flags (can contain $OUT_DIR)
+	protoFlags.Flags = append(protoFlags.Flags, proto.Properties.Proto_flags...)
+
+	// Add all local proto files as dependencies to ensure they are mounted in the sandbox
+	protoFlags.Deps = append(protoFlags.Deps, protoFiles...)
+	protoFlags.Deps = append(protoFlags.Deps, grpcFiles...)
+
+	grpcProtoFlags := protoFlags.Clone()
 
 	if len(protoFiles) > 0 {
 		protoFlags.OutTypeFlag = "--rs_out"
-		protoFlags.Flags = append(protoFlags.Flags, commonProtoFlags...)
-
-		protoFlags.Deps = append(protoFlags.Deps, protoPluginPath)
 	}
 
 	if len(grpcFiles) > 0 {
@@ -99,20 +144,8 @@ func (proto *protobufDecorator) GenerateSource(ctx ModuleContext, deps PathDeps)
 		grpcProtoFlags.OutTypeFlag = "--rs_out"
 		grpcProtoFlags.Flags = append(grpcProtoFlags.Flags, "--grpc_out="+outDir.String())
 		grpcProtoFlags.Flags = append(grpcProtoFlags.Flags, "--plugin=protoc-gen-grpc="+grpcPath.String())
-		grpcProtoFlags.Flags = append(grpcProtoFlags.Flags, commonProtoFlags...)
 
-		grpcProtoFlags.Deps = append(grpcProtoFlags.Deps, grpcPath, protoPluginPath)
-	}
-
-	if len(protoFiles) == 0 && len(grpcFiles) == 0 {
-		ctx.PropertyErrorf("protos",
-			"at least one protobuf must be defined in either protos or grpc_protos.")
-	}
-
-	// Add exported dependency include paths
-	for _, include := range deps.depIncludePaths {
-		protoFlags.Flags = append(protoFlags.Flags, "-I"+include.String())
-		grpcProtoFlags.Flags = append(grpcProtoFlags.Flags, "-I"+include.String())
+		grpcProtoFlags.Deps = append(grpcProtoFlags.Deps, grpcPath)
 	}
 
 	stem := proto.getStem(ctx)
@@ -124,7 +157,7 @@ func (proto *protobufDecorator) GenerateSource(ctx ModuleContext, deps PathDeps)
 	var outputs android.WritablePaths
 
 	for i, shard := range android.ShardPaths(protoFiles, 50) {
-		rule := android.NewRuleBuilder(pctx, ctx).SandboxDisabled()
+		rule := android.NewRuleBuilder(pctx, ctx)
 
 		for _, protoFile := range shard {
 			// Since we're iterating over the protoFiles already, make sure they're not redeclared in grpcFiles
@@ -157,7 +190,7 @@ func (proto *protobufDecorator) GenerateSource(ctx ModuleContext, deps PathDeps)
 	}
 
 	for i, shard := range android.ShardPaths(grpcFiles, 50) {
-		rule := android.NewRuleBuilder(pctx, ctx).SandboxDisabled()
+		rule := android.NewRuleBuilder(pctx, ctx)
 
 		for _, grpcFile := range shard {
 			grpcName := strings.TrimSuffix(grpcFile.Base(), ".proto")
@@ -198,6 +231,25 @@ func (proto *protobufDecorator) GenerateSource(ctx ModuleContext, deps PathDeps)
 
 	android.SetProvider(ctx, cc.FlagExporterInfoProvider, cc.FlagExporterInfo{
 		IncludeDirs: android.PathsForModuleSrc(ctx, proto.Properties.Exported_include_dirs),
+	})
+
+	var protoIncludeDirs []string
+	for _, d := range android.PathsForModuleSrc(ctx, proto.Properties.Exported_include_dirs) {
+		protoIncludeDirs = append(protoIncludeDirs, d.String())
+	}
+
+	for _, protoFile := range append(protoFiles, grpcFiles...) {
+		rel := protoFile.Rel()
+		protoBase := strings.TrimSuffix(protoFile.String(), rel)
+		if protoBase != "" {
+			protoIncludeDirs = append(protoIncludeDirs, protoBase)
+		}
+	}
+	protoIncludeDirs = android.FirstUniqueStrings(protoIncludeDirs)
+
+	android.SetProvider(ctx, RustProtoInfoProvider, rustProtoInfo{
+		protoFiles:  append(protoFiles, grpcFiles...),
+		includeDirs: protoIncludeDirs,
 	})
 
 	// mod_stem.rs is the entry-point for our library modules, so this is what we return.
@@ -250,6 +302,8 @@ func (proto *protobufDecorator) SourceProviderDeps(ctx DepsContext, deps Deps) D
 		deps.HeaderLibs = append(deps.HeaderLibs, "libprotobuf-cpp-full")
 	}
 
+	ctx.AddHostToolDependencies("aprotoc", "dep_fixer")
+
 	return deps
 }
 
@@ -277,4 +331,22 @@ func NewRustProtobuf(hod android.HostOrDeviceSupported) (*Module, *protobufDecor
 	module := NewSourceProviderModule(hod, protobuf, false, false)
 
 	return module, protobuf
+}
+
+func extractIncludeDirs(flags []string) []string {
+	var dirs []string
+	for i := 0; i < len(flags); i++ {
+		flag := flags[i]
+		var dir string
+		if flag == "-I" && i+1 < len(flags) {
+			dir = flags[i+1]
+			i++
+		} else if strings.HasPrefix(flag, "-I") {
+			dir = strings.TrimSpace(strings.TrimPrefix(flag, "-I"))
+		}
+		if dir != "" {
+			dirs = append(dirs, dir)
+		}
+	}
+	return dirs
 }

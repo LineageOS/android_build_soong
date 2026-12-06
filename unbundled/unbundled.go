@@ -91,6 +91,7 @@ func (*unbundledBuilder) DepsMutator(ctx android.BottomUpMutatorContext) {
 		// variants of deps.
 		ctx.AddDependency(ctx.Module(), unbundledDepTag, app)
 	}
+	ctx.AddHostToolDependencies("merge_zips", "soong_zip", "symbols_map")
 }
 
 func (*unbundledBuilder) GenerateAndroidBuildActions(ctx android.ModuleContext) {

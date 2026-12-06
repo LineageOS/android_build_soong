@@ -1366,6 +1366,32 @@ func TestJavaSdkLibrary_Scope_Libs_PassedToDroidstubs(t *testing.T) {
 	android.AssertStringListContains(t, "foo stubs should depend on bar-lib", fooStubsSources.Javadoc.properties.Libs.GetOrDefault(eval, nil), "bar-lib")
 }
 
+func TestJavaSdkLibrary_ExcludeSrcs_PassedToDroidstubs(t *testing.T) {
+	t.Parallel()
+	result := android.GroupFixturePreparers(
+		prepareForJavaTest,
+		PrepareForTestWithJavaSdkLibraryFiles,
+		FixtureWithLastReleaseApis("foo"),
+	).RunTestWithBp(t, `
+		java_defaults {
+			name: "foo-defaults",
+			srcs: ["a.java", "b.java"],
+			exclude_srcs: ["b.java"],
+		}
+		java_sdk_library {
+			name: "foo",
+			defaults: ["foo-defaults"],
+			public: {
+				enabled: true,
+			},
+		}
+		`)
+
+	fooStubsSources := result.ModuleForTests(t, "foo.stubs.source", "android_common").Module().(*Droidstubs)
+	eval := fooStubsSources.ConfigurableEvaluator(android.PanickingConfigAndErrorContext(result.TestContext))
+	android.AssertArrayString(t, "foo stubs should exclude b.java", []string{"b.java"}, fooStubsSources.Javadoc.properties.Exclude_srcs.GetOrDefault(eval, nil))
+}
+
 func TestJavaSdkLibrary_ApiLibrary(t *testing.T) {
 	t.Parallel()
 	result := android.GroupFixturePreparers(
@@ -1431,14 +1457,14 @@ func TestStaticDepStubLibrariesVisibility(t *testing.T) {
 					java_library {
 						name: "bar",
 						srcs: ["A.java"],
-						libs: ["foo.stubs.from-source"],
+						libs: ["foo.stubs.from-text"],
 					}
 					`),
 				"dir/A.java": nil,
 			},
 		).ExtendWithErrorHandler(
 			android.FixtureExpectsAtLeastOneErrorMatchingPattern(
-				`module "bar" variant "android_common": depends on //.:foo.stubs.from-source which is not visible to this module`)),
+				`module "bar" variant "android_common": depends on //.:foo.stubs.from-text which is not visible to this module`)),
 	).RunTestWithBp(t, `
 		java_sdk_library {
 			name: "foo",
@@ -1845,4 +1871,29 @@ func TestJavaSdkLibrary_Proguard(t *testing.T) {
 		proguardInfos[0].ModuleName, "foo")
 	android.AssertStringDoesContain(t, "Proguard dict should come from impl library",
 		proguardInfos[0].ProguardDictionary.String(), "foo.impl")
+}
+
+func TestJavaSdkLibrary_MissingTrackingFiles(t *testing.T) {
+	t.Parallel()
+	android.GroupFixturePreparers(
+		prepareForJavaTest,
+		PrepareForTestWithJavaSdkLibraryFiles,
+	).
+		ExtendWithErrorHandler(android.FixtureExpectsAllErrorsToMatchAPattern([]string{
+			`sdklib is missing tracking files for previously released library versions.`,
+			`The following filegroup modules are missing:`,
+			`  sdklib\.api\.combined\.public\.latest`,
+			`  sdklib-removed\.api\.combined\.public\.latest`,
+			`  sdklib-incompatibilities\.api\.public\.latest`,
+			`To resolve this, please check if:`,
+			`- A 'prebuilt_apis' module type is defined in the corresponding finalized API directory\.`,
+			`- The 'api_dirs' property of that 'prebuilt_apis' module includes the finalized API version \(e\.g\. "30"\)\.`,
+			`- The API signature files \(\.txt\) exist under <path to api prebuilts>/<version>/<scope>/api/\.`,
+		})).
+		RunTestWithBp(t, `
+			java_sdk_library {
+				name: "sdklib",
+				srcs: ["a.java"],
+			}
+		`)
 }

@@ -65,6 +65,7 @@ func NewRustBenchmark(hod android.HostOrDeviceSupported) (*Module, *benchmarkDec
 			baseCompiler: NewBaseCompiler("nativebench", "nativebench64", InstallInData),
 		},
 	}
+	module.SetCreateAllSupportedOsVariants(proptools.BoolPtr(true))
 
 	module.compiler = benchmark
 	module.AddProperties(&benchmark.Properties)

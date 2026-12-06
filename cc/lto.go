@@ -105,6 +105,7 @@ func (lto *lto) flags(ctx ModuleContext, flags Flags) Flags {
 	if ctx.isCfi() || ctx.isFuzzer() {
 		return flags
 	}
+
 	if lto.Properties.LtoEnabled {
 		ltoCFlags := []string{"-flto=thin", "-fsplit-lto-unit"}
 		var ltoLdFlags []string
@@ -145,7 +146,7 @@ func (lto *lto) flags(ctx ModuleContext, flags Flags) Flags {
 			// Register allocation MLGO flags for ARM64.
 			// Combining with LFI fails with:
 			// ld.lld: error: Requested regalloc eviction advisor analysis could not be created. Using default
-			if ctx.Arch().ArchType == android.Arm64 && !ctx.optimizeForSize() && !ctx.isLFIVariation() {
+			if ctx.Arch().ArchType == android.Arm64 && !ctx.optimizeForSize() && !ctx.isLFIVariation() && toolchainSupportsMLGO(ctx) {
 				ltoLdFlags = append(ltoLdFlags, "-Wl,-mllvm,-regalloc-enable-advisor=release")
 			}
 			// Flags for training MLGO model.
@@ -155,10 +156,10 @@ func (lto *lto) flags(ctx ModuleContext, flags Flags) Flags {
 			}
 		}
 
-		flags.Local.CFlags = append(flags.Local.CFlags, ltoCFlags...)
-		flags.Local.AsFlags = append(flags.Local.AsFlags, ltoCFlags...)
-		flags.Local.LdFlags = append(flags.Local.LdFlags, ltoCFlags...)
-		flags.Local.LdFlags = append(flags.Local.LdFlags, ltoLdFlags...)
+		flags.Local.CFlags = flags.Local.CFlags.AppendNoDeps(ltoCFlags...)
+		flags.Local.AsFlags = flags.Local.AsFlags.AppendNoDeps(ltoCFlags...)
+		flags.Local.LdFlags = flags.Local.LdFlags.AppendNoDeps(ltoCFlags...)
+		flags.Local.LdFlags = flags.Local.LdFlags.AppendNoDeps(ltoLdFlags...)
 	}
 	return flags
 }
@@ -177,7 +178,7 @@ func ltoPropagateViaDepTag(tag blueprint.DependencyTag) bool {
 	if isLibTag {
 		return libTag.static()
 	} else {
-		return tag == objDepTag || tag == reuseObjTag || tag == staticVariantTag
+		return tag == objDepTag || tag == reuseObjTag || tag == staticVariantTag || tag == bundleDepTag
 	}
 }
 
@@ -223,7 +224,7 @@ func (l *ltoTransitionMutator) IncomingTransition(ctx android.IncomingTransition
 		if m.lto.Never() {
 			return ""
 		}
-		if ctx.Target().LFI && m.staticLibrary() {
+		if ctx.Target().LFI && (m.staticLibrary() || m.bundleStatic()) {
 			return ""
 		}
 		// Rewrite explicit variations back to the default variation if the default variation matches.

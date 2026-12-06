@@ -73,12 +73,18 @@ if [[ ${OS} = linux ]]; then
     network_jail="${network_jail} --rlimit_cpu soft"
     network_jail="${network_jail} --rlimit_fsize soft"
     network_jail="${network_jail} --rlimit_nofile soft"
+
+    test_timeout_arg=""
+    race_test_timeout_arg="-timeout 30m"
+else
+    test_timeout_arg="-timeout 20m"
+    race_test_timeout_arg="-timeout 60m"
 fi
 
 for dir in "${go_modules[@]}"; do
     (cd "$dir";
      eval ${network_jail} -- ${GOROOT}/bin/go build ./...
-     eval ${network_jail} -- ${GOROOT}/bin/go test ./...
-     CGO_ENABLED=1 eval ${network_jail} -- ${GOROOT}/bin/go test -race -timeout 30m -short ./...
+     eval ${network_jail} -- ${GOROOT}/bin/go test ${test_timeout_arg} ./...
+     CGO_ENABLED=1 eval ${network_jail} -- ${GOROOT}/bin/go test -race ${race_test_timeout_arg} -short ./...
     )
 done

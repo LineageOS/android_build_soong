@@ -23,7 +23,11 @@ import (
 
 var PrepareForTestWithFilesystemBuildComponents = android.GroupFixturePreparers(
 	android.FixtureRegisterWithContext(registerBuildComponents),
-	android.PrepareForTestWithHostTools("conv_linker_config"),
+	android.PrepareForTestWithHostTools(
+		"conv_linker_config", "avbtool", "aapt2", "apksigner", "soong_zip", "sbox", "mkbootimg", "verity_utils", "avb_openssl", "unpack_bootimg", "sefcontext_compile",
+		"build_image", "fec", "apexd_host", "checkvintf", "zipsync", "dexopt_generate_common_context", "dexopt_generate_bucket_context", "dexopt_compile_bucket", "profman", "derive_classpath", "aprotoc", "openssl", "fileslist", "merge_sysconfig", "host_init_verifier", "mkbootfs", "lz4", "mtools",
+		"debugfs", "fsck.erofs", "aconfig", "dep_fixer", "file_list_diff", "zopflipng", "fs_config", "fsverity_metadata_generator", "fsverity_manifest_generator", "fsverity",
+	),
 )
 var PrepareForTestWithAndroidDeviceComponents = android.GroupFixturePreparers(
 	android.FixtureRegisterWithContext(func(ctx android.RegistrationContext) {
@@ -34,7 +38,52 @@ var PrepareForTestWithAndroidDeviceComponents = android.GroupFixturePreparers(
 	cc.PrepareForTestWithCcBuildComponents,
 	cc.PrepareForTestWithCcDefaultModules,
 	etc.PrepareForTestWithPrebuiltEtc,
+	android.PrepareForTestWithHostTools(
+		"host_init_verifier",
+		"acp",
+		"merge_zips",
+		"soong_zip",
+		"symbols_map",
+		"check_partition_sizes",
+		"file_list_diff",
+		"check_radio_versions",
+		"apex-ls",
+		"apex_sepolicy_tests",
+		"extract_kernel",
+		"lz4",
+		"img_from_target_files",
+		"build_super_image",
+		"zip2zip",
+		"lpmake",
+		"treble_labeling_tests",
+		"aapt2",
+		"generate-self-extracting-archive",
+		"zipsync",
+		"fontchain_linter",
+		"find_shareduid_violation",
+		"apexd_host",
+		"checkvintf",
+		"ota_from_target_files",
+		"delta_generator",
+		"simg2img",
+		"signapk",
+		"sbox",
+		"dep_fixer",
+		"mkbootfs",
+		"merge_sysconfig",
+		"aconfig",
+		"acp",
+		"add_img_to_target_files",
+		"fs_config",
+		"mkfs.erofs",
+		"mkbootimg",
+		"libcutils",
+	),
 	android.SetBuildDateFileEnvVarForTests(),
+	android.PrepareForTestWithHostTools(
+		"gen_build_prop",
+		"post_process_props",
+	),
 	android.FixtureMergeMockFs(android.MockFS{
 		"images/Android.bp": []byte(`
 			android_filesystem {

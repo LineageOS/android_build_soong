@@ -35,8 +35,8 @@ func runUpdateApi(ctx Context, config Config) {
 			wantAllModules = true
 			break
 		}
-		if strings.HasSuffix(ninjaArg, "-update-current-api") {
-			wantedModules[strings.TrimSuffix(ninjaArg, "-update-current-api")] = true
+		if moduleName, ok := strings.CutSuffix(ninjaArg, "-update-current-api"); ok {
+			wantedModules[moduleName] = true
 		}
 	}
 	if !wantAllModules && len(wantedModules) == 0 {
@@ -98,10 +98,10 @@ func runUpdateAidlApi(ctx Context, config Config) {
 		if ninjaArg == "aidl-freeze-api" {
 			allFreezes = true
 		}
-		if strings.HasSuffix(ninjaArg, "-update-api") {
-			wantUpdateModules[strings.TrimSuffix(ninjaArg, "-update-api")] = true
-		} else if strings.HasSuffix(ninjaArg, "-freeze-api") {
-			wantFreezeModules[strings.TrimSuffix(ninjaArg, "-freeze-api")] = true
+		if moduleName, ok := strings.CutSuffix(ninjaArg, "-update-api"); ok {
+			wantUpdateModules[moduleName] = true
+		} else if moduleName, ok := strings.CutSuffix(ninjaArg, "-freeze-api"); ok {
+			wantFreezeModules[moduleName] = true
 		}
 	}
 	if !allFreezes && len(wantUpdateModules) == 0 && len(wantFreezeModules) == 0 {

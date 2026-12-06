@@ -27,26 +27,36 @@ type exportedJavaDeclarationsLibrarySingleton struct {
 }
 
 func (this *exportedJavaDeclarationsLibrarySingleton) GenerateBuildActions(ctx android.SingletonContext) {
-	// Find all of the aconfig_declarations modules
-	var cacheFiles android.Paths
+	// Find all of the aconfig_declarations modules and generate a srcjar for each
+	var srcJars android.Paths
 	ctx.VisitAllModuleProxies(func(module android.ModuleProxy) {
 		decl, ok := android.OtherModuleProvider(ctx, module, android.AconfigDeclarationsProviderKey)
 		if !ok {
 			return
 		}
-		cacheFiles = append(cacheFiles, decl.IntermediateCacheOutputPath)
+
+		// Generate a unique output path for this module's srcjar
+		srcJar := decl.IntermediateCacheOutputPath.ReplaceExtension(ctx, "srcjar")
+
+		ctx.Build(pctx, android.BuildParams{
+			Rule:        exportedJavaSourceRule,
+			Input:       decl.IntermediateCacheOutputPath,
+			Output:      srcJar,
+			Description: "exported_java_source_" + module.Name(),
+			Args: map[string]string{
+				"package": decl.Package,
+			},
+		})
+		srcJars = append(srcJars, srcJar)
 	})
 
-	// Generate build action for aconfig
+	// Generate build action to merge all srcjars
 	this.intermediatePath = android.PathForIntermediates(ctx, "exported_java_aconfig_library.jar")
 	ctx.Build(pctx, android.BuildParams{
-		Rule:        exportedJavaRule,
-		Inputs:      cacheFiles,
+		Rule:        android.MergeZipsRule,
+		Inputs:      srcJars,
 		Output:      this.intermediatePath,
-		Description: "exported_java_aconfig_library",
-		Args: map[string]string{
-			"cache_files": android.JoinPathsWithPrefix(cacheFiles, " "),
-		},
+		Description: "merge_exported_java_aconfig_library",
 	})
 	ctx.Phony("exported_java_aconfig_library", this.intermediatePath)
 	ctx.DistForGoalWithFilename("sdk", this.intermediatePath, "android-flags.jar")

@@ -20,6 +20,7 @@ import (
 	"strings"
 
 	"github.com/google/blueprint"
+	"github.com/google/blueprint/pathtools"
 )
 
 // SingletonContext
@@ -109,11 +110,11 @@ type SingletonContext interface {
 
 	AddNinjaFileDeps(deps ...string)
 
-	// GlobWithDeps returns a list of files that match the specified pattern but do not match any
-	// of the patterns in excludes.  It also adds efficient dependencies to rerun the primary
+	// Glob returns a list of files that match the specified pattern, subject to the other
+	// conditions in GlobArgs. It also adds efficient dependencies to rerun the primary
 	// builder whenever a file matching the pattern as added or removed, without rerunning if a
 	// file that does not match the pattern is added to a searched directory.
-	GlobWithDeps(pattern string, excludes []string) ([]string, error)
+	Glob(args pathtools.GlobArgs) ([]string, error)
 
 	// OtherModulePropertyErrorf reports an error on the line number of the given property of the given module
 	OtherModulePropertyErrorf(module ModuleOrProxy, property string, format string, args ...interface{})

@@ -15,7 +15,10 @@
 package filesystem
 
 import (
+	"fmt"
+
 	"android/soong/android"
+	"path/filepath"
 
 	"github.com/google/blueprint"
 	"github.com/google/blueprint/proptools"
@@ -59,7 +62,7 @@ func (a *androidDevice) copyFilesToProductOutForSoongOnly(ctx android.ModuleCont
 					// if that's the case.
 					if fip.SymlinkTarget == "" {
 						ctx.Build(pctx, android.BuildParams{
-							Rule:   android.CpWithBash,
+							Rule:   android.CpRule,
 							Input:  fip.SourcePath,
 							Output: fip.FullInstallPath,
 							Args: map[string]string{
@@ -71,7 +74,7 @@ func (a *androidDevice) copyFilesToProductOutForSoongOnly(ctx android.ModuleCont
 						})
 					} else {
 						ctx.Build(pctx, android.BuildParams{
-							Rule:   android.SymlinkWithBash,
+							Rule:   android.Symlink,
 							Output: fip.FullInstallPath,
 							Args: map[string]string{
 								"fromPath": fip.SymlinkTarget,
@@ -278,6 +281,15 @@ func (a *androidDevice) copyFilesToProductOutForSoongOnly(ctx android.ModuleCont
 				deps = append(deps, installPath)
 			}
 
+			for dev, subImg := range info.SubSuperImages {
+				installPath := android.PathForModuleInPartitionInstall(ctx, "", fmt.Sprintf("super_%s.img", dev))
+				ctx.Build(pctx, android.BuildParams{
+					Rule:   android.CpRule,
+					Input:  subImg,
+					Output: installPath,
+				})
+				deps = append(deps, installPath)
+			}
 		} else {
 			ctx.ModuleErrorf("%s does not set SuperImageProvider\n", *a.partitionProps.Super_partition_name)
 		}
@@ -298,6 +310,16 @@ func (a *androidDevice) copyFilesToProductOutForSoongOnly(ctx android.ModuleCont
 		deps = append(deps, installPath)
 	}
 
+	for _, file := range a.deviceProps.Additional_update_package_files {
+		installPath := android.PathForModuleInPartitionInstall(ctx, "", filepath.Base(file))
+		ctx.Build(pctx, android.BuildParams{
+			Rule:   android.CpRule,
+			Input:  android.PathForSource(ctx, file),
+			Output: installPath,
+		})
+		deps = append(deps, installPath)
+	}
+
 	for _, pair := range a.stageDeviceFiles {
 		installPath := android.PathForModuleInPartitionInstall(ctx, "", pair.dst)
 		ctx.Build(pctx, android.BuildParams{
@@ -307,6 +329,48 @@ func (a *androidDevice) copyFilesToProductOutForSoongOnly(ctx android.ModuleCont
 		})
 		deps = append(deps, installPath)
 	}
+
+	ctx.VisitDirectDepsProxyWithTag(desktopImageDepTag, func(child android.ModuleProxy) {
+		var prop *DesktopImageProperties
+		for _, di := range a.deviceProps.Desktop_images {
+			if di.Module != nil && *di.Module == child.Name() {
+				prop = &di
+				break
+			}
+		}
+		if prop == nil {
+			return
+		}
+		if prop.Dest == nil || prop.Phony == nil {
+			ctx.ModuleErrorf("desktop_image entry for %q must specify 'dest' and 'phony'", child.Name())
+			return
+		}
+		files := android.OutputFilesForModule(ctx, child, "")
+		if len(files) != 1 {
+			ctx.ModuleErrorf("desktop_image module %q must produce exactly 1 output file", child.Name())
+			return
+		}
+		file := files[0]
+		installPath := android.PathForModuleInPartitionInstall(ctx, "", *prop.Dest)
+
+		relPath, err := filepath.Rel(filepath.Dir(installPath.String()), file.String())
+		if err != nil {
+			ctx.ModuleErrorf("Unable to generate symlink between %q and %q: %s", installPath.Base(), file.Base(), err)
+			return
+		}
+
+		ctx.Build(pctx, android.BuildParams{
+			Rule:        android.Symlink,
+			Description: "install symlink " + installPath.Base(),
+			Output:      installPath,
+			Input:       file,
+			Args: map[string]string{
+				"fromPath": relPath,
+			},
+		})
+
+		ctx.Phony(*prop.Phony, installPath)
+	})
 
 	copyToProductOutTimestamp := android.PathForModuleOut(ctx, "product_out_copy_timestamp")
 	ctx.Build(pctx, android.BuildParams{
@@ -351,11 +415,14 @@ func (a *androidDevice) getFsInfos(ctx android.ModuleContext) map[string]Filesys
 		propToType{a.partitionProps.Vendor_dlkm_partition_name, "vendor_dlkm"},
 		propToType{a.partitionProps.Odm_dlkm_partition_name, "odm_dlkm"},
 		propToType{a.partitionProps.Userdata_partition_name, "userdata"},
+		propToType{a.partitionProps.Ota_recovery_ramdisk_name, "ota_recovery_ramdisk"},
+		propToType{a.partitionProps.Ota_recovery_dlkm_name, "ota_recovery_dlkm"},
 		// filesystemInfo from init_boot and vendor_boot actually are re-exports of the ramdisk
 		// images inside of them
 		propToType{a.partitionProps.Init_boot_partition_name, "ramdisk"},
 		propToType{a.partitionProps.Vendor_boot_partition_name, "vendor_ramdisk"},
 		propToType{a.partitionProps.Vendor_kernel_ramdisk_partition_name, "vendor_kernel_ramdisk"},
+		propToType{a.partitionProps.Esp_partition_name, "android_esp"},
 	}
 	for _, partitionDefinition := range partitionDefinitions {
 		if proptools.String(partitionDefinition.prop) != "" {

@@ -464,3 +464,48 @@ func TestReleaseExportRuntimeApis(t *testing.T) {
 	exposeWritableApisFilter := "--filter='state:ENABLED+permission:READ_ONLY' --filter='permission:READ_WRITE'"
 	android.AssertStringEquals(t, "Filter argument expected to contain READ_WRITE permissions", exposeWritableApisFilter, rule.Args["filter_args"])
 }
+
+func TestDroidstubsProguardFlags(t *testing.T) {
+	t.Parallel()
+	ctx, _ := testJavaWithFS(t, `
+		droiddoc_exported_dir {
+			name: "droiddoc-templates-sdk",
+			path: ".",
+		}
+
+		droidstubs {
+			name: "bar-stubs",
+			srcs: ["bar-doc/a.java"],
+			generate_proguard_flags: true,
+		}
+		`,
+		map[string][]byte{
+			"bar-doc/a.java": nil,
+		})
+
+	m := ctx.ModuleForTests(t, "bar-stubs", "android_common")
+
+	// Verify that the output files are generated for both stub variants.
+	m.Output("everything/proguard.flags")
+	m.Output("exportable/proguard.flags")
+
+	// Verify that the Metalava command line includes the expected arguments.
+	manifest := m.Output("metalava.sbox.textproto")
+	sboxProto := android.RuleBuilderSboxProtoForTests(t, ctx, manifest)
+	cmdline := String(sboxProto.Commands[0].Command)
+	if !strings.Contains(cmdline, "--proguard ") {
+		t.Errorf("Expected metalava cmdline to contain '--proguard', but got: %q", cmdline)
+	}
+	if !strings.Contains(cmdline, "proguard.flags") {
+		t.Errorf("Expected metalava cmdline to output 'proguard.flags', but got: %q", cmdline)
+	}
+
+	// Verify that the tags resolve correctly.
+	proguardFlags := m.OutputFiles(ctx, t, ".proguard.flags")
+	android.AssertIntEquals(t, "expected 1 proguard flags file", 1, len(proguardFlags))
+	android.AssertStringDoesContain(t, "proguard flags path", proguardFlags[0].String(), "everything/proguard.flags")
+
+	exportableProguardFlags := m.OutputFiles(ctx, t, ".exportable.proguard.flags")
+	android.AssertIntEquals(t, "expected 1 exportable proguard flags file", 1, len(exportableProguardFlags))
+	android.AssertStringDoesContain(t, "exportable proguard flags path", exportableProguardFlags[0].String(), "exportable/proguard.flags")
+}

@@ -75,16 +75,22 @@ func getRecoveryFontModuleName(ctx android.LoadHookContext) string {
 // Returns the module name and image width for recovery background image generation.
 // https://source.corp.google.com/h/googleplex-android/platform/build/+/f1cb088a1446adc54950bd6b447eac9fc90831f6:core/Makefile;l=2539-2556;drc=acc8d6594498f50db20f04e0e05fff09750c412c;bpv=1;bpt=0
 func getRecoveryBackgroundPicturesGeneratorModuleName(ctx android.EarlyModuleContext) (string, int64) {
-	dpi := getDpi(ctx)
-	if !android.InList(dpi, []string{"xxxhdpi", "xxhdpi"}) {
-		return "", -1
-	}
 	var recoveryUiScreenWidth int64
-	if dpi == "xxxhdpi" {
-		recoveryUiScreenWidth = 1440 - 10
-	} else { // xxhdpi
-		recoveryUiScreenWidth = 1080 - 10
+	if widthPtr := ctx.Config().ProductVariables().RecoveryUiScreenWidth; widthPtr != nil {
+		recoveryUiScreenWidth = *widthPtr
+	} else {
+		dpi := getDpi(ctx)
+		if !android.InList(dpi, []string{"xxxhdpi", "xxhdpi"}) {
+			return "", -1
+		}
+		if dpi == "xxxhdpi" {
+			recoveryUiScreenWidth = 1440
+		} else { // xxhdpi
+			recoveryUiScreenWidth = 1080
+		}
 	}
+
+	recoveryUiScreenWidth -= 10
 
 	if marginWidth, exists := ctx.Config().ProductVariables().PartitionVarsForSoongMigrationOnlyDoNotUse.PrivateRecoveryUiProperties["margin_width"]; exists && marginWidth != "" {
 		if marginWidth, err := strconv.ParseInt(marginWidth, 10, 64); err == nil {

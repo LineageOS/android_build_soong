@@ -24,6 +24,7 @@ import (
 	"android/soong/etc"
 	"android/soong/java/config"
 
+	"github.com/google/blueprint/pathtools"
 	"github.com/google/blueprint/proptools"
 )
 
@@ -193,6 +194,44 @@ func (module *SdkLibrary) getApiSurfaceForScope(apiScope *apiScope) *string {
 	return apiSurface
 }
 
+// sdkLibraryFromSourceRedirectPostProcessor explicitly rewrites modules in the given array to their
+// [StubKindFromSource] stub variants, to bypass the redirection done in the default stubs.
+type sdkLibraryFromSourceRedirectPostProcessor struct {
+	javaSdkLibraries *[]string
+}
+
+func (p sdkLibraryFromSourceRedirectPostProcessor) PostProcess(list []string) []string {
+	rewritten := make([]string, 0, len(list))
+	for _, lib := range list {
+		matched := false
+		for _, sdkLib := range *p.javaSdkLibraries {
+			if lib == sdkLib {
+				// Rewrite e.g. "framework-wifi" to "framework-wifi.stubs.from-source".
+				rewritten = append(rewritten, StubKindFromSource.AddModuleNameSuffix(sdkLib+".stubs"))
+				matched = true
+				break
+			} else if strings.HasPrefix(lib, sdkLib+".stubs") {
+				// Rewrite e.g. "framework-wifi.stubs.system" to "framework-wifi.stubs.system.from-source".
+				suffix := strings.TrimPrefix(lib, sdkLib+".stubs")
+				rewritten = append(rewritten, StubKindFromSource.AddModuleNameSuffix(sdkLib+".stubs"+suffix))
+				matched = true
+				break
+			}
+		}
+		if !matched {
+			if _, ok := android.JavaLibraryNameToSdkKind(lib); ok {
+				// In case there is an explicit reference to an android stub meta-module like
+				// "android_stubs_current".
+				rewritten = append(rewritten, StubKindFromSource.AddModuleNameSuffix(lib))
+			} else {
+				// Don't touch other libs.
+				rewritten = append(rewritten, lib)
+			}
+		}
+	}
+	return rewritten
+}
+
 // Creates the [Droidstubs] module with ".stubs.source.<[apiScope.name]>" that creates stubs
 // source files from the given full source files and also updates and checks the API
 // specification files (i.e. "*-current.txt", "*-removed.txt" files).
@@ -202,6 +241,7 @@ func (module *SdkLibrary) createDroidstubs(mctx android.DefaultableHookContext, 
 		Enabled                          proptools.Configurable[bool]
 		Visibility                       []string
 		Srcs                             proptools.Configurable[[]string]
+		Exclude_srcs                     proptools.Configurable[[]string]
 		Installable                      *bool
 		Sdk_version                      *string
 		Api_surface                      *string
@@ -210,8 +250,9 @@ func (module *SdkLibrary) createDroidstubs(mctx android.DefaultableHookContext, 
 		Output_javadoc_comments          *bool
 		Arg_files                        []string
 		Args                             *string
-		Java_version                     *string
+		Java_version                     proptools.Configurable[string]
 		Annotations_enabled              *bool
+		Source_model_provider            *string
 		Merge_annotations_dirs           []string
 		Merge_inclusion_annotations_dirs []string
 		Generate_stubs                   *bool
@@ -245,6 +286,7 @@ func (module *SdkLibrary) createDroidstubs(mctx android.DefaultableHookContext, 
 	props.Visibility = childModuleVisibility(module.sdkLibraryProperties.Stubs_source_visibility)
 	props.Srcs = module.properties.Srcs.Clone()
 	props.Srcs.AppendSimpleValue(module.sdkLibraryProperties.Api_srcs)
+	props.Exclude_srcs = module.properties.Exclude_srcs.Clone()
 	props.Sdk_version = module.deviceProperties.Sdk_version
 	props.Api_surface = module.getApiSurfaceForScope(apiScope)
 	props.System_modules = module.deviceProperties.System_modules
@@ -256,6 +298,14 @@ func (module *SdkLibrary) createDroidstubs(mctx android.DefaultableHookContext, 
 	props.Libs.Append(module.properties.Static_libs)
 	props.Libs.AppendSimpleValue(module.sdkLibraryProperties.Stub_only_libs)
 	props.Libs.AppendSimpleValue(module.scopeToProperties[apiScope].Libs)
+
+	if mctx.Config().DroidstubsFromSourceStub() {
+		p := sdkLibraryFromSourceRedirectPostProcessor{
+			javaSdkLibraries: javaSdkLibraries(mctx.Config()),
+		}
+		props.Libs.AddPostProcessor(p)
+	}
+
 	props.Aidl.Include_dirs = module.deviceProperties.Aidl.Include_dirs
 	props.Aidl.Local_include_dirs = module.deviceProperties.Aidl.Local_include_dirs
 	props.Java_version = module.properties.Java_version
@@ -264,6 +314,8 @@ func (module *SdkLibrary) createDroidstubs(mctx android.DefaultableHookContext, 
 	props.Merge_annotations_dirs = module.sdkLibraryProperties.Merge_annotations_dirs
 	props.Merge_inclusion_annotations_dirs = module.sdkLibraryProperties.Merge_inclusion_annotations_dirs
 	props.Aconfig_declarations = module.sdkLibraryProperties.Aconfig_declarations
+
+	props.Source_model_provider = module.sdkLibraryProperties.Source_model_provider
 
 	droidstubsArgs := []string{}
 	if len(module.sdkLibraryProperties.Api_packages) != 0 {
@@ -336,7 +388,7 @@ func (module *SdkLibrary) createDroidstubs(mctx android.DefaultableHookContext, 
 		// If it exists then pass a lint-baseline.txt through to droidstubs.
 		baselinePath := path.Join(apiDir, apiScope.apiFilePrefix+"lint-baseline.txt")
 		baselinePathRelativeToRoot := path.Join(mctx.ModuleDir(), baselinePath)
-		paths, err := mctx.GlobWithDeps(baselinePathRelativeToRoot, nil)
+		paths, err := mctx.Glob(pathtools.GlobArgs{Pattern: baselinePathRelativeToRoot})
 		if err != nil {
 			mctx.ModuleErrorf("error checking for presence of %s: %s", baselinePathRelativeToRoot, err)
 		}
@@ -387,9 +439,15 @@ type libraryProperties struct {
 	Patch_module   *string
 	Libs           []string
 	Static_libs    []string
-	Compile_dex    *bool
-	Java_version   *string
-	Openjdk9       struct {
+	// Expected to be identical to static_libs for java_sdk_library top-level wrappers to
+	// ensure that intermediate physical stub interface jars linked by underlying macro structures
+	// are natively forwarded to downstream consumers compiling against these composite API
+	// containers, ensuring downstream projects pass StrictDeps checks cleanly.
+	Exported_static_libs []string
+	Compile_dex          *bool
+	Java_version         proptools.Configurable[string]
+	Jarjar_rules         *string
+	Openjdk9             struct {
 		Srcs       []string
 		Javacflags []string
 	}
@@ -406,26 +464,33 @@ type libraryProperties struct {
 func (module *SdkLibrary) stubsLibraryProps(mctx android.DefaultableHookContext, apiScope *apiScope) libraryProperties {
 	props := libraryProperties{}
 	props.Enabled = module.EnabledProperty()
-	props.Visibility = []string{"//visibility:override", "//visibility:private"}
 	// sources are generated from the droiddoc
 	sdkVersion := module.sdkVersionForStubsLibrary(mctx, apiScope)
 	props.Sdk_version = proptools.StringPtr(sdkVersion)
 	props.System_modules = module.deviceProperties.System_modules
+	systemModules := proptools.String(props.System_modules)
 	props.Patch_module = module.properties.Patch_module
 	props.Installable = proptools.BoolPtr(false)
 	props.Libs = module.sdkLibraryProperties.Stub_only_libs
 	props.Libs = append(props.Libs, module.scopeToProperties[apiScope].Libs...)
 	props.Static_libs = module.sdkLibraryProperties.Stub_only_static_libs
 	// The stub-annotations library contains special versions of the annotations
-	// with CLASS retention policy, so that they're kept.
+	// with CLASS retention policy, so that they're kept. However, they are not
+	// added as a dependency when system_modules is "none" (bootstrapping) to avoid
+	// circular dependencies and compilation failures under Java 9+.
 	if proptools.Bool(module.sdkLibraryProperties.Annotations_enabled) {
-		props.Libs = append(props.Libs, "stub-annotations")
+		if systemModules != "none" {
+			props.Libs = append(props.Libs, "stub-annotations")
+		}
 	}
 	props.Openjdk9.Srcs = module.properties.Openjdk9.Srcs
 	props.Openjdk9.Javacflags = module.properties.Openjdk9.Javacflags
-	// We compile the stubs for 1.8 in line with the main android.jar stubs, and potential
-	// interop with older developer tools that don't support 1.9.
-	props.Java_version = proptools.StringPtr("1.8")
+	if systemModules == "none" {
+		props.Srcs = []string{":stub-annotations-sources"}
+		props.Jarjar_rules = proptools.StringPtr(":stub-annotations-jarjar-rules")
+	}
+	// We compile the stubs with the system-wide stubs Java version.
+	props.Java_version = proptools.NewSimpleConfigurable(getStubsJavaVersion(mctx).String())
 	props.Is_stubs_module = proptools.BoolPtr(true)
 	props.Stub_contributing_api = proptools.StringPtr(apiScope.kind.String())
 
@@ -437,7 +502,10 @@ func (module *SdkLibrary) createFromSourceStubsLibrary(mctx android.DefaultableH
 
 	props := module.stubsLibraryProps(mctx, apiScope)
 	props.Name = proptools.StringPtr(module.fromSourceStubsLibraryModuleName(apiScope))
-	props.Srcs = []string{":" + module.droidstubsModuleName(apiScope)}
+	// Append the main stubs source (generated by droidstubs) to any existing sources
+	// (e.g. :stub-annotations-sources added by stubsLibraryProps).
+	props.Srcs = append(props.Srcs, ":"+module.droidstubsModuleName(apiScope))
+	props.Visibility = childModuleVisibility(module.sdkLibraryProperties.Stubs_library_visibility)
 
 	mctx.CreateModule(LibraryFactory, &props, module.sdkComponentPropertiesForChildLibrary())
 }
@@ -447,7 +515,10 @@ func (module *SdkLibrary) createFromSourceStubsLibrary(mctx android.DefaultableH
 func (module *SdkLibrary) createExportableFromSourceStubsLibrary(mctx android.DefaultableHookContext, apiScope *apiScope) {
 	props := module.stubsLibraryProps(mctx, apiScope)
 	props.Name = proptools.StringPtr(module.exportableFromSourceStubsLibraryModuleName(apiScope))
-	props.Srcs = []string{":" + module.droidstubsModuleName(apiScope) + "{.exportable}"}
+	// Append the main stubs source (generated by droidstubs) to any existing sources
+	// (e.g. :stub-annotations-sources added by stubsLibraryProps).
+	props.Srcs = append(props.Srcs, ":"+module.droidstubsModuleName(apiScope)+"{.exportable}")
+	props.Visibility = []string{"//visibility:override", "//visibility:private"}
 
 	mctx.CreateModule(LibraryFactory, &props, module.sdkComponentPropertiesForChildLibrary())
 }
@@ -491,9 +562,7 @@ func (module *SdkLibrary) createApiLibrary(mctx android.DefaultableHookContext, 
 
 	props.Api_contributions = apiContributions
 
-	// Ensure that stub-annotations is added to the classpath before any other libs
 	props.Libs = proptools.NewConfigurable[[]string](nil, nil)
-	props.Libs.AppendSimpleValue([]string{"stub-annotations"})
 	props.Libs.Append(module.properties.Libs)
 	props.Libs.Append(module.properties.Static_libs)
 	props.Libs.AppendSimpleValue(module.sdkLibraryProperties.Stub_only_libs)
@@ -560,6 +629,7 @@ func (module *SdkLibrary) createTopLevelStubsLibrary(
 		staticLib = module.fromTextStubsLibraryModuleName(apiScope)
 	}
 	props.Static_libs = append(props.Static_libs, staticLib)
+	props.Exported_static_libs = append(props.Exported_static_libs, staticLib)
 
 	mctx.CreateModule(LibraryFactory, &props, module.sdkComponentPropertiesForChildLibrary())
 }
@@ -575,6 +645,7 @@ func (module *SdkLibrary) createTopLevelExportableStubsLibrary(
 
 	staticLib := module.exportableFromSourceStubsLibraryModuleName(apiScope)
 	props.Static_libs = append(props.Static_libs, staticLib)
+	props.Exported_static_libs = append(props.Exported_static_libs, staticLib)
 
 	mctx.CreateModule(LibraryFactory, &props, module.sdkComponentPropertiesForChildLibrary())
 }

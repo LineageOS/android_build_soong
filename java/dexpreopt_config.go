@@ -55,11 +55,6 @@ func getImageNames() []string {
 }
 
 func genBootImageConfigRaw(ctx android.PathContext) map[string]*bootImageConfig {
-	mainlineBcpCompilerFilter := "verify"
-	if ctx.Config().GetBuildFlagBool("RELEASE_ART_COMPILE_BCP_APEX_SPEED_PROFILE") {
-		mainlineBcpCompilerFilter = "speed-profile"
-	}
-
 	return ctx.Config().Once(bootImageConfigRawKey, func() interface{} {
 		global := dexpreopt.GetGlobalConfig(ctx)
 
@@ -76,6 +71,7 @@ func genBootImageConfigRaw(ctx android.PathContext) map[string]*bootImageConfig 
 			installDir:           "apex/art_boot_images/javalib",
 			modules:              global.TestOnlyArtBootImageJars,
 			preloadedClassesFile: "art/build/boot/preloaded-classes",
+			noPreloadClassesFile: "art/build/boot/nopreload-classes",
 			compilerFilter:       "speed-profile",
 			singleImage:          false,
 		}
@@ -88,6 +84,7 @@ func genBootImageConfigRaw(ctx android.PathContext) map[string]*bootImageConfig 
 			installDir:           frameworkSubdir,
 			modules:              frameworkModules,
 			preloadedClassesFile: "frameworks/base/config/preloaded-classes",
+			noPreloadClassesFile: "frameworks/base/config/preloaded-classes-denylist",
 			compilerFilter:       "speed-profile",
 			singleImage:          false,
 		}
@@ -100,7 +97,7 @@ func genBootImageConfigRaw(ctx android.PathContext) map[string]*bootImageConfig 
 			stem:            bootImageStem,
 			installDir:      frameworkSubdir,
 			modules:         mainlineBcpModules,
-			compilerFilter:  mainlineBcpCompilerFilter,
+			compilerFilter:  "speed-profile",
 			singleImage:     true,
 		}
 

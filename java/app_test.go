@@ -39,7 +39,13 @@ import (
 // deprecated
 func testApp(t *testing.T, bp string) *android.TestContext {
 	t.Helper()
-	result := prepareForJavaTest.RunTestWithBp(t, bp)
+	result := android.GroupFixturePreparers(
+		prepareForJavaTest,
+		android.FixtureMergeMockFs(android.MockFS{
+			"assets_a/test.txt": nil,
+			"assets_b/test.txt": nil,
+		}),
+	).RunTestWithBp(t, bp)
 	return result.TestContext
 }
 
@@ -579,6 +585,15 @@ func TestUpdatableApps_ApplyOverrideApexManifestDefaultVersion(t *testing.T) {
 	)
 }
 
+func compiledResOutputs(t *testing.T, ctx *android.TestContext, params android.TestingBuildParams) []string {
+	t.Helper()
+	if params.Rule == nil {
+		return nil
+	}
+	fields := strings.Fields(android.ContentFromFileRuleForTests(t, ctx, params))
+	return android.StringPathsRelativeToTop(ctx.Config().SoongOutDir(), fields)
+}
+
 func TestResourceDirs(t *testing.T) {
 	t.Parallel()
 	testCases := []struct {
@@ -627,15 +642,59 @@ func TestResourceDirs(t *testing.T) {
 			resourceList := module.MaybeOutput("aapt2/res.list")
 
 			var resources []string
-			if resourceList.Rule != nil {
-				for _, compiledResource := range resourceList.Inputs.Strings() {
-					resources = append(resources, module.Output(compiledResource).Inputs.Strings()...)
-				}
+			for _, compiledResource := range compiledResOutputs(t, result.TestContext, resourceList) {
+				resources = append(resources, module.Output(compiledResource).Inputs.Strings()...)
 			}
 
 			android.AssertDeepEquals(t, "resource files", testCase.resources, resources)
 		})
 	}
+}
+
+func TestAutomaticResourceDirsSymlinks(t *testing.T) {
+	t.Parallel()
+	fs := android.MockFS{
+		"res/values/strings.xml":                       nil,
+		"res/values-pt-rBR -> ../res_target/values-pt": nil,
+		"res_target/values-pt/strings.xml":             nil,
+	}
+
+	bp := `
+		android_app {
+			name: "foo",
+			sdk_version: "current",
+			resource_dirs: ["res"],
+		}
+	`
+
+	result := android.GroupFixturePreparers(
+		PrepareForTestWithJavaDefaultModules,
+		fs.AddToFixture(),
+	).RunTestWithBp(t, bp)
+
+	module := result.ModuleForTests(t, "foo", "android_common")
+	resourceList := module.MaybeOutput("aapt2/res.list")
+
+	// Verify the compiled resource outputs
+	var compiledOutputs []string
+	compiledOutputs = append(compiledOutputs, compiledResOutputs(t, result.TestContext, resourceList)...)
+	overlayList := module.MaybeOutput("aapt2/overlay.list")
+	compiledOutputs = append(compiledOutputs, compiledResOutputs(t, result.TestContext, overlayList)...)
+
+	var gotOutputs []string
+	prefix := "out/soong/.intermediates/foo/android_common/"
+	for _, out := range compiledOutputs {
+		gotOutputs = append(gotOutputs, strings.TrimPrefix(out, prefix))
+	}
+	sort.Strings(gotOutputs)
+
+	expectedOutputs := []string{
+		"aapt2/res/values-pt-rBR_strings.arsc.flat",
+		"aapt2/res/values_strings.arsc.flat",
+	}
+	sort.Strings(expectedOutputs)
+
+	android.AssertDeepEquals(t, "compiled outputs", expectedOutputs, gotOutputs)
 }
 
 func TestLibraryAssets(t *testing.T) {
@@ -677,6 +736,12 @@ func TestLibraryAssets(t *testing.T) {
 					"path/to/asset_file_1",
 					"path/to/asset_file_2",
 				],
+			}
+
+			android_library {
+				name: "lib6",
+				sdk_version: "current",
+				asset_dirs: ["assets_c"],
 			}
 
 			android_library_import {
@@ -728,6 +793,10 @@ func TestLibraryAssets(t *testing.T) {
 				"out/soong/.intermediates/lib5/android_common/tmp_asset_dir/path/to/asset_file_1",
 				"out/soong/.intermediates/lib5/android_common/tmp_asset_dir/path/to/asset_file_2",
 			},
+		},
+		{
+			// lib6 has an empty asset_dir. "-A assets_c" shouldn't be in the flags.
+			name: "lib6",
 		},
 	}
 	ctx := testApp(t, bp)
@@ -791,7 +860,7 @@ func TestAppJavaResources(t *testing.T) {
 	fooResources := foo.Output("res/foo.jar")
 	fooDexJar := foo.Output("dex-withres/foo.jar")
 	fooDexJarAligned := foo.Output("dex-withres-aligned/foo.jar")
-	fooApk := foo.Rule("combineApk")
+	fooApk := foo.Output("foo-unsigned.apk")
 
 	if g, w := fooDexJar.Inputs.Strings(), fooResources.Output.String(); !android.InList(w, g) {
 		t.Errorf("expected resource jar %q in foo dex jar inputs %q", w, g)
@@ -807,7 +876,7 @@ func TestAppJavaResources(t *testing.T) {
 
 	bar := ctx.ModuleForTests(t, "bar", "android_common")
 	barResources := bar.Output("res/bar.jar")
-	barApk := bar.Rule("combineApk")
+	barApk := bar.Output("bar-unsigned.apk")
 
 	if g, w := barApk.Inputs.Strings(), barResources.Output.String(); !android.InList(w, g) {
 		t.Errorf("expected resources jar %q in bar apk inputs %q", w, g)
@@ -1416,8 +1485,8 @@ func TestAndroidResourceProcessor(t *testing.T) {
 				javacRule := mod.MaybeRule("javac")
 				combinedRule := mod.MaybeOutput("combined/" + moduleName + ".jar")
 
-				aaptInfo.resources = resourceListRule.Inputs
-				aaptInfo.overlays = overlayListRule.Inputs
+				aaptInfo.resources = android.PathsForTesting(compiledResOutputs(t, result.TestContext, resourceListRule)...)
+				aaptInfo.overlays = android.PathsForTesting(compiledResOutputs(t, result.TestContext, overlayListRule)...)
 
 				aaptFlags := strings.Split(aaptRule.Args["flags"], " ")
 				for i, flag := range aaptFlags {
@@ -1726,11 +1795,13 @@ func TestAndroidResourceOverlays(t *testing.T) {
 				module := result.ModuleForTests(t, moduleName, variantName)
 				resourceList := module.MaybeOutput("aapt2/res.list")
 				if resourceList.Rule != nil {
-					resourceFiles = resourceListToFiles(module, android.PathsRelativeToTop(resourceList.Inputs))
+					paths := android.PathsForTesting(compiledResOutputs(t, result.TestContext, resourceList)...)
+					resourceFiles = resourceListToFiles(module, android.PathsRelativeToTop(paths))
 				}
 				overlayList := module.MaybeOutput("aapt2/overlay.list")
 				if overlayList.Rule != nil {
-					overlayFiles = resourceListToFiles(module, android.PathsRelativeToTop(overlayList.Inputs))
+					paths := android.PathsForTesting(compiledResOutputs(t, result.TestContext, overlayList)...)
+					overlayFiles = resourceListToFiles(module, android.PathsRelativeToTop(paths))
 				}
 
 				for _, d := range module.Module().(AndroidLibraryDependency).RRODirsDepSet().ToList() {
@@ -4668,8 +4739,8 @@ func TestPreinstallAllowlist(t *testing.T) {
 	if expectedPackageName != overrideActualPackageName {
 		t.Errorf("expected override package name to be %q; got %q", expectedPackageName, overrideActualPackageName)
 	}
-	app.Output("out/target/product/test_device/system/etc/sysconfig/foo_preinstall_allowlist.xml")
-	overrideApp.Output("out/target/product/test_device/system/etc/sysconfig/bar_preinstall_allowlist.xml")
+	app.Output("out/target/product/test_device/system/etc/sysconfig/preinstalled-packages-foo.xml")
+	overrideApp.Output("out/target/product/test_device/system/etc/sysconfig/preinstalled-packages-bar.xml")
 }
 
 func TestPrivappAllowlistAndroidMk(t *testing.T) {
@@ -5324,4 +5395,234 @@ my_custom_override_android_app {
 			android.AssertBoolEquals(t, tc.desc, tc.overlayApkExpected, overrideVendorOverlayApk.exportPackage != nil)
 		})
 	}
+}
+
+func TestRunsInMicrodroid(t *testing.T) {
+	t.Parallel()
+	bp := `
+		android_app {
+			name: "foo",
+			srcs: ["a.java"],
+			sdk_version: "current",
+			jni_libs: ["libexternal"],
+			runs_in_microdroid: true,
+		}
+
+		cc_library {
+			name: "libexternal",
+			srcs: ["libexternal.cpp"],
+			sdk_version: "current",
+			stl: "none",
+		}
+	`
+	errorHandler := android.FixtureExpectsAtLeastOneErrorMatchingPattern(`JNI library "libexternal" is not provided by microdroid and is not embedded in the APK`)
+	android.GroupFixturePreparers(
+		prepareForJavaTest,
+		cc.PrepareForTestWithCcDefaultModules,
+	).ExtendWithErrorHandler(errorHandler).RunTestWithBp(t, bp)
+
+	// Test success cases
+	successBp := `
+		android_app {
+			name: "bar",
+			srcs: ["a.java"],
+			sdk_version: "current",
+			jni_libs: ["libbinder_ndk"],
+			runs_in_microdroid: true,
+		}
+
+		cc_library {
+			name: "libbinder_ndk",
+			srcs: ["libbinder_ndk.cpp"],
+			sdk_version: "current",
+			stl: "none",
+		}
+
+		android_app {
+			name: "baz",
+			srcs: ["a.java"],
+			sdk_version: "current",
+			jni_libs: ["libexternal"],
+			runs_in_microdroid: true,
+			use_embedded_native_libs: true,
+		}
+
+		cc_library {
+			name: "libexternal",
+			srcs: ["libexternal.cpp"],
+			sdk_version: "current",
+			stl: "none",
+		}
+	`
+
+	android.GroupFixturePreparers(
+		prepareForJavaTest,
+		cc.PrepareForTestWithCcDefaultModules,
+	).RunTestWithBp(t, successBp)
+}
+
+func TestSystemServerAppViolatingDexpreopt_OptionalUsesLibs(t *testing.T) {
+	t.Parallel()
+	bp := `
+		android_app {
+			name: "foo",
+			srcs: ["a.java"],
+			sdk_version: "current",
+			optional_uses_libs: ["bar"],
+		}
+
+		java_library {
+			name: "bar",
+			srcs: ["b.java"],
+			sdk_version: "current",
+			product_specific: true,
+		}
+	`
+	errorHandler := android.FixtureExpectsAtLeastOneErrorMatchingPattern(`System server app "foo" cannot depend on library "bar" in non-system partition "product"`)
+	android.GroupFixturePreparers(
+		prepareForJavaTest,
+		dexpreopt.FixtureModifyGlobalConfig(func(_ android.PathContext, dexpreoptConfig *dexpreopt.GlobalConfig) {
+			dexpreoptConfig.SystemServerApps = []string{"foo"}
+		}),
+	).ExtendWithErrorHandler(errorHandler).RunTestWithBp(t, bp)
+}
+
+func TestSystemServerAppViolatingDexpreopt_UsesLibs(t *testing.T) {
+	t.Parallel()
+	bp := `
+		android_app {
+			name: "foo",
+			srcs: ["a.java"],
+			sdk_version: "current",
+			uses_libs: ["bar"],
+		}
+
+		java_library {
+			name: "bar",
+			srcs: ["b.java"],
+			sdk_version: "current",
+			product_specific: true,
+		}
+	`
+	errorHandler := android.FixtureExpectsAtLeastOneErrorMatchingPattern(`System server app "foo" cannot depend on library "bar" in non-system partition "product"`)
+	android.GroupFixturePreparers(
+		prepareForJavaTest,
+		dexpreopt.FixtureModifyGlobalConfig(func(_ android.PathContext, dexpreoptConfig *dexpreopt.GlobalConfig) {
+			dexpreoptConfig.SystemServerApps = []string{"foo"}
+		}),
+	).ExtendWithErrorHandler(errorHandler).RunTestWithBp(t, bp)
+}
+
+func TestSystemServerAppViolatingDexpreopt_Transitive(t *testing.T) {
+	t.Parallel()
+	bp := `
+		android_app {
+			name: "foo",
+			srcs: ["a.java"],
+			sdk_version: "current",
+			uses_libs: ["bar"],
+		}
+
+		java_library {
+			name: "bar",
+			srcs: ["b.java"],
+			sdk_version: "current",
+			libs: ["baz"],
+		}
+
+		java_library {
+			name: "baz",
+			srcs: ["c.java"],
+			sdk_version: "current",
+			product_specific: true,
+		}
+	`
+	errorHandler := android.FixtureExpectsAtLeastOneErrorMatchingPattern(`System server app "foo" cannot depend on library "baz" in non-system partition "product"`)
+	android.GroupFixturePreparers(
+		prepareForJavaTest,
+		dexpreopt.FixtureModifyGlobalConfig(func(_ android.PathContext, dexpreoptConfig *dexpreopt.GlobalConfig) {
+			dexpreoptConfig.SystemServerApps = []string{"foo"}
+		}),
+	).ExtendWithErrorHandler(errorHandler).RunTestWithBp(t, bp)
+}
+
+func getSymbolicOutput(ctx android.OtherModuleProviderContext, module android.ModuleOrProxy) *android.SymbolicOutputInfos {
+	if info, ok := android.OtherModuleProvider(ctx, module, android.CommonModuleInfoProvider); ok {
+		return info.SymbolicOutput
+	}
+	return nil
+}
+
+func TestAndroidAppSymbolicOutput(t *testing.T) {
+	t.Parallel()
+	result := android.GroupFixturePreparers(
+		prepareForJavaTest,
+		cc.PrepareForTestWithCcDefaultModules,
+	).RunTestWithBp(t, `
+		android_app {
+			name: "foo",
+			srcs: ["a.java"],
+			jni_libs: ["libjni"],
+			sdk_version: "current",
+		}
+
+		cc_library {
+			name: "libjni",
+			stl: "none",
+			sdk_version: "current",
+		}
+	`)
+
+	foo := result.ModuleForTests(t, "foo", "android_common").Module()
+	symbolicOutput := getSymbolicOutput(result.TestContext.OtherModuleProviderAdaptor(), foo)
+	if symbolicOutput == nil || len(*symbolicOutput) == 0 {
+		t.Errorf("Expected SymbolicOutput to be populated for AndroidApp with JNI and Dex")
+	}
+}
+
+func TestOverlayDirsSymlinks(t *testing.T) {
+	t.Parallel()
+	fs := android.MockFS{
+		"res/values/strings.xml": nil,
+		"device/company/test_product/res/values-pt-rBR -> ../../../../res_target/values-pt": nil,
+		"device/company/test_product/res/values/keep.xml":                                   nil,
+		"res_target/values-pt/strings.xml":                                                  nil,
+	}
+
+	bp := `
+		android_app {
+			name: "foo",
+			sdk_version: "current",
+			resource_dirs: ["res"],
+		}
+	`
+
+	result := android.GroupFixturePreparers(
+		PrepareForTestWithJavaDefaultModules,
+		android.FixtureModifyProductVariables(func(variables android.FixtureProductVariables) {
+			variables.DeviceResourceOverlays = []string{"device/company/test_product", "device/company/non_existent"}
+		}),
+		fs.AddToFixture(),
+	).RunTestWithBp(t, bp)
+
+	module := result.ModuleForTests(t, "foo", "android_common")
+	overlayList := module.MaybeOutput("aapt2/overlay.list")
+
+	var compiledOutputs []string
+	compiledOutputs = append(compiledOutputs, compiledResOutputs(t, result.TestContext, overlayList)...)
+
+	var gotOutputs []string
+	prefix := "out/soong/.intermediates/foo/android_common/"
+	for _, out := range compiledOutputs {
+		gotOutputs = append(gotOutputs, strings.TrimPrefix(out, prefix))
+	}
+	sort.Strings(gotOutputs)
+
+	expectedOutputs := []string{
+		"aapt2/device/company/test_product/res/values-pt-rBR_strings.arsc.flat",
+		"aapt2/device/company/test_product/res/values_keep.arsc.flat",
+	}
+	sort.Strings(expectedOutputs)
+
+	android.AssertDeepEquals(t, "compiled outputs", expectedOutputs, gotOutputs)
 }

@@ -48,7 +48,6 @@ bootstrap_go_package {
         "orderfile.go",
         "prebuilt.go",
         "proto.go",
-        "rs.go",
         "sanitize.go",
         "sabi.go",
         "sdk.go",
@@ -103,6 +102,7 @@ bootstrap_go_package {
         "afdo_test.go",
         "artless_denylist_test.go",
         "binary_test.go",
+        "bundle_test.go",
         "cc_preprocess_no_configuration_test.go",
         "cc_test.go",
         "cc_test_only_property_test.go",
@@ -169,6 +169,7 @@ phony {
 
 all_artless_denylists {
     name: "libandroid_native_denylist",
+    native_bridge_supported: true,
     visibility: [
         "//visibility:any_system_partition",
     ],

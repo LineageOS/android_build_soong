@@ -19,6 +19,7 @@ import (
 	"flag"
 	"fmt"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strconv"
 	"strings"
@@ -36,6 +37,7 @@ import (
 	"android/soong/ui/tracer"
 
 	"github.com/google/blueprint"
+	"github.com/google/blueprint/prebuiltos"
 )
 
 // A command represents an operation to be executed in the soong build
@@ -132,6 +134,8 @@ func main() {
 
 	buildStarted := time.Now()
 
+	checkEnvsetupIsFromCurrentTree()
+
 	// Resolve Soong environment variable values.
 	// If any defaults are provided for ${TARGET_RELEASE}, use them for any unset variables.
 	err := build.ResolveSoongEnvVars()
@@ -139,18 +143,41 @@ func main() {
 		fmt.Fprintf(os.Stderr, "Error resolving `soong` environment: %s.\n", err)
 		os.Exit(1)
 	}
+
+	// If ABFS is active, it unconditionally overrides certain environment variables to
+	// the values required for ABFS.
+	maybeCoerceEnvForABFS()
+
+	// When using Two Phase Caching, it unconditionally overrides certain
+	// environment variables to the values to be deterministic.
+	maybeCoerceEnvForTwoPhaseCaching()
+
 	c, args, err := getCommand(os.Args)
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "Error parsing `soong` args: %s.\n", err)
 		os.Exit(1)
 	}
 
+	env := build.OsEnvironment()
+	// TODO(b/501231767): Remove once all agents can be configured with an environment.
+	isAgent := env.IsEnvTrue("GEMINI_CLI") || env.IsEnvTrue("ANTIGRAVITY_AGENT") || env.IsEnvTrue("AI_AGENT")
+
+	quiet := env.IsEnvTrue("ANDROID_QUIET_BUILD")
+	skipProgress := env.IsEnvTrue("SOONG_UI_SKIP_ACTION_PROGRESS")
+	suppressOutput := env.IsEnvTrue("SOONG_UI_SUPPRESS_OUTPUT")
+
+	if isAgent {
+		quiet = !env.IsFalse("ANDROID_QUIET_BUILD")
+		skipProgress = !env.IsFalse("SOONG_UI_SKIP_ACTION_PROGRESS")
+		suppressOutput = !env.IsFalse("SOONG_UI_SUPPRESS_OUTPUT")
+	}
+
 	// Create a terminal output that mimics Ninja's.
 	output := terminal.NewStatusOutput(c.stdio().Stdout(), os.Getenv("NINJA_STATUS"), c.simpleOutput,
-		build.OsEnvironment().IsEnvTrue("ANDROID_QUIET_BUILD"),
-		build.OsEnvironment().IsEnvTrue("SOONG_UI_ANSI_OUTPUT"),
-		build.OsEnvironment().IsEnvTrue("SOONG_UI_SKIP_ACTION_PROGRESS"),
-		build.OsEnvironment().IsEnvTrue("SOONG_UI_SUPPRESS_OUTPUT"),
+		quiet,
+		env.IsEnvTrue("SOONG_UI_ANSI_OUTPUT"),
+		skipProgress,
+		suppressOutput,
 	)
 
 	// Create and start a new metric record.
@@ -179,8 +206,8 @@ func main() {
 	// Set up a cleanup procedure in case the normal termination process doesn't work.
 	sigNumFunc := signal.SetupSignals(log, cancel, func() {
 		trace.Close()
-		log.Cleanup()
 		stat.Finish()
+		log.Cleanup()
 	})
 	criticalPath := status.NewCriticalPath()
 	emet := execution_metrics.NewExecutionMetrics(log)
@@ -215,6 +242,14 @@ func main() {
 		soongMetricsFile,      // high level metrics related to this build system.
 		soongBuildMetricsFile, // high level metrics related to soong build
 		buildTraceFile,
+	}
+
+	if config.NinjaCommand() == build.NINJA_SISO {
+		// Siso does not yet get told about either logsPrefix or suffix.
+		metricsFiles = append(metricsFiles,
+			filepath.Join(logsDir, "siso_metrics.json"),
+			filepath.Join(logsDir, "siso_metadata.json"),
+		)
 	}
 
 	defer func() {
@@ -318,8 +353,8 @@ func preProductConfigSetup(buildCtx build.Context, config build.Config) {
 	stat.AddOutput(status.NewBuildProgressLog(log, filepath.Join(logsDir, logsPrefix+"build_progress.pb")))
 
 	buildCtx.Verbosef("Detected %.3v GB total RAM", float32(config.TotalRAM())/(1024*1024*1024))
-	buildCtx.Verbosef("Parallelism (local/remote/highmem): %v/%v/%v",
-		config.Parallel(), config.RemoteParallel(), config.HighmemParallel())
+	buildCtx.Verbosef("Parallelism (local/remote/highmem/midmem): %v/%v/%v/%v",
+		config.Parallel(), config.RemoteParallel(), config.HighmemParallel(), config.MidmemParallel())
 
 	setMaxFiles(buildCtx)
 
@@ -379,7 +414,7 @@ func dumpVar(ctx build.Context, config build.Config, args []string) {
 
 	varName := flags.Arg(0)
 	if varName == "report_config" {
-		varData, err := build.DumpMakeVars(ctx, config, nil, append(build.BannerVars, "PRODUCT_SOONG_ONLY"))
+		varData, err := build.DumpMakeVars(ctx, config, nil, append(build.BannerVars, "PRODUCT_SOONG_ONLY", "RELEASE_SOONG_INCREMENTAL_ANALYSIS"))
 		if err != nil {
 			ctx.Fatal(err)
 		}
@@ -446,7 +481,7 @@ func dumpVars(ctx build.Context, config build.Config, args []string) {
 
 	if i := indexList("report_config", allVars); i != -1 {
 		allVars = append(allVars[:i], allVars[i+1:]...)
-		allVars = append(allVars, append(build.BannerVars, "PRODUCT_SOONG_ONLY")...)
+		allVars = append(allVars, append(build.BannerVars, "PRODUCT_SOONG_ONLY", "RELEASE_SOONG_INCREMENTAL_ANALYSIS")...)
 	}
 
 	if len(allVars) == 0 {
@@ -639,4 +674,111 @@ func setMaxFiles(ctx build.Context) {
 	if err != nil {
 		ctx.Println("Failed to increase file limit:", err)
 	}
+}
+
+// Check that the user doesn't try to mix envsetup.sh and the build from two different source trees.
+// There are a lot of subtleties to how envsetup.sh works that can affect the build.
+func checkEnvsetupIsFromCurrentTree() {
+	cwd, err := os.Getwd()
+	if err != nil {
+		fmt.Printf("GetWd(): %s\n", err)
+		os.Exit(1)
+	}
+
+	failed := false
+
+	// Check that ANDROID_BUILD_TOP is accurate. This is only set by lunch though, not regular
+	// envsetup, so we have more checks later
+	if top := os.Getenv("ANDROID_BUILD_TOP"); top != "" {
+		if absTop, err := filepath.Abs(top); err == nil {
+			if cwd != absTop {
+				failed = true
+			}
+		}
+	}
+
+	// If build/soong/bin is in the PATH, make sure it's from the current tree
+	if path, ok := os.LookupEnv("PATH"); ok {
+		for _, p := range filepath.SplitList(path) {
+			if strings.HasSuffix(p, "build/soong/bin") && p != filepath.Join(cwd, "build/soong/bin") {
+				failed = true
+				break
+			}
+		}
+	}
+
+	if failed {
+		fmt.Fprintf(os.Stderr, "ERROR: It looks like you've ran envsetup.sh in a different android tree. Please use a fresh terminal for this build.\n")
+		os.Exit(1)
+	}
+}
+
+// When Android workspaces are ABFS based, we default into
+// deterministic build behavior. However, SKIP_ABFS_COERCE
+// can serve as an opt out.
+func maybeCoerceEnvForABFS() {
+	if build.OsEnvironment().IsEnvTrue("SKIP_ABFS_COERCE") {
+		return
+	}
+
+	abfsBox := filepath.Join("prebuilts/build-tools", prebuiltos.PrebuiltOS(), "bin", "abfsbox")
+
+	// If we're not in an abfs mount, early exit.
+	cmd := exec.Command(abfsBox, "hash", ".")
+	if err := cmd.Run(); err != nil {
+		return
+	}
+
+	if build.OsEnvironment().IsEnvTrue("USE_RBE_ON_ABFS") {
+		os.Setenv("SOONG_NINJA", "siso")
+		os.Setenv("USE_RBE", "true")
+	} else {
+		os.Setenv("SOONG_NINJA", "ninjago") // Use ninjago for ABFS
+	}
+	coerceEnv("abfs-builder")
+	// Do not cache dumpvars if ABFS is active.
+	os.Setenv("SOONG_CACHE_DUMPVARS", "false")
+}
+
+// When using Two Phase Caching, we default into
+// deterministic build behavior. However, SKIP_TWO_PHASE_CACHING_COERCE
+// can serve as an opt out.
+func maybeCoerceEnvForTwoPhaseCaching() {
+	if build.OsEnvironment().IsEnvTrue("SKIP_TWO_PHASE_CACHING_COERCE") {
+		return
+	}
+	if !build.OsEnvironment().IsEnvTrue("SOONG_TWO_PHASE_CACHING") {
+		return
+	}
+	coerceEnv("deterministic-builder")
+}
+
+func coerceEnv(name string) {
+	os.Setenv("BUILD_HOSTNAME", name) // Static hostname for cache hit
+	os.Setenv("BUILD_DATETIME", "1")  // Static datetime for cache hit
+	os.Setenv("BUILD_USERNAME", name) // Static username for cache hit
+
+	// Disable SOONG_PARTIAL_COMPILE for determinism.
+	os.Setenv("SOONG_PARTIAL_COMPILE", "false")
+	os.Setenv("SOONG_USE_PARTIAL_COMPILE", "false")
+
+	// Disable Incremental Analysis
+	os.Setenv("SOONG_INCREMENTAL_ANALYSIS", "false")
+
+	//TODO(b/516737232) Use non-default locale if user specifies it
+	defaultLocale := "en_US.UTF-8"
+
+	userLang := ""
+	if lcAll := os.Getenv("LC_ALL"); lcAll != "" {
+		userLang = lcAll
+	} else if lcMessages := os.Getenv("LC_MESSAGES"); lcMessages != "" {
+		userLang = lcMessages
+	} else if lang := os.Getenv("LANG"); lang != "" {
+		userLang = lang
+	}
+
+	if userLang != defaultLocale {
+		fmt.Fprintf(os.Stderr, "Use default locale %s for cache\n", defaultLocale)
+	}
+	os.Setenv("LC_MESSAGES", defaultLocale)
 }

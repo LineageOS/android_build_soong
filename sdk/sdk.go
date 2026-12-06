@@ -304,3 +304,9 @@ func (s *sdk) DepsMutator(mctx android.BottomUpMutatorContext) {
 		}
 	}
 }
+
+// Some sdk(s) have a host and a commonOS variant.
+// Create both variants so that they are not skipped from packaging in build/mainline_modules_sdks.py
+func (_ *sdk) SplitAllVariants() bool {
+	return true
+}

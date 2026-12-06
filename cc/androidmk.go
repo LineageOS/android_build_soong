@@ -23,13 +23,14 @@ import (
 )
 
 var (
-	NativeBridgeSuffix  = ".native_bridge"
-	ProductSuffix       = ".product"
-	VendorSuffix        = ".vendor"
-	RamdiskSuffix       = ".ramdisk"
-	VendorRamdiskSuffix = ".vendor_ramdisk"
-	RecoverySuffix      = ".recovery"
-	sdkSuffix           = ".sdk"
+	NativeBridgeSuffix       = ".native_bridge"
+	ProductSuffix            = ".product"
+	VendorSuffix             = ".vendor"
+	RamdiskSuffix            = ".ramdisk"
+	VendorRamdiskSuffix      = ".vendor_ramdisk"
+	OtaRecoveryRamdiskSuffix = ".ota_recovery_ramdisk"
+	RecoverySuffix           = ".recovery"
+	sdkSuffix                = ".sdk"
 )
 
 type AndroidMkContext interface {
@@ -44,6 +45,7 @@ type AndroidMkContext interface {
 	static() bool
 	InRamdisk() bool
 	InVendorRamdisk() bool
+	InOtaRecoveryRamdisk() bool
 	InRecovery() bool
 	NotInPlatform() bool
 	InVendorOrProduct() bool
@@ -105,6 +107,11 @@ func (c *Module) PrepareAndroidMKProviderInfo(config android.Config) *android.An
 	} else if c.InProduct() {
 		entries.SetBool("LOCAL_IN_PRODUCT", true)
 	}
+
+	if c.InOtaRecoveryRamdisk() {
+		entries.SubName += ".ota_recovery"
+	}
+
 	if c.Properties.SdkAndPlatformVariantVisibleToMake {
 		// Add the unsuffixed name to SOONG_SDK_VARIANT_MODULES so that Make can rewrite
 		// dependencies to the .sdk suffix when building a module that uses the SDK.
@@ -197,8 +204,17 @@ func (library *libraryDecorator) androidMkWriteExportedFlags(entries *android.An
 	if len(exportedFlags) > 0 {
 		entries.AddStrings("LOCAL_EXPORT_CFLAGS", exportedFlags...)
 	}
-	if len(exportedDeps) > 0 {
-		entries.AddStrings("LOCAL_EXPORT_C_INCLUDE_DEPS", exportedDeps.Strings()...)
+
+	// These are ninja phonies, which make doesn't know about, remove them.
+	exportedDepsWithoutPhonies := make(android.Paths, 0, len(exportedDeps))
+	for _, dep := range exportedDeps {
+		if _, isPhony := dep.(android.PhonyPath); !isPhony {
+			exportedDepsWithoutPhonies = append(exportedDepsWithoutPhonies, dep)
+		}
+	}
+
+	if len(exportedDepsWithoutPhonies) > 0 {
+		entries.AddStrings("LOCAL_EXPORT_C_INCLUDE_DEPS", exportedDepsWithoutPhonies.Strings()...)
 	}
 }
 
@@ -252,7 +268,7 @@ func (library *libraryDecorator) prepareAndroidMKProviderInfo(config android.Con
 	// they can be exceptionally used directly when APEXes are not available (e.g. during the
 	// very early stage in the boot process).
 	if len(library.Properties.Stubs.Versions) > 0 && !ctx.Host() && ctx.NotInPlatform() &&
-		!ctx.InRamdisk() && !ctx.InVendorRamdisk() && !ctx.InRecovery() && !ctx.InVendorOrProduct() && !ctx.static() {
+		!ctx.InRamdisk() && !ctx.InVendorRamdisk() && !ctx.InOtaRecoveryRamdisk() && !ctx.InRecovery() && !ctx.InVendorOrProduct() && !ctx.static() {
 		if library.BuildStubs() && library.isLatestStubVersion() {
 			entries.SubName = ""
 		}
@@ -427,43 +443,14 @@ func (c *vndkPrebuiltLibraryDecorator) prepareAndroidMKProviderInfo(config andro
 	entries.SetBool("LOCAL_UNINSTALLABLE_MODULE", true)
 }
 
-func (p *prebuiltLinker) prepareAndroidMKProviderInfo(config android.Config, ctx AndroidMkContext, entries *android.AndroidMkInfo) {
-	if !config.GetBuildFlagBool("RELEASE_SOONG_CHECK_ELF_FILES") {
-		if p.properties.Check_elf_files != nil {
-			entries.SetBool("LOCAL_CHECK_ELF_FILES", *p.properties.Check_elf_files)
-		} else {
-			// soong_cc_rust_prebuilt.mk does not include check_elf_file.mk by default
-			// because cc_library_shared and cc_binary use soong_cc_rust_prebuilt.mk as well.
-			// In order to turn on prebuilt ABI checker, set `LOCAL_CHECK_ELF_FILES` to
-			// true if `p.properties.Check_elf_files` is not specified.
-			entries.SetBool("LOCAL_CHECK_ELF_FILES", true)
-		}
-	}
-}
-
 func (p *prebuiltLibraryLinker) prepareAndroidMKProviderInfo(config android.Config, ctx AndroidMkContext, entries *android.AndroidMkInfo) {
 	ctx.subAndroidMk(config, entries, p.libraryDecorator)
 	if p.shared() {
 		ctx.subAndroidMk(config, entries, &p.prebuiltLinker)
-		androidMkWritePrebuiltOptions(config, p.baseLinker, entries)
 	}
 }
 
 func (p *prebuiltBinaryLinker) prepareAndroidMKProviderInfo(config android.Config, ctx AndroidMkContext, entries *android.AndroidMkInfo) {
 	ctx.subAndroidMk(config, entries, p.binaryDecorator)
 	ctx.subAndroidMk(config, entries, &p.prebuiltLinker)
-	androidMkWritePrebuiltOptions(config, p.baseLinker, entries)
-}
-
-func androidMkWritePrebuiltOptions(config android.Config, linker *baseLinker, entries *android.AndroidMkInfo) {
-	if !config.GetBuildFlagBool("RELEASE_SOONG_CHECK_ELF_FILES") {
-		allow := linker.Properties.Allow_undefined_symbols
-		if allow != nil {
-			entries.SetBool("LOCAL_ALLOW_UNDEFINED_SYMBOLS", *allow)
-		}
-		ignore := linker.Properties.Ignore_max_page_size
-		if ignore != nil {
-			entries.SetBool("LOCAL_IGNORE_MAX_PAGE_SIZE", *ignore)
-		}
-	}
 }

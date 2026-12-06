@@ -79,7 +79,7 @@ func TestMountFlagsSrcDirRWAllowlist(t *testing.T) {
 // utils for setting up test
 func testConfig() Config {
 	// create a minimal testConfig
-	env := Environment([]string{})
+	env := Environment{environ: []string{}}
 	sandboxConfig := SandboxConfig{}
 	return Config{&configImpl{environ: &env,
 		sandboxConfig: &sandboxConfig}}

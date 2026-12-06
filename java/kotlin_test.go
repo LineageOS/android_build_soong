@@ -719,3 +719,39 @@ func TestKotlinAssociates(t *testing.T) {
 		)).RunTestWithBp(t, bp)
 	})
 }
+
+func TestKotlinRepackagedSnapshot(t *testing.T) {
+	t.Parallel()
+	result := android.GroupFixturePreparers(
+		PrepareForTestWithJavaDefaultModules,
+	).RunTestWithBp(t, `
+		java_library {
+			name: "dep",
+			srcs: ["b.kt"],
+			jarjar_rename: ["com.example.Dep"],
+		}
+
+		java_library {
+			name: "foo",
+			srcs: ["a.kt"],
+			static_libs: ["dep"],
+			jarjar_prefix: "repackaged",
+		}
+	`)
+
+	foo := result.ModuleForTests(t, "foo", "android_common")
+	fooInfo, _ := android.OtherModuleProvider(result.OtherModuleProviderAdaptor(), foo.Module(), JavaInfoProvider)
+
+	foundRepackagedSnapshot := false
+	for k, v := range fooInfo.KSnapshotFiles {
+		if strings.Contains(k, "repackaged-jarjar") {
+			foundRepackagedSnapshot = true
+			if !strings.HasSuffix(v.String(), ".snapshot.bin") {
+				t.Errorf("Expected snapshot file for %s, got %s", k, v)
+			}
+		}
+	}
+	if !foundRepackagedSnapshot {
+		t.Errorf("Expected repackaged header jar to be snapshotted in KSnapshotFiles: %v", fooInfo.KSnapshotFiles)
+	}
+}

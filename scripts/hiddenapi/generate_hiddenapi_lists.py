@@ -16,7 +16,6 @@
 """Generate API lists for non-SDK API enforcement."""
 import argparse
 from collections import defaultdict, namedtuple
-import re
 import sys
 
 # Names of flags recognized by the `hiddenapi` tool.
@@ -70,28 +69,23 @@ FLAG_PACKAGES = 'packages'
 # tag that should be added to the matching APIs.
 FLAG_TAG = 'tag'
 
-# Regex patterns of fields/methods used in serialization. These are
-# considered public API despite being hidden.
-SERIALIZATION_PATTERNS = [
-    r'readObject\(Ljava/io/ObjectInputStream;\)V',
-    r'readObjectNoData\(\)V',
-    r'readResolve\(\)Ljava/lang/Object;',
-    r'serialVersionUID:J',
-    r'serialPersistentFields:\[Ljava/io/ObjectStreamField;',
-    r'writeObject\(Ljava/io/ObjectOutputStream;\)V',
-    r'writeReplace\(\)Ljava/lang/Object;',
-]
-
-# Single regex used to match serialization API. It combines all the
-# SERIALIZATION_PATTERNS into a single regular expression.
-SERIALIZATION_REGEX = re.compile(r'.*->(' + '|'.join(SERIALIZATION_PATTERNS) +
-                                 r')$')
+# Member signatures used in serialization. These are considered public API
+# despite being hidden.
+SERIALIZATION_SUFFIXES = (
+    '->readObject(Ljava/io/ObjectInputStream;)V',
+    '->readObjectNoData()V',
+    '->readResolve()Ljava/lang/Object;',
+    '->serialVersionUID:J',
+    '->serialPersistentFields:[Ljava/io/ObjectStreamField;',
+    '->writeObject(Ljava/io/ObjectOutputStream;)V',
+    '->writeReplace()Ljava/lang/Object;',
+)
 
 # Predicates to be used with filter_apis.
 HAS_NO_API_LIST_ASSIGNED = \
-    lambda api,flags: not FLAGS_API_LIST_SET.intersection(flags)
+    lambda api, flags: FLAGS_API_LIST_SET.isdisjoint(flags)
 
-IS_SERIALIZATION = lambda api, flags: SERIALIZATION_REGEX.match(api)
+IS_SERIALIZATION = lambda api, flags: api.endswith(SERIALIZATION_SUFFIXES)
 
 
 class StoreOrderedOptions(argparse.Action):
@@ -170,10 +164,7 @@ def read_lines(filename):
         Lines of the file as a list of string.
     """
     with open(filename, 'r') as f:
-        lines = f.readlines()
-    lines = [line for line in lines if not line.startswith('#')]
-    lines = [line.strip() for line in lines]
-    return set(lines)
+        return {line.strip() for line in f if not line.startswith('#')}
 
 
 def write_lines(filename, lines):
@@ -183,29 +174,9 @@ def write_lines(filename, lines):
         filename (string): Path to the file to be writing into.
         lines (list): List of strings to write into the file.
     """
-    lines = [line + '\n' for line in lines]
     with open(filename, 'w') as f:
-        f.writelines(lines)
-
-
-def extract_package(signature):
-    """Extracts the package from a signature.
-
-    Args:
-        signature (string): JNI signature of a method or field.
-
-    Returns:
-        The package name of the class containing the field/method.
-    """
-    full_class_name = signature.split(';->')[0]
-    # Example: Landroid/hardware/radio/V1_2/IRadio$Proxy
-    if full_class_name[0] != 'L':
-        raise ValueError("Expected to start with 'L': %s"
-                         % full_class_name)
-    full_class_name = full_class_name[1:]
-    # If full_class_name doesn't contain '/', then package_name will be ''.
-    package_name = full_class_name.rpartition('/')[0]
-    return package_name.replace('/', '.')
+        f.write('\n'.join(lines))
+        f.write('\n')
 
 
 class FlagsDict:
@@ -248,7 +219,7 @@ class FlagsDict:
         Returns:
             A set of APIs which match the predicate.
         """
-        return {x for x in self._dict_keyset if filter_fn(x, self._dict[x])}
+        return {x for x, flags in self._dict.items() if filter_fn(x, flags)}
 
     def get_valid_subset_of_unassigned_apis(self, api_subset):
         """Sanitizes a key set input to only include keys which exist in the
@@ -262,8 +233,12 @@ class FlagsDict:
             Sanitized key set.
         """
         assert isinstance(api_subset, set)
-        return api_subset.intersection(
-            self.filter_apis(HAS_NO_API_LIST_ASSIGNED))
+        dict_keyset = self._dict_keyset
+        target_dict = self._dict
+        return {
+            x for x in api_subset
+            if x in dict_keyset and not FLAGS_API_LIST_SET.intersection(target_dict[x])
+        }
 
     def generate_csv(self):
         """Constructs CSV entries from a dictionary.
@@ -274,11 +249,12 @@ class FlagsDict:
             List of lines comprising a CSV file. See "parse_and_merge_csv" for
             format description.
         """
-        lines = []
-        for api in self._dict:
-            flags = sorted(self._dict[api])
-            lines.append(','.join([api] + flags))
-        return sorted(lines)
+        lines = [
+            api + ',' + ','.join(sorted(flags)) if flags else api
+            for api, flags in self._dict.items()
+        ]
+        lines.sort()
+        return lines
 
     def parse_and_merge_csv(self, csv_lines, source='<unknown>'):
         """Parses CSV entries and merges them into a given dictionary.
@@ -292,24 +268,27 @@ class FlagsDict:
               messages.
         Throws: AssertionError if parsed flags are invalid.
         """
-        # Split CSV lines into arrays of values.
-        csv_values = [line.split(',') for line in csv_lines]
-
-        # Update the full set of API signatures.
-        self._dict_keyset.update([csv[0] for csv in csv_values])
-
-        # Check that all flags are known.
+        dict_keyset = self._dict_keyset
+        target_dict = self._dict
         csv_flags = set()
-        for csv in csv_values:
-            csv_flags.update(csv[1:])
-        self._check_flags_set(csv_flags, source)
 
-        # Iterate over all CSV lines, find entry in dict and append flags to it.
-        for csv in csv_values:
+        for line in csv_lines:
+            if not line:
+                continue
+            csv = line.split(',')
+            api = csv[0]
+            dict_keyset.add(api)
             flags = csv[1:]
-            if (FLAG_PUBLIC_API in flags) or (FLAG_SYSTEM_API in flags):
-                flags.append(FLAG_SDK)
-            self._dict[csv[0]].update(flags)
+            if flags:
+                csv_flags.update(flags)
+                entry_flags = target_dict[api]
+                entry_flags.update(flags)
+                if (FLAG_PUBLIC_API in entry_flags) or (FLAG_SYSTEM_API in entry_flags):
+                    entry_flags.add(FLAG_SDK)
+            else:
+                _ = target_dict[api]
+
+        self._check_flags_set(csv_flags, source)
 
     def assign_flag(self, flag, apis, source='<unknown>', tag=None):
         """Assigns a flag to given subset of entries.
@@ -325,14 +304,19 @@ class FlagsDict:
         self._check_entries_set(apis, source)
 
         # Check that the flag is known.
-        self._check_flags_set(set([flag]), source)
+        self._check_flags_set({flag}, source)
 
         # Iterate over the API subset, find each entry in dict and assign the
         # flag to it.
-        for api in apis:
-            self._dict[api].add(flag)
-            if tag:
-                self._dict[api].add(tag)
+        target_dict = self._dict
+        if tag:
+            for api in apis:
+                entry = target_dict[api]
+                entry.add(flag)
+                entry.add(tag)
+        else:
+            for api in apis:
+                target_dict[api].add(flag)
 
 
 FlagFile = namedtuple('FlagFile',
@@ -412,10 +396,16 @@ def main(argv): #pylint: disable=unused-argument
     # flag.
     for info in flagfiles:
         if info.packages:
-            packages_needing_list = set(read_lines(info.file))
-            should_add_signature_to_list = lambda sig, lists: extract_package(
-                sig) in packages_needing_list and not lists #pylint: disable=cell-var-from-loop
-            valid_entries = flags.filter_apis(should_add_signature_to_list)
+            packages_needing_list = {p.replace('.', '/') for p in read_lines(info.file)}
+            valid_entries = set()
+            for sig in flags._dict_keyset:
+                if not flags._dict[sig]:
+                    idx = sig.find(';->')
+                    class_part = sig[1:idx if idx != -1 else len(sig)]
+                    slash_idx = class_part.rfind('/')
+                    pkg = class_part[:slash_idx] if slash_idx != -1 else ''
+                    if pkg in packages_needing_list:
+                        valid_entries.add(sig)
             flags.assign_flag(info.flag, valid_entries, info.file, info.tag)
 
     # Mark all remaining entries as blocked.

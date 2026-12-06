@@ -19,6 +19,7 @@ import (
 	"text/scanner"
 
 	"github.com/google/blueprint"
+	"github.com/google/blueprint/pathtools"
 )
 
 // ModuleErrorContext provides only methods to report errors about the current module.
@@ -88,15 +89,17 @@ type EarlyModuleContext interface {
 	// Deprecated: use Config()
 	AConfig() Config
 
-	// GlobWithDeps returns a list of files that match the specified pattern but do not match any
-	// of the patterns in excludes.  It also adds efficient dependencies to rerun the primary
+	// Glob returns a list of files that match the specified pattern, subject to the other
+	// conditions in GlobArgs. It also adds efficient dependencies to rerun the primary
 	// builder whenever a file matching the pattern as added or removed, without rerunning if a
 	// file that does not match the pattern is added to a searched directory.
-	GlobWithDeps(pattern string, excludes []string) ([]string, error)
+	Glob(args pathtools.GlobArgs) ([]string, error)
 
-	Glob(globPattern string, excludes []string) Paths
-	GlobFiles(globPattern string, excludes []string) Paths
-	GlobFilesOutsideModuleDir(globPattern string, excludes []string) Paths
+	// GlobPaths is the same as Glob() but returns Paths instead of []string, and reports errors to the context.
+	GlobPaths(args pathtools.GlobArgs) Paths
+	GlobFiles(args pathtools.GlobArgs) Paths
+	GlobFilesOutsideModuleDir(args pathtools.GlobArgs) Paths
+
 	IsSymlink(path Path) bool
 	Readlink(path Path) string
 
@@ -122,16 +125,16 @@ type earlyModuleContext struct {
 	config Config
 }
 
-func (e *earlyModuleContext) Glob(globPattern string, excludes []string) Paths {
-	return Glob(e, globPattern, excludes)
+func (e *earlyModuleContext) GlobPaths(args pathtools.GlobArgs) Paths {
+	return Glob(e, args)
 }
 
-func (e *earlyModuleContext) GlobFiles(globPattern string, excludes []string) Paths {
-	return GlobFiles(e, globPattern, excludes)
+func (e *earlyModuleContext) GlobFiles(args pathtools.GlobArgs) Paths {
+	return GlobFiles(e, args)
 }
 
-func (e *earlyModuleContext) GlobFilesOutsideModuleDir(globPattern string, excludes []string) Paths {
-	return GlobFilesOutsideModuleDir(e, globPattern, excludes)
+func (e *earlyModuleContext) GlobFilesOutsideModuleDir(args pathtools.GlobArgs) Paths {
+	return GlobFilesOutsideModuleDir(e, args)
 }
 
 func (e *earlyModuleContext) IsSymlink(path Path) bool {

@@ -40,7 +40,7 @@ type PathContext interface {
 
 type PathGlobContext interface {
 	PathContext
-	GlobWithDeps(globPattern string, excludes []string) ([]string, error)
+	Glob(args pathtools.GlobArgs) ([]string, error)
 }
 
 var _ PathContext = SingletonContext(nil)
@@ -66,10 +66,9 @@ type EarlyModulePathContext interface {
 
 var _ EarlyModulePathContext = ModuleContext(nil)
 
-// Glob globs files and directories matching globPattern relative to ModuleDir(),
-// paths in the excludes parameter will be omitted.
-func Glob(ctx EarlyModulePathContext, globPattern string, excludes []string) Paths {
-	ret, err := ctx.GlobWithDeps(globPattern, excludes)
+// Glob globs files and directories matching globPattern relative to ModuleDir().
+func Glob(ctx EarlyModulePathContext, args pathtools.GlobArgs) Paths {
+	ret, err := ctx.Glob(args)
 	if err != nil {
 		ctx.ModuleErrorf("glob: %s", err.Error())
 	}
@@ -77,9 +76,8 @@ func Glob(ctx EarlyModulePathContext, globPattern string, excludes []string) Pat
 }
 
 // GlobFiles globs *only* files (not directories) matching globPattern relative to ModuleDir().
-// Paths in the excludes parameter will be omitted.
-func GlobFiles(ctx EarlyModulePathContext, globPattern string, excludes []string) Paths {
-	ret, err := ctx.GlobWithDeps(globPattern, excludes)
+func GlobFiles(ctx EarlyModulePathContext, args pathtools.GlobArgs) Paths {
+	ret, err := ctx.Glob(args)
 	if err != nil {
 		ctx.ModuleErrorf("glob: %s", err.Error())
 	}
@@ -92,8 +90,8 @@ func GlobFiles(ctx EarlyModulePathContext, globPattern string, excludes []string
 // Unlike GlobFiles(), this function allows globbing files from anywhere in the source tree,
 // not just in the current module's directory. Prefer GlobFiles() over this, it was added to handle
 // legacy include_dirs use cases, which should be switched to local_include_dirs.
-func GlobFilesOutsideModuleDir(ctx PathGlobContext, globPattern string, excludes []string) Paths {
-	globResults, err := ctx.GlobWithDeps(globPattern, excludes)
+func GlobFilesOutsideModuleDir(ctx PathGlobContext, args pathtools.GlobArgs) Paths {
+	globResults, err := ctx.Glob(args)
 	if err != nil {
 		switch c := ctx.(type) {
 		case EarlyModulePathContext:
@@ -156,13 +154,17 @@ type ModuleInstallPathContext interface {
 	InstallInDebugRamdisk() bool
 	InstallInTestHarnessRamdisk() bool
 	InstallInRecovery() bool
+	InstallInOtaRecoveryRamdisk() bool
+	InstallInOtaRecoveryDlkm() bool
 	InstallInRoot() bool
 	InstallInOdm() bool
 	InstallInProduct() bool
 	InstallInVendor() bool
+	InstallInSystemOther() bool
 	InstallInSystemDlkm() bool
 	InstallInVendorDlkm() bool
 	InstallInOdmDlkm() bool
+	InstallInAndroidEsp() bool
 	InstallForceOS() (*OsType, *ArchType)
 }
 
@@ -212,6 +214,18 @@ func (ctx *baseModuleContextToModuleInstallPathContext) InstallInRecovery() bool
 	return ctx.Module().InstallInRecovery()
 }
 
+func (ctx *baseModuleContextToModuleInstallPathContext) InstallInOtaRecoveryRamdisk() bool {
+	return ctx.Module().InstallInOtaRecoveryRamdisk()
+}
+
+func (ctx *baseModuleContextToModuleInstallPathContext) InstallInOtaRecoveryDlkm() bool {
+	return ctx.Module().InstallInOtaRecoveryDlkm()
+}
+
+func (ctx *baseModuleContextToModuleInstallPathContext) InstallInAndroidEsp() bool {
+	return ctx.Module().InstallInAndroidEsp()
+}
+
 func (ctx *baseModuleContextToModuleInstallPathContext) InstallInRoot() bool {
 	return ctx.Module().InstallInRoot()
 }
@@ -226,6 +240,10 @@ func (ctx *baseModuleContextToModuleInstallPathContext) InstallInProduct() bool 
 
 func (ctx *baseModuleContextToModuleInstallPathContext) InstallInVendor() bool {
 	return ctx.Module().InstallInVendor()
+}
+
+func (ctx *baseModuleContextToModuleInstallPathContext) InstallInSystemOther() bool {
+	return ctx.Module().InstallInSystemOther()
 }
 
 func (ctx *baseModuleContextToModuleInstallPathContext) InstallInSystemDlkm() bool {
@@ -546,6 +564,25 @@ func ExistentPathsForSources(ctx PathGlobContext, paths []string) Paths {
 	return ret
 }
 
+// PathsForSourceListFile reads a file containing a newline-delimited list of source file paths,
+// adds a ninja file dependency on the list file, and returns the list of existent source paths.
+func PathsForSourceListFile(ctx PathGlobContext, fileListFile Path) Paths {
+	ctx.AddNinjaFileDeps(fileListFile.String())
+	var lines []string
+	if data, err := os.ReadFile(absolutePath(fileListFile.String())); err == nil {
+		for _, line := range strings.Split(string(data), "\n") {
+			line = strings.TrimSpace(line)
+			if line != "" {
+				lines = append(lines, line)
+			}
+		}
+	} else if !os.IsNotExist(err) || !ctx.Config().TestAllowNonExistentPaths {
+		ReportPathErrorf(ctx, "failed to read file list %s: %v", fileListFile.String(), err)
+		return nil
+	}
+	return ExistentPathsForSources(ctx, lines)
+}
+
 // PathsForModuleSrc returns a Paths{} containing the resolved references in paths:
 //   - filepath, relative to local module directory, resolves as a filepath relative to the local
 //     source directory
@@ -625,10 +662,16 @@ func (d *directoryPath) base() basePath {
 	return d.basePath
 }
 
+func (d *directoryPath) RelativeToTop() DirectoryPath {
+	ensureTestOnly()
+	return d
+}
+
 // DirectoryPath represents a source path for directories. Incompatible with Path by design.
 type DirectoryPath interface {
 	String() string
 	base() basePath
+	RelativeToTop() DirectoryPath
 }
 
 var _ DirectoryPath = (*directoryPath)(nil)
@@ -640,6 +683,99 @@ func (paths DirectoryPaths) Strings() []string {
 	ret := make([]string, 0, len(paths))
 	for _, path := range paths {
 		ret = append(ret, path.String())
+	}
+	return ret
+}
+
+// RelativeToTop creates a new DirectoryPaths containing the result of calling DirectoryPath.RelativeToTop on each
+// element.
+func (paths DirectoryPaths) RelativeToTop() DirectoryPaths {
+	ret := make(DirectoryPaths, len(paths))
+	for i, path := range paths {
+		ret[i] = path.RelativeToTop()
+	}
+	return ret
+}
+
+// WritableDirectoryPath represents a directory output path. Incompatible with WritablePath by design.
+type WritableDirectoryPath interface {
+	DirectoryPath
+	writableDirectoryPath()
+	Join(ctx PathContext, paths ...string) WritableDirectoryPath
+	// JoinFile returns a WritablePath representing a file under this directory.
+	JoinFile(ctx PathContext, paths ...string) WritablePath
+}
+
+// @auto-generate: gob
+type writableDirectoryPath struct {
+	basePath
+
+	// The base out directory for this path, either Config.SoongOutDir() or Config.OutDir()
+	outDir string
+
+	fullPath string
+}
+
+func (d *writableDirectoryPath) String() string {
+	return d.fullPath
+}
+
+func (d *writableDirectoryPath) base() basePath {
+	return d.basePath
+}
+
+func (d *writableDirectoryPath) writableDirectoryPath() {}
+
+func (d *writableDirectoryPath) RelativeToTop() DirectoryPath {
+	ensureTestOnly()
+	d.fullPath = StringPathRelativeToTop(d.outDir, d.fullPath)
+	return d
+}
+
+func (d *writableDirectoryPath) Join(ctx PathContext, paths ...string) WritableDirectoryPath {
+	p, err := validatePath(paths...)
+	if err != nil {
+		reportPathError(ctx, err)
+	}
+	return &writableDirectoryPath{
+		basePath: d.basePath.withRel(p),
+		outDir:   d.outDir,
+		fullPath: filepath.Join(d.fullPath, p),
+	}
+}
+
+// JoinFile returns a WritablePath representing a file under this directory.
+func (d *writableDirectoryPath) JoinFile(ctx PathContext, paths ...string) WritablePath {
+	p, err := validatePath(paths...)
+	if err != nil {
+		reportPathError(ctx, err)
+	}
+	return OutputPath{
+		basePath: d.basePath.withRel(p),
+		outDir:   d.outDir,
+		fullPath: filepath.Join(d.fullPath, p),
+	}
+}
+
+var _ WritableDirectoryPath = (*writableDirectoryPath)(nil)
+
+// @auto-generate: gob
+type WritableDirectoryPaths []WritableDirectoryPath
+
+func (paths WritableDirectoryPaths) Strings() []string {
+	ret := make([]string, 0, len(paths))
+	for _, path := range paths {
+		ret = append(ret, path.String())
+	}
+	return ret
+}
+
+// RelativeToTop creates a new WritableDirectoryPaths containing the result of calling WritableDirectoryPath.RelativeToTop on each
+// element.
+func (paths WritableDirectoryPaths) RelativeToTop() WritableDirectoryPaths {
+	ret := make(WritableDirectoryPaths, len(paths))
+	for i, path := range paths {
+		ret[i] = path.RelativeToTop().(WritableDirectoryPath)
 	}
 	return ret
 }
@@ -885,7 +1021,7 @@ func expandOneSrcPath(input sourcePathInput) (Paths, error) {
 	} else {
 		p := pathForModuleSrc(input.context, input.path)
 		if pathtools.IsGlob(input.path) {
-			paths := GlobFiles(input.context, p.String(), input.expandedExcludes)
+			paths := GlobFiles(input.context, pathtools.GlobArgs{Pattern: p.String(), Excludes: input.expandedExcludes})
 			return PathsWithModuleSrcSubDir(input.context, paths, ""), nil
 		} else {
 			if exists, _, err := input.context.Config().fs.Exists(p.String()); err != nil {
@@ -951,7 +1087,7 @@ func PathsWithOptionalDefaultForModuleSrc(ctx ModuleMissingDepsPathContext, inpu
 	// Use Glob so that if the default doesn't exist, a dependency is added so that when it
 	// is created, we're run again.
 	path := filepath.Join(ctx.ModuleDir(), def)
-	return Glob(ctx, path, nil)
+	return Glob(ctx, pathtools.GlobArgs{Pattern: path})
 }
 
 // Strings returns the Paths in string form
@@ -1052,6 +1188,22 @@ func firstUniqueInstallPathsMap(list InstallPaths) InstallPaths {
 			continue
 		}
 		seen[list[i]] = true
+		list[k] = list[i]
+		k++
+	}
+	return list[:k]
+}
+
+// FirstUniqueDirectoryPaths returns all unique elements of a DirectoryPaths, keeping the first copy of each.
+func FirstUniqueDirectoryPaths(list DirectoryPaths) DirectoryPaths {
+	k := 0
+	seen := make(map[string]bool)
+	for i := 0; i < len(list); i++ {
+		str := list[i].String()
+		if seen[str] {
+			continue
+		}
+		seen[str] = true
 		list[k] = list[i]
 		k++
 	}
@@ -1346,7 +1498,7 @@ func existsWithDependencies(ctx PathGlobContext, path SourcePath) (exists bool, 
 
 	// Use glob to produce proper dependencies, even though we only want
 	// a single file.
-	files, err = ctx.GlobWithDeps(path.String(), nil)
+	files, err = ctx.Glob(pathtools.GlobArgs{Pattern: path.String()})
 
 	if err != nil {
 		return false, fmt.Errorf("glob: %s", err.Error())
@@ -1419,21 +1571,6 @@ func PathForArbitraryOutput(ctx PathContext, pathComponents ...string) WritableP
 	fullPath := filepath.Join(ctx.Config().OutDir(), path)
 	path = fullPath[len(fullPath)-len(path):]
 	return OutputPath{basePath{path, ""}, ctx.Config().OutDir(), fullPath}
-}
-
-// MaybeExistentPathForSource joins the provided path components and validates that the result
-// neither escapes the source dir nor is in the out dir.
-// It does not validate whether the path exists.
-func MaybeExistentPathForSource(ctx PathContext, pathComponents ...string) SourcePath {
-	path, err := pathForSource(ctx, pathComponents...)
-	if err != nil {
-		reportPathError(ctx, err)
-	}
-
-	if pathtools.IsGlob(path.String()) {
-		ReportPathErrorf(ctx, "path may not contain a glob: %s", path.String())
-	}
-	return path
 }
 
 // ExistentPathForSource returns an OptionalPath with the SourcePath, rooted from SrcDir, *not*
@@ -1798,6 +1935,17 @@ func PathForModuleOut(ctx ModuleOutPathContext, paths ...string) ModuleOutPath {
 	}
 }
 
+// PathForModuleOutDir returns a WritableDirectoryPath representing a directory under the
+// module's output directory.
+func PathForModuleOutDir(ctx ModuleOutPathContext, paths ...string) WritableDirectoryPath {
+	p := PathForModuleOut(ctx, paths...)
+	return &writableDirectoryPath{
+		basePath: p.OutputPath.basePath,
+		outDir:   p.OutputPath.outDir,
+		fullPath: p.OutputPath.fullPath,
+	}
+}
+
 // ModuleGenPath is a Path representing the 'gen' directory in a module's output
 // directory. Mainly used for generated sources.
 // @auto-generate: gob
@@ -2023,6 +2171,17 @@ func PathForModuleInPartitionInstall(ctx ModuleInstallPathContext, partition str
 	return pathForInstall(ctx, os, arch, partition, pathComponents...)
 }
 
+// PathForModuleInPartitionInstallDir returns a WritableDirectoryPath representing a directory
+// under the partition's install directory.
+func PathForModuleInPartitionInstallDir(ctx ModuleInstallPathContext, partition string, pathComponents ...string) WritableDirectoryPath {
+	p := PathForModuleInPartitionInstall(ctx, partition, pathComponents...)
+	return &writableDirectoryPath{
+		basePath: p.basePath,
+		outDir:   p.soongOutDir,
+		fullPath: p.fullPath,
+	}
+}
+
 // PathForHostInstall returns an InstallPath representing the install path for a host file.
 // Equivalent to $(HOST_OUT) from make.
 func PathForHostInstall(ctx PathContext, pathComponents ...string) InstallPath {
@@ -2086,16 +2245,22 @@ func pathForInstall(ctx PathContext, os OsType, arch ArchType, partition string,
 			osName = "linux"
 		}
 
-		// SOONG_HOST_OUT is set to out/host/$(HOST_OS)-$(HOST_PREBUILT_ARCH)
-		// and HOST_PREBUILT_ARCH is forcibly set to x86 even on x86_64 hosts. We don't seem
-		// to have a plan to fix it (see the comment in build/make/core/envsetup.mk).
-		// Let's keep using x86 for the existing cases until we have a need to support
-		// other architectures.
-		archName := arch.String()
-		if os.Class == Host && (arch == X86_64 || arch == Common) {
-			archName = "x86"
+		if os.Class == Host {
+			// Host java libraries (built with the common arch) go in the primary architecture
+			// directory.
+			if arch == Common {
+				arch = ctx.Config().BuildArch
+			}
+			// SOONG_HOST_OUT is set to out/host/$(HOST_OS)-$(HOST_PREBUILT_ARCH)
+			// and HOST_PREBUILT_ARCH is forcibly set to x86 even on x86_64 hosts. We don't seem
+			// to have a plan to fix it (see the comment in build/make/core/envsetup.mk).
+			// Let's keep using x86 for the existing cases until we have a need to support
+			// other architectures.
+			if arch == X86_64 {
+				arch = X86
+			}
 		}
-		partitionPaths = []string{"host", osName + "-" + archName, partition}
+		partitionPaths = []string{"host", osName + "-" + arch.String(), partition}
 	}
 
 	partitionPath, err := validatePath(partitionPaths...)
@@ -2164,6 +2329,17 @@ func modulePartition(ctx ModuleInstallPathContext, device bool) string {
 				// the layout of recovery partion is the same as that of system partition
 				partition = "recovery/root/system"
 			}
+		} else if ctx.InstallInOtaRecoveryDlkm() {
+			partition = ctx.DeviceConfig().OtaRecoveryDlkmPath()
+		} else if ctx.InstallInOtaRecoveryRamdisk() {
+			partition = ctx.DeviceConfig().OtaRecoveryRamdiskPath()
+			if !ctx.InstallInRoot() {
+				if ctx.SocSpecific() || ctx.InstallInVendor() {
+					partition += "/vendor"
+				} else {
+					partition += "/system"
+				}
+			}
 		} else if ctx.SocSpecific() || ctx.InstallInVendor() {
 			partition = ctx.DeviceConfig().VendorPath()
 		} else if ctx.DeviceSpecific() || ctx.InstallInOdm() {
@@ -2184,6 +2360,10 @@ func modulePartition(ctx ModuleInstallPathContext, device bool) string {
 			partition = "vendor_kernel_ramdisk"
 		} else if ctx.InstallInTestHarnessRamdisk() {
 			partition = "test_harness_ramdisk"
+		} else if ctx.InstallInSystemOther() {
+			partition = "system_other"
+		} else if ctx.InstallInAndroidEsp() {
+			partition = "android_esp"
 		} else {
 			partition = "system"
 		}
@@ -2381,22 +2561,25 @@ func PathContextForTesting(config Config) PathContext {
 type testModuleInstallPathContext struct {
 	baseModuleContext
 
-	inData          bool
-	inTestcases     bool
-	inSanitizerDir  bool
-	inRamdisk       bool
-	inVendorRamdisk bool
-	inDebugRamdisk  bool
-	inRecovery      bool
-	inRoot          bool
-	inOdm           bool
-	inProduct       bool
-	inVendor        bool
-	inSystemDlkm    bool
-	inVendorDlkm    bool
-	inOdmDlkm       bool
-	forceOS         *OsType
-	forceArch       *ArchType
+	inData               bool
+	inTestcases          bool
+	inSanitizerDir       bool
+	inRamdisk            bool
+	inVendorRamdisk      bool
+	inDebugRamdisk       bool
+	inRecovery           bool
+	inOtaRecoveryRamdisk bool
+	inOtaRecoveryDlkm    bool
+	inRoot               bool
+	inOdm                bool
+	inProduct            bool
+	inVendor             bool
+	inSystemOther        bool
+	inSystemDlkm         bool
+	inVendorDlkm         bool
+	inOdmDlkm            bool
+	forceOS              *OsType
+	forceArch            *ArchType
 }
 
 func (m testModuleInstallPathContext) Config() Config {
@@ -2445,6 +2628,18 @@ func (m testModuleInstallPathContext) InstallInRecovery() bool {
 	return m.inRecovery
 }
 
+func (m testModuleInstallPathContext) InstallInOtaRecoveryRamdisk() bool {
+	return m.inOtaRecoveryRamdisk
+}
+
+func (m testModuleInstallPathContext) InstallInOtaRecoveryDlkm() bool {
+	return m.inOtaRecoveryDlkm
+}
+
+func (m testModuleInstallPathContext) InstallInAndroidEsp() bool {
+	return false
+}
+
 func (m testModuleInstallPathContext) InstallInRoot() bool {
 	return m.inRoot
 }
@@ -2467,6 +2662,10 @@ func (m testModuleInstallPathContext) InstallInSystemDlkm() bool {
 
 func (m testModuleInstallPathContext) InstallInVendorDlkm() bool {
 	return m.inVendorDlkm
+}
+
+func (m testModuleInstallPathContext) InstallInSystemOther() bool {
+	return m.inSystemOther
 }
 
 func (m testModuleInstallPathContext) InstallInOdmDlkm() bool {
@@ -2650,4 +2849,55 @@ func ToRelativeSourcePath(ctx PathContext, path string) string {
 		ret = relPath
 	}
 	return ret
+}
+
+// We should not use symlinks in the source tree, for a number of reasons:
+//   - It makes it much harder to check the action for invalidation, if there's a
+//     chain of symlinks, you need to check every symlink in the chain. None of our
+//     ninja implementations handle this correctly ATM.
+//   - You can use symlinks to reference any file in the tree, bypassing visibility
+//     rules. This in theory could be prevented by denying symlinks with to files
+//     outside the symlink's directory in ninja, but again, no ninja implementation
+//     does that.
+//
+// This function is for the pre-existing cases of symlinks. It will resolve the
+// symlink to its real path, which is needed for action sandboxing, as our action
+// sandboxing currently would just put dangling symlinks in the sandbox.
+func ResolveSymlink(ctx ModuleMissingDepsPathContext, path Path) Path {
+	cur := absolutePath(path.String())
+
+	fs := ctx.Config().fs
+
+	isLink := func(path string) bool {
+		ret, err := fs.IsSymlink(path)
+		if err != nil {
+			ret = false
+		}
+		return ret
+	}
+
+	remainingLinks := 20
+	for isLink(cur) {
+		if remainingLinks == 0 {
+			ctx.ModuleErrorf("Symlink chain too long / circular symlinks in %s", path)
+			return path
+		}
+		remainingLinks--
+		target, err := fs.Readlink(cur)
+		if err != nil {
+			ctx.ModuleErrorf("Failed to read symlink %s: %s", path, err)
+			return path
+		}
+		if filepath.IsAbs(target) {
+			ctx.ModuleErrorf("Symlinks targeting absolute paths are not allowed %s -> %s", cur, target)
+			return path
+		}
+		cur = filepath.Join(filepath.Dir(cur), target)
+	}
+	relResolved, err := filepath.Rel(absSrcDir, cur)
+	if err != nil {
+		ctx.ModuleErrorf("Failed to make symlink %s relative to root of source tree: %s", path, err)
+		return path
+	}
+	return PathForSource(ctx, relResolved)
 }

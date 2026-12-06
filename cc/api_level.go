@@ -22,14 +22,12 @@ import (
 
 // MinApiLevelForArch returns the ApiLevel for the Android version that
 // first supported the architecture.
-func MinApiForArch(ctx android.EarlyModuleContext,
+func MinApiForArch(ctx VersionedInterfaceContext,
 	arch android.ArchType) android.ApiLevel {
 
 	switch arch {
-	case android.Arm, android.X86:
+	case android.Arm, android.Arm64, android.X86, android.X86_64:
 		return ctx.Config().MinSupportedSdkVersion()
-	case android.Arm64, android.X86_64:
-		return android.FirstLp64Version
 	case android.Riscv64:
 		return android.FutureApiLevel
 	default:
@@ -39,7 +37,7 @@ func MinApiForArch(ctx android.EarlyModuleContext,
 
 // Native API levels cannot be less than the MinApiLevelForArch. This function
 // sets the lower bound of the API level with the MinApiLevelForArch.
-func nativeClampedApiLevel(ctx android.BaseModuleContext,
+func NativeClampedApiLevel(ctx VersionedInterfaceContext,
 	apiLevel android.ApiLevel) android.ApiLevel {
 
 	min := MinApiForArch(ctx, ctx.Arch().ArchType)
@@ -51,7 +49,7 @@ func nativeClampedApiLevel(ctx android.BaseModuleContext,
 	return apiLevel
 }
 
-func NativeApiLevelFromUser(ctx android.BaseModuleContext,
+func NativeApiLevelFromUser(ctx VersionedInterfaceContext,
 	raw string) (android.ApiLevel, error) {
 
 	if raw == "minimum" {
@@ -63,7 +61,7 @@ func NativeApiLevelFromUser(ctx android.BaseModuleContext,
 		return android.NoneApiLevel, err
 	}
 
-	return nativeClampedApiLevel(ctx, value), nil
+	return NativeClampedApiLevel(ctx, value), nil
 }
 
 func nativeApiLevelOrPanic(ctx android.BaseModuleContext,

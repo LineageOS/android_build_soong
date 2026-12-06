@@ -51,7 +51,7 @@ func init() {
 
 type toolchainArm struct {
 	toolchain32Bit
-	toolchainRustFlags string
+	toolchainRustFlags []string
 	cc_toolchain       cc_config.Toolchain
 }
 
@@ -62,13 +62,15 @@ func (t *toolchainArm) RustTriple() string {
 func (t *toolchainArm) ToolchainLinkFlags(ctx ToolchainFlagsContext) cc_config.FlagsWithDeps {
 	// Prepend the lld flags from cc_config so we stay in sync with cc
 	globalFlags := cc_config.FlagsWithDeps{
-		Flags: "${config.DeviceGlobalLinkFlags}",
+		Flags: []string{"${config.DeviceGlobalLinkFlags}"},
 	}
 	armToolchainFlags := cc_config.FlagsWithDeps{
-		Flags: "${config.ArmToolchainLinkFlags}",
+		Flags: []string{"${config.ArmToolchainLinkFlags}"},
 	}
 	ccFlags := t.cc_toolchain.Ldflags(ctx)
-	ccFlags.Flags = strings.ReplaceAll(ccFlags.Flags, "${config.", "${cc_config.")
+	for i, flag := range ccFlags.Flags {
+		ccFlags.Flags[i] = strings.ReplaceAll(flag, "${config.", "${cc_config.")
+	}
 	return globalFlags.Append(ccFlags).Append(armToolchainFlags)
 }
 
@@ -104,7 +106,7 @@ func ArmToolchainFactory(arch android.Arch) Toolchain {
 
 	cc_toolchain := cc_config.FindToolchain(android.Android, arch, false)
 	return &toolchainArm{
-		toolchainRustFlags: strings.Join(toolchainRustFlags, " "),
+		toolchainRustFlags: toolchainRustFlags,
 		cc_toolchain:       cc_toolchain,
 	}
 }

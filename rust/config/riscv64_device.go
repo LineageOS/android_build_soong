@@ -51,7 +51,7 @@ func init() {
 
 type toolchainRiscv64 struct {
 	toolchain64Bit
-	toolchainRustFlags string
+	toolchainRustFlags []string
 	cc_toolchain       cc_config.Toolchain
 }
 
@@ -62,13 +62,15 @@ func (t *toolchainRiscv64) RustTriple() string {
 func (t *toolchainRiscv64) ToolchainLinkFlags(ctx ToolchainFlagsContext) cc_config.FlagsWithDeps {
 	// Prepend the lld flags from cc_config so we stay in sync with cc
 	deviceGlobalLinkFlags := cc_config.FlagsWithDeps{
-		Flags: "${config.DeviceGlobalLinkFlags}",
+		Flags: []string{"${config.DeviceGlobalLinkFlags}"},
 	}
 	riscv64ToolchainLinkFlags := cc_config.FlagsWithDeps{
-		Flags: "${config.Riscv64ToolchainLinkFlags}",
+		Flags: []string{"${config.Riscv64ToolchainLinkFlags}"},
 	}
 	ccFlags := t.cc_toolchain.Ldflags(ctx)
-	ccFlags.Flags = strings.ReplaceAll(ccFlags.Flags, "${config.", "${cc_config.")
+	for i, flag := range ccFlags.Flags {
+		ccFlags.Flags[i] = strings.ReplaceAll(flag, "${config.", "${cc_config.")
+	}
 	return deviceGlobalLinkFlags.Append(ccFlags).Append(riscv64ToolchainLinkFlags)
 }
 
@@ -106,7 +108,7 @@ func Riscv64ToolchainFactory(arch android.Arch) Toolchain {
 
 	cc_toolchain := cc_config.FindToolchain(android.Android, arch, false)
 	return &toolchainRiscv64{
-		toolchainRustFlags: strings.Join(toolchainRustFlags, " "),
+		toolchainRustFlags: toolchainRustFlags,
 		cc_toolchain:       cc_toolchain,
 	}
 }

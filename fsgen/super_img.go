@@ -16,6 +16,7 @@ package fsgen
 
 import (
 	"strconv"
+	"strings"
 
 	"android/soong/android"
 	"android/soong/filesystem"
@@ -34,20 +35,34 @@ func createSuperImage(
 	systemOtherImageName string,
 ) []string {
 	baseProps := &struct {
-		Name *string
+		Name       *string
+		Visibility []string
 	}{
-		Name: proptools.StringPtr(generatedModuleNameForPartition(ctx.Config(), "super")),
+		Name:       proptools.StringPtr(generatedModuleNameForPartition(ctx.Config(), "super")),
+		Visibility: []string{"//visibility:public"},
 	}
 
 	superImageProps := &filesystem.SuperImageProperties{
 		Metadata_device:               proptools.StringPtr(partitionVars.BoardSuperPartitionMetadataDevice),
-		Block_devices:                 partitionVars.BoardSuperPartitionBlockDevices,
 		Ab_update:                     proptools.BoolPtr(partitionVars.AbOtaUpdater),
 		Retrofit:                      proptools.BoolPtr(partitionVars.ProductRetrofitDynamicPartitions),
 		Use_dynamic_partitions:        proptools.BoolPtr(partitionVars.ProductUseDynamicPartitions),
 		Super_image_in_update_package: proptools.BoolPtr(partitionVars.BoardSuperImageInUpdatePackage),
 		Create_super_empty:            proptools.BoolPtr(partitionVars.BuildingSuperEmptyImage),
 		Build_super_partition:         proptools.BoolPtr(partitionVars.ProductBuildSuperPartition),
+	}
+
+	if len(partitionVars.BoardSuperPartitionBlockDeviceSizes) > 0 {
+		var blockDeviceSizes []filesystem.BlockDeviceSize
+		for _, pair := range partitionVars.BoardSuperPartitionBlockDeviceSizes {
+			parts := strings.Split(pair, ":")
+			if len(parts) == 2 {
+				blockDeviceSizes = append(blockDeviceSizes, filesystem.BlockDeviceSize{Name: parts[0], Size: parts[1]})
+			} else {
+				ctx.ModuleErrorf("Invalid block device size pair: %q", pair)
+			}
+		}
+		superImageProps.Block_device_sizes = blockDeviceSizes
 	}
 	if partitionVars.ProductVirtualAbOta {
 		superImageProps.Virtual_ab.Enable = proptools.BoolPtr(true)

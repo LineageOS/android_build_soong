@@ -184,6 +184,12 @@ func (fs MockFS) Merge(extra map[string][]byte) {
 // Ensure that tests cannot add paths into the mock file system which would not be allowed in the
 // runtime, e.g. absolute paths, paths relative to the 'out/' directory.
 func validateFixtureMockFSPath(path string) {
+	// If the path represents a symlink in MockFS (link -> target), only validate the link.
+	if strings.Contains(path, " -> ") {
+		parts := strings.SplitN(path, " -> ", 2)
+		path = parts[0]
+	}
+
 	// This uses validateSafePath rather than validatePath because the latter prevents adding files
 	// that include a $ but there are tests that allow files with a $ to be used, albeit only by
 	// globbing.
@@ -360,7 +366,7 @@ func FixtureMergeEnv(env map[string]string) FixturePreparer {
 			if k == "PATH" {
 				panic("Cannot set PATH environment variable")
 			}
-			config.env[k] = v
+			config.env.Entries[k] = v
 		}
 	})
 }
@@ -370,9 +376,9 @@ func FixtureMergeEnv(env map[string]string) FixturePreparer {
 // Will panic if the mutator changes the PATH environment variable.
 func FixtureModifyEnv(mutator func(env map[string]string)) FixturePreparer {
 	return FixtureModifyConfig(func(config Config) {
-		oldPath := config.env["PATH"]
-		mutator(config.env)
-		newPath := config.env["PATH"]
+		oldPath := config.env.Entries["PATH"]
+		mutator(config.env.Entries)
+		newPath := config.env.Entries["PATH"]
 		if newPath != oldPath {
 			panic(fmt.Errorf("Cannot change PATH environment variable from %q to %q", oldPath, newPath))
 		}
@@ -477,7 +483,7 @@ type FixturePreparer interface {
 	// In order to allow the Config object to be customized separately to the TestContext a lot of
 	// existing test code has `test...WithConfig` funcs that allow the Config object to be supplied
 	// from the test and then have the TestContext created and configured automatically. e.g.
-	// testCcWithConfig, testCcErrorWithConfig, testJavaWithConfig, etc.
+	// testJavaWithConfig, etc.
 	//
 	// This method allows those methods to be migrated to use the test fixture pattern without
 	// requiring that every test that uses those methods be migrated at the same time. That allows
@@ -980,11 +986,11 @@ var defaultTestRunner FixtureTestRunner = &standardTestRunner{}
 
 func (f *fixture) outputDebugState() {
 	fmt.Printf("Begin Fixture State for %s\n", f.t.Name())
-	if len(f.config.env) == 0 {
+	if len(f.config.env.Entries) == 0 {
 		fmt.Printf("  Fixture Env is empty\n")
 	} else {
 		fmt.Printf("  Begin Env\n")
-		for k, v := range f.config.env {
+		for k, v := range f.config.env.Entries {
 			fmt.Printf("  - %s=%s\n", k, v)
 		}
 		fmt.Printf("  End Env\n")

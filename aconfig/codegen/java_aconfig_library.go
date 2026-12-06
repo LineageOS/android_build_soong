@@ -77,9 +77,11 @@ func (callbacks *JavaAconfigDeclarationsLibraryCallbacks) DepsMutator(module *ja
 	if addLibraries {
 		// Add aconfig-annotations-lib as a dependency for the optimization / code stripping annotations
 		module.AddSharedLibrary("aconfig-annotations-lib")
+		module.AddSharedLibrary("aconfig_storage_stub")
+		module.AddSharedLibrary("checks-sdk-int-at-least-annotation")
+		module.AddSharedLibrary("framework-annotations-lib")
 		// TODO(b/303773055): Remove the annotation after access issue is resolved.
 		module.AddSharedLibrary("unsupportedappusage")
-		module.AddSharedLibrary("aconfig_storage_stub")
 	}
 }
 
@@ -106,12 +108,7 @@ func (callbacks *JavaAconfigDeclarationsLibraryCallbacks) GenerateSourceJarBuild
 		ctx.PropertyErrorf("mode", "exported mode requires its aconfig_declaration has exportable prop true")
 	}
 
-	// Note that currently `preserve_legacy_impl_interface: false` is a no-op and will respect the
-	// release build flag value allowing for interface removal.
-	allow_impl_interface_removal := ctx.Config().GetBuildFlagBool("RELEASE_ACONFIG_DEFAULT_ALLOW_JAVA_IMPL_INTERFACE_REMOVAL")
-	if proptools.BoolDefault(callbacks.properties.Preserve_legacy_impl_interface, false) {
-		allow_impl_interface_removal = false
-	}
+	allow_impl_interface_removal := !proptools.BoolDefault(callbacks.properties.Preserve_legacy_impl_interface, false)
 
 	ctx.Build(pctx, android.BuildParams{
 		Rule:        javaRule,
@@ -121,19 +118,18 @@ func (callbacks *JavaAconfigDeclarationsLibraryCallbacks) GenerateSourceJarBuild
 		Args: map[string]string{
 			"mode":                         mode,
 			"allow_impl_interface_removal": strconv.FormatBool(allow_impl_interface_removal),
+			"package":                      declarations.Package,
 		},
 	})
 
-	if ctx.Config().ReleaseJarjarFlagsInFramework() || declarations.Exportable {
-		// Mark our generated code as possibly needing jarjar repackaging
-		// The repackaging only happens when the corresponding aconfig_declaration
-		// has property exportable true
-		module.AddJarJarRenameRule(declarations.Package+".Flags", "")
-		module.AddJarJarRenameRule(declarations.Package+".FeatureFlags", "")
-		module.AddJarJarRenameRule(declarations.Package+".FeatureFlagsImpl", "")
-		module.AddJarJarRenameRule(declarations.Package+".CustomFeatureFlags", "")
-		module.AddJarJarRenameRule(declarations.Package+".FakeFeatureFlagsImpl", "")
-	}
+	// Mark our generated code as possibly needing jarjar repackaging
+	// The repackaging only happens when the corresponding aconfig_declaration
+	// has property exportable true
+	module.AddJarJarRenameRule(declarations.Package+".Flags", "")
+	module.AddJarJarRenameRule(declarations.Package+".FeatureFlags", "")
+	module.AddJarJarRenameRule(declarations.Package+".FeatureFlagsImpl", "")
+	module.AddJarJarRenameRule(declarations.Package+".CustomFeatureFlags", "")
+	module.AddJarJarRenameRule(declarations.Package+".FakeFeatureFlagsImpl", "")
 
 	android.SetProvider(ctx, android.CodegenInfoProvider, android.CodegenInfo{
 		AconfigDeclarations:          []string{declarationsModule.Name()},

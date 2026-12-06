@@ -109,7 +109,7 @@ def parse_args():
   config["BuildVersionTags"] = build_version_tags
 
   raw_date = args.date_file.read().strip()
-  config["Date"] = subprocess.check_output(["date", "-d", f"@{raw_date}"], text=True).strip()
+  config["Date"] = subprocess.check_output(["date", "-u", "-d", f"@{raw_date}"], text=True).strip()
   config["DateUtc"] = subprocess.check_output(["date", "-d", f"@{raw_date}", "+%s"], text=True).strip()
 
   # build_desc is human readable strings that describe this build. This has the same info as the
@@ -243,6 +243,7 @@ def generate_build_info(args):
   print(f"ro.build.version.release={config['Platform_version_last_stable']}")
   print(f"ro.build.version.release_or_codename={config['Platform_version_name']}")
   print(f"ro.build.version.release_or_preview_display={config['Platform_display_version_name']}")
+
   print(f"ro.build.version.security_patch={config['Platform_security_patch']}")
   print(f"ro.build.version.base_os={config['Platform_base_os']}")
   print(f"ro.build.version.min_supported_target_sdk={build_flags['RELEASE_PLATFORM_MIN_SUPPORTED_TARGET_SDK_VERSION']}")
@@ -326,7 +327,7 @@ def append_additional_system_props(args):
   config = args.config
 
   # Add the product-defined properties to the build properties.
-  if not config["PropertySplitEnabled"] or not config["VendorImageFileSystemType"]:
+  if not config["VendorImageFileSystemType"]:
     if "PRODUCT_PROPERTY_OVERRIDES" in config:
       props += config["PRODUCT_PROPERTY_OVERRIDES"]
 
@@ -561,12 +562,6 @@ def build_system_prop(args):
     "PRODUCT_SYSTEM_DEFAULT_PROPERTIES",
   ]
 
-  if not config["PropertySplitEnabled"]:
-    variables += [
-      "ADDITIONAL_VENDOR_PROPERTIES",
-      "PRODUCT_VENDOR_PROPERTIES",
-    ]
-
   build_prop(args, gen_build_info=True, gen_common_build_props=True, variables=variables)
 
 def build_system_ext_prop(args):
@@ -583,15 +578,13 @@ def build_vendor_prop(args):
 
   # Order matters here. When there are duplicates, the last one wins.
   # TODO(b/117892318): don't allow duplicates so that the ordering doesn't matter
-  variables = []
-  if config["PropertySplitEnabled"]:
-    variables += [
-      "ADDITIONAL_VENDOR_PROPERTIES",
-      "PRODUCT_VENDOR_PROPERTIES",
-      # TODO(b/117892318): deprecate this
-      "PRODUCT_DEFAULT_PROPERTY_OVERRIDES",
-      "PRODUCT_PROPERTY_OVERRIDES",
-    ]
+  variables = [
+    "ADDITIONAL_VENDOR_PROPERTIES",
+    "PRODUCT_VENDOR_PROPERTIES",
+    # TODO(b/117892318): deprecate this
+    "PRODUCT_DEFAULT_PROPERTY_OVERRIDES",
+    "PRODUCT_PROPERTY_OVERRIDES",
+  ]
 
   build_prop(args, gen_build_info=False, gen_common_build_props=True, variables=variables)
 
@@ -665,6 +658,8 @@ def main():
         build_product_prop(args)
       case "vendor":
         build_vendor_prop(args)
+      case "ota_recovery_ramdisk":
+        build_prop(args, gen_build_info=True, gen_common_build_props=True, variables=[])
       case "system_dlkm" | "vendor_dlkm" | "odm_dlkm" | "bootimage":
         build_prop(args, gen_build_info=False, gen_common_build_props=True, variables=[])
       case _:

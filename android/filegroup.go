@@ -18,8 +18,11 @@ import (
 	"maps"
 	"strings"
 
+	"github.com/google/blueprint"
 	"github.com/google/blueprint/proptools"
 )
+
+//go:generate go run ../../blueprint/gobtools/codegen
 
 func init() {
 	RegisterFilegroupBuildComponents(InitRegistrationContext)
@@ -66,6 +69,14 @@ type fileGroup struct {
 	srcs       Paths
 }
 
+// FileGroupInfo contains the direct source files of a filegroup module.
+// @auto-generate: gob
+type FileGroupInfo struct {
+	Srcs Paths
+}
+
+var FileGroupInfoProvider = blueprint.NewProvider[FileGroupInfo]()
+
 var _ SourceFileProducer = (*fileGroup)(nil)
 
 // filegroup contains a list of files that are referenced by other modules
@@ -102,6 +113,9 @@ func (fg *fileGroup) GenerateAndroidBuildActions(ctx ModuleContext) {
 	})
 
 	fg.srcs = srcs
+	SetProvider(ctx, FileGroupInfoProvider, FileGroupInfo{
+		Srcs: fg.srcs,
+	})
 	SetProvider(ctx, CodegenInfoProvider, CodegenInfo{
 		AconfigDeclarations:          aconfigDeclarations,
 		IntermediateCacheOutputPaths: intermediateCacheOutputPaths,
@@ -145,4 +159,14 @@ func (fg *fileGroup) IDEInfo(ctx BaseModuleContext, dpInfo *IdeInfo) {
 			dpInfo.Deps = append(dpInfo.Deps, mod)
 		}
 	}
+}
+
+func (fg *fileGroup) TrackFileExtensions(ctx BottomUpMutatorContext) {
+	set := CollectExtensions(ctx, fg.properties.Srcs)
+	set = set.Merge(CollectExtensions(ctx, fg.properties.Device_first_srcs))
+	set = set.Merge(CollectExtensions(ctx, fg.properties.Device_common_srcs))
+
+	set = MergeFileExtensionsFromSourceDeps(ctx, set)
+
+	SetFileExtensionProvider(ctx, set)
 }

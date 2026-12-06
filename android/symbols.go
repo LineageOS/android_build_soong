@@ -25,19 +25,18 @@ func init() {
 }
 
 var zipFiles = pctx.AndroidStaticRule("SnapshotZipFiles", blueprint.RuleParams{
-	Command:         `${SoongZipCmd}  -r $out.rsp -o $out`,
-	CommandDeps:     []string{"${SoongZipCmd}"},
-	Rspfile:         "$out.rsp",
-	RspfileContent:  "$in",
-	SandboxDisabled: true,
+	Command2: blueprint.NewCommand(
+		SoongZip, "  -r $out.rsp -o $out",
+	),
+	Rspfile:        "$out.rsp",
+	RspfileContent: "$in",
 })
 
 var mergeSymbolsMapProtos = pctx.AndroidStaticRule("merge_symbol_map_protos", blueprint.RuleParams{
-	Command:         `${symbols_map} -merge $out @$out.rsp`,
-	CommandDeps:     []string{"${symbols_map}"},
-	Rspfile:         "$out.rsp",
-	RspfileContent:  "$in",
-	SandboxDisabled: true,
+	Command:        `${symbols_map} -merge $out @$out.rsp`,
+	CommandDeps:    []string{"${symbols_map}"},
+	Rspfile:        "$out.rsp",
+	RspfileContent: "$in",
 })
 
 // Provider for generating symbols.zip

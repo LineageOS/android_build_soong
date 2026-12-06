@@ -148,6 +148,9 @@ type bootclasspathFragmentProperties struct {
 	Dex_preopt struct {
 		// If set, provides the path to boot image profile.
 		Profile proptools.Configurable[string] `android:"path,replace_instead_of_append"`
+
+		// If set, provides the path to no-preload classes file.
+		Nopreload_classes proptools.Configurable[string] `android:"path,replace_instead_of_append"`
 	}
 
 	// Properties whose values need to differ with and without coverage.
@@ -499,7 +502,6 @@ func (b *BootclasspathFragmentModule) ComponentDepsMutator(ctx android.BottomUpM
 		}
 		ctx.AddDependency(module, bootclasspathFragmentContentDepTag, name)
 	}
-
 }
 
 func (b *BootclasspathFragmentModule) DepsMutator(ctx android.BottomUpMutatorContext) {
@@ -534,6 +536,18 @@ func (b *BootclasspathFragmentModule) DepsMutator(ctx android.BottomUpMutatorCon
 	for _, name := range b.properties.Contents.GetOrDefault(ctx, nil) {
 		ctx.AddDependency(ctx.Module(), moduleInFragmentDepTag, name)
 	}
+	ctx.AddHostToolDependencies(
+		"class2nonsdklist",
+		"dex2oat",
+		"dex2oatd",
+		"generate_hiddenapi_lists",
+		"hiddenapi",
+		"merge_csv",
+		"metalava",
+		"signature_patterns",
+		"soong_zip",
+	)
+	b.classpathFragmentBase().DepsMutator(ctx)
 }
 
 func (b *BootclasspathFragmentModule) GenerateAndroidBuildActions(ctx android.ModuleContext) {
@@ -570,9 +584,9 @@ func (b *BootclasspathFragmentModule) GenerateAndroidBuildActions(ctx android.Mo
 	// Zip all encoded jars and set an output tag for other modules to use.
 	encodedJars := hiddenAPIOutput.EncodedBootDexFilesByModule.bootDexJars()
 	outputZipPath := android.PathForModuleOut(ctx, "encoded-jars.zip")
-	rule := android.NewRuleBuilder(pctx, ctx).SandboxDisabled()
+	rule := android.NewRuleBuilder(pctx, ctx)
 	cmd := rule.Command().
-		Tool(ctx.Config().HostToolPath(ctx, "soong_zip")).
+		BuiltTool("soong_zip").
 		Flag("-o").Output(outputZipPath).
 		Flag("-j")
 
@@ -615,7 +629,7 @@ func (b *BootclasspathFragmentModule) GenerateAndroidBuildActions(ctx android.Mo
 		CorePlatformApiStubLibs: b.properties.Core_platform_api.Stub_libs.GetOrDefault(ctx, nil),
 		Fragments:               filteredFragmentProperties,
 		ProfilePathOnHost:       b.profilePath,
-		DexPreoptProfileGuided:  ctx.Config().GetBuildFlagBool("RELEASE_ART_COMPILE_BCP_APEX_SPEED_PROFILE") && b.properties.Dex_preopt.Profile.GetOrDefault(ctx, "") != "",
+		DexPreoptProfileGuided:  b.properties.Dex_preopt.Profile.GetOrDefault(ctx, "") != "",
 	})
 
 	ctx.ComplianceMetadataInfo().AddBuiltFiles(classpathProtoOutputPath.String())
@@ -637,12 +651,6 @@ func (b *BootclasspathFragmentModule) getProfileProviderApexFromSource(ctx andro
 		return "", nil
 	}
 
-	// Only use the profile from the art apex if the RELEASE_ART_COMPILE_BCP_APEX_SPEED_PROFILE
-	// flag is disabled.
-	if "art" != proptools.String(b.properties.Image_name) && !ctx.Config().GetBuildFlagBool("RELEASE_ART_COMPILE_BCP_APEX_SPEED_PROFILE") {
-		return "", nil
-	}
-
 	profile := b.properties.Dex_preopt.Profile.GetOrDefault(ctx, "")
 	if profile != "" {
 		// If the profile is specified, then it should exist, otherwise fail the build.
@@ -652,6 +660,11 @@ func (b *BootclasspathFragmentModule) getProfileProviderApexFromSource(ctx andro
 		}
 	}
 	return "", nil
+}
+
+// getNoPreloadClassesFile returns the filename of no-preload classes list for this fragment or an empty string, if there's none.
+func (b *BootclasspathFragmentModule) getNoPreloadClassesFile(ctx android.BaseModuleContext) string {
+	return b.properties.Dex_preopt.Nopreload_classes.GetOrDefault(ctx, "")
 }
 
 // provideApexContentInfo creates, initializes and stores the apex content info for use by other
@@ -944,7 +957,8 @@ func (b *BootclasspathFragmentModule) produceBootImageProfileFromSource(ctx andr
 	if bootProfilePath != nil {
 		bootProfilePaths = append(bootProfilePaths, bootProfilePath)
 	}
-	return bootImageProfileRuleCommon(ctx, b.Name(), dexPaths, dexLocations, bootProfilePaths)
+	noPreloadClassesFile := b.getNoPreloadClassesFile(ctx)
+	return bootImageProfileRuleCommon(ctx, b.Name(), dexPaths, dexLocations, bootProfilePaths, noPreloadClassesFile)
 }
 
 func (b *BootclasspathFragmentModule) PrepareAndroidMKProviderInfo(config android.Config) *android.AndroidMkProviderInfo {
@@ -1277,6 +1291,9 @@ var _ commonBootclasspathFragment = (*PrebuiltBootclasspathFragmentModule)(nil)
 // If there are no files required from this fragment then it returns nil. Otherwise,
 // it returns the list of required files.
 func (module *PrebuiltBootclasspathFragmentModule) RequiredFilesFromPrebuiltApex(ctx android.BaseModuleContext) []string {
+	if !dexpreopt.IsDex2oatNeeded(ctx) {
+		return nil
+	}
 	if module.prebuiltProperties.Dex_preopt.Profile_guided {
 		return []string{ProfileInstallPathInApex}
 	}

@@ -101,7 +101,11 @@ func (installer *baseInstaller) installDir(ctx ModuleContext) android.InstallPat
 }
 
 func (installer *baseInstaller) install(ctx ModuleContext, file android.Path) {
-	installer.path = ctx.InstallFile(installer.installDir(ctx), file.Base(), file, installer.installDeps...)
+	installFunc := ctx.InstallFile
+	if ctx.binary() && ctx.Host() {
+		installFunc = ctx.InstallExecutable
+	}
+	installer.path = installFunc(installer.installDir(ctx), file.Base(), file, installer.installDeps...)
 }
 
 func (installer *baseInstaller) installTestData(ctx ModuleContext, data []android.DataPath) {

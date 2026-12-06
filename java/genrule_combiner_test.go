@@ -279,3 +279,63 @@ func TestJarGenruleCombinerKotlinSnapshot(t *testing.T) {
 		}
 	}
 }
+
+func TestJarGenruleCombinerProguardPropagation(t *testing.T) {
+	t.Parallel()
+	ctx := prepareForJavaTest.RunTestWithBp(t, `
+		java_library {
+			name: "foo",
+			srcs: ["a.java"],
+			optimize: {
+				proguard_flags_files: ["foo.flags"],
+			},
+		}
+
+		java_library {
+			name: "bar",
+			srcs: ["b.java"],
+			optimize: {
+				proguard_flags_files: ["bar.flags", "foo.flags"],
+			},
+		}
+
+		java_genrule {
+			name: "gen",
+			tool_files: ["b.java"],
+			cmd: "$(location b.java) $(in) $(out)",
+			out: ["gen.jar"],
+			srcs: [":foo"],
+		}
+
+		java_genrule_combiner {
+			name: "jarcomb",
+			static_libs: ["bar", "gen"],
+			headers: ["foo"],
+		}
+
+		android_app {
+			name: "app",
+			sdk_version: "current",
+			static_libs: ["jarcomb"],
+			srcs: ["c.java"],
+		}
+	`).TestContext
+
+	appMod := ctx.ModuleForTests(t, "app", "android_common")
+	r8 := appMod.Rule("java.r8")
+	implicits := r8.Implicits.RelativeToTop().Strings()
+	android.AssertStringListContains(t, "r8 implicits contain foo flags", implicits, "foo.flags")
+	android.AssertStringListContains(t, "r8 implicits contain bar flags", implicits, "bar.flags")
+
+	flags := r8.Args["r8Flags"]
+	android.AssertStringDoesContain(t, "r8 flags contain -include foo.flags", flags, "-include foo.flags")
+	android.AssertStringDoesContain(t, "r8 flags contain -include bar.flags", flags, "-include bar.flags")
+
+	fooCount := 0
+	for _, implicit := range implicits {
+		if implicit == "foo.flags" {
+			fooCount++
+		}
+	}
+	android.AssertIntEquals(t, "expected foo.flags to be deduplicated in implicits", 1, fooCount)
+}

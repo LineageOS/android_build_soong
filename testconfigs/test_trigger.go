@@ -36,16 +36,16 @@ type TestTriggerProperties struct {
 	// Paths to other test trigger locations.
 	// When triggered, all importable test triggers will export their
 	// test workflows to also be triggered.
-	Imports []string
+	Imports []string `json:"imports,omitempty"`
 
 	// The list of file patterns for which this configuration is triggered.
-	File_patterns []string
+	File_patterns []string `json:"file_patterns,omitempty"`
 
 	// The list of test workflows that are queued for testing when this configuration is triggered.
-	Test_workflows []string
+	Test_workflows []string `json:"test_workflows,omitempty"`
 
 	// Owners metadata
-	Owners Owners
+	Owners Owners `json:"owners,omitempty"`
 
 	// If Test_workflows is unset, check for simple scheduling plan and included test use case.
 	TestTriggerInlineProperties
@@ -54,10 +54,10 @@ type TestTriggerProperties struct {
 // @auto-generate: gob
 type TestTriggerInlineProperties struct {
 	// The scheduling plan which is defined to handle this triggered test.
-	Scheduling_plan TestSchedulingPlanInlinable
+	Scheduling_plan TestSchedulingPlanInlinable `json:"scheduling_plan,omitempty"`
 
 	// The test modules which should be tested when this configuration is triggered.
-	Tests []ModuleProperties
+	Tests []ModuleProperties `json:"tests,omitempty"`
 
 	// Metadata values for test execution plans.
 	// Included for inlined test trigger properties.

@@ -163,39 +163,39 @@ func generateCLionProject(ctx android.SingletonContext, module android.ModulePro
 
 	// Add all header search path and compiler parameters (-D, -W, -f, -XXXX)
 	f.WriteString("\n# GLOBAL ALL FLAGS:\n")
-	globalAllParameters := parseCompilerParameters(ccModule.GlobalFlags.CommonFlags, ctx, f)
+	globalAllParameters := parseCompilerParameters(ccModule.GlobalFlags.CommonFlags.Flags, ctx, f)
 	translateToCMake(globalAllParameters, f, true, true)
 
 	f.WriteString("\n# LOCAL ALL FLAGS:\n")
-	localAllParameters := parseCompilerParameters(ccModule.LocalFlags.CommonFlags, ctx, f)
+	localAllParameters := parseCompilerParameters(ccModule.LocalFlags.CommonFlags.Flags, ctx, f)
 	translateToCMake(localAllParameters, f, true, true)
 
 	f.WriteString("\n# GLOBAL CFLAGS:\n")
-	globalCParameters := parseCompilerParameters(ccModule.GlobalFlags.CFlags, ctx, f)
+	globalCParameters := parseCompilerParameters(ccModule.GlobalFlags.CFlags.Flags, ctx, f)
 	translateToCMake(globalCParameters, f, true, true)
 
 	f.WriteString("\n# LOCAL CFLAGS:\n")
-	localCParameters := parseCompilerParameters(ccModule.LocalFlags.CFlags, ctx, f)
+	localCParameters := parseCompilerParameters(ccModule.LocalFlags.CFlags.Flags, ctx, f)
 	translateToCMake(localCParameters, f, true, true)
 
 	f.WriteString("\n# GLOBAL C ONLY FLAGS:\n")
-	globalConlyParameters := parseCompilerParameters(ccModule.GlobalFlags.ConlyFlags, ctx, f)
+	globalConlyParameters := parseCompilerParameters(ccModule.GlobalFlags.ConlyFlags.Flags, ctx, f)
 	translateToCMake(globalConlyParameters, f, true, false)
 
 	f.WriteString("\n# LOCAL C ONLY FLAGS:\n")
-	localConlyParameters := parseCompilerParameters(ccModule.LocalFlags.ConlyFlags, ctx, f)
+	localConlyParameters := parseCompilerParameters(ccModule.LocalFlags.ConlyFlags.Flags, ctx, f)
 	translateToCMake(localConlyParameters, f, true, false)
 
 	f.WriteString("\n# GLOBAL CPP FLAGS:\n")
-	globalCppParameters := parseCompilerParameters(ccModule.GlobalFlags.CppFlags, ctx, f)
+	globalCppParameters := parseCompilerParameters(ccModule.GlobalFlags.CppFlags.Flags, ctx, f)
 	translateToCMake(globalCppParameters, f, false, true)
 
 	f.WriteString("\n# LOCAL CPP FLAGS:\n")
-	localCppParameters := parseCompilerParameters(ccModule.LocalFlags.CppFlags, ctx, f)
+	localCppParameters := parseCompilerParameters(ccModule.LocalFlags.CppFlags.Flags, ctx, f)
 	translateToCMake(localCppParameters, f, false, true)
 
 	f.WriteString("\n# GLOBAL SYSTEM INCLUDE FLAGS:\n")
-	globalIncludeParameters := parseCompilerParameters(ccModule.SystemIncludeFlags, ctx, f)
+	globalIncludeParameters := parseCompilerParameters(ccModule.SystemIncludeFlags.Flags, ctx, f)
 	translateToCMake(globalIncludeParameters, f, true, true)
 
 	// Add project executable.

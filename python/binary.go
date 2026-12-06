@@ -101,7 +101,7 @@ func PythonBinaryHostFactory() android.Module {
 }
 
 func (p *PythonBinaryModule) init() android.Module {
-	p.AddProperties(&p.properties, &p.protoProperties)
+	p.AddProperties(&p.properties, &p.protoProperties, &p.mypyProperties)
 	p.AddProperties(&p.binaryProperties)
 	android.InitAndroidArchModule(p, p.hod, p.multilib)
 	android.InitDefaultableModule(p)

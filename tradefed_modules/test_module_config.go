@@ -24,6 +24,11 @@ func RegisterTestModuleConfigBuildComponents(ctx android.RegistrationContext) {
 	ctx.RegisterModuleType("test_module_config_host", TestModuleConfigHostFactory)
 }
 
+var PrepareForTestWithTestModuleConfig = android.GroupFixturePreparers(
+	android.FixtureRegisterWithContext(RegisterTestModuleConfigBuildComponents),
+	android.PrepareForTestWithHostTools("test_config_fixer"),
+)
+
 type testModuleConfigModule struct {
 	android.ModuleBase
 	android.DefaultableModuleBase
@@ -97,6 +102,7 @@ func (m *testModuleConfigModule) DepsMutator(ctx android.BottomUpMutatorContext)
 		return
 	}
 	ctx.AddDependency(ctx.Module(), testModuleConfigTag, *m.Base)
+	ctx.AddHostToolDependencies("test_config_fixer")
 }
 
 // Takes base's Tradefed Config xml file and generates a new one with the test properties
@@ -104,7 +110,7 @@ func (m *testModuleConfigModule) DepsMutator(ctx android.BottomUpMutatorContext)
 func (m *testModuleConfigModule) fixTestConfig(ctx android.ModuleContext, baseTestConfig android.Path) android.OutputPath {
 	// Test safe to do when no test_runner_options, but check for that earlier?
 	fixedConfig := android.PathForModuleOut(ctx, "test_config_fixer", ctx.ModuleName()+".config")
-	rule := android.NewRuleBuilder(pctx, ctx).SandboxDisabled()
+	rule := android.NewRuleBuilder(pctx, ctx)
 	command := rule.Command().BuiltTool("test_config_fixer").Input(baseTestConfig).Output(fixedConfig)
 	options := m.composeOptions()
 	if len(options) == 0 {
@@ -315,6 +321,7 @@ func (m *testModuleConfigHostModule) DepsMutator(ctx android.BottomUpMutatorCont
 		return
 	}
 	ctx.AddVariationDependencies(ctx.Config().BuildOSCommonTarget.Variations(), testModuleConfigHostTag, *m.Base)
+	ctx.AddHostToolDependencies("test_config_fixer")
 }
 
 // File to write:
@@ -446,6 +453,7 @@ func (m *testModuleConfigModule) generateManifestAndConfig(ctx android.ModuleCon
 		TestSuites:                m.tradefedProperties.Test_suites,
 		MainFile:                  m.manifest,
 		MainFileStem:              fmt.Sprintf("UNUSED-%s", *m.Base),
+		TestModuleConfigBase:      proptools.String(m.tradefedProperties.Base),
 		MainFileExt:               mainFileExt,
 		ConfigFile:                m.testConfig,
 		CompatibilitySupportFiles: m.supportFiles.Paths(),

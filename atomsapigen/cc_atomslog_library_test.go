@@ -115,15 +115,17 @@ func TestCcAtomslogLibrary_VerifyCodeGen(t *testing.T) {
 			result := prepareForTestWithAtomslogBuildComponents.RunTestWithBp(t, commonBp+bp)
 			module := result.ModuleForTests(t, "libmyatoms_test", "android_arm64_armv8-a_static")
 
+			prebuiltOS := result.TestContext.Config().PrebuiltOS()
+
 			outputs := strings.Join(module.AllOutputs(), " ")
 			android.AssertStringDoesContain(t, "generated cpp", outputs, "gen/"+tt.expectedBasename+".cpp")
 			android.AssertStringDoesContain(t, "generated header", outputs, "gen/include/"+tt.expectedBasename+".h")
 
 			expectedCppCmd := fmt.Sprintf(
-				"__SBOX_SANDBOX_DIR__/tools/out/bin/stats-log-api-gen --cpp __SBOX_SANDBOX_DIR__/out/%s.cpp --namespace test::namespace --importHeader %s.h --omitExtraSrcs --module myatoms",
+				"__SBOX_SANDBOX_DIR__/out/host/"+prebuiltOS+"/bin/stats-log-api-gen --cpp __SBOX_SANDBOX_DIR__/out/%s.cpp --namespace test::namespace --importHeader %s.h --omitExtraSrcs --module myatoms",
 				tt.expectedBasename, tt.expectedBasename)
 			expectedHdrCmd := fmt.Sprintf(
-				"__SBOX_SANDBOX_DIR__/tools/out/bin/stats-log-api-gen --header __SBOX_SANDBOX_DIR__/out/include/%s.h --namespace test::namespace --omitExtraSrcs --module myatoms",
+				"__SBOX_SANDBOX_DIR__/out/host/"+prebuiltOS+"/bin/stats-log-api-gen --header __SBOX_SANDBOX_DIR__/out/include/%s.h --namespace test::namespace --omitExtraSrcs --module myatoms",
 				tt.expectedBasename)
 			if tt.expectedMinApiLevel != "" {
 				expectedCppCmd += " --minApiLevel " + tt.expectedMinApiLevel
@@ -141,8 +143,8 @@ func TestCcAtomslogLibrary_VerifyCodeGen(t *testing.T) {
 				expectedCppCmd += " --type-safe"
 				expectedHdrCmd += " --type-safe"
 			}
-			expectedCmd := fmt.Sprintf("rm -rf %s && mkdir -p %[1]s && %s && %s",
-				"__SBOX_SANDBOX_DIR__/out/include", expectedHdrCmd, expectedCppCmd)
+			expectedCmd := fmt.Sprintf("prebuilts/build-tools/path/%s/rm -rf %s && prebuilts/build-tools/path/%[1]s/mkdir -p %[2]s && %s && %s",
+				prebuiltOS, "__SBOX_SANDBOX_DIR__/out/include", expectedHdrCmd, expectedCppCmd)
 
 			manifest := android.RuleBuilderSboxProtoForTests(t, result.TestContext, module.Output("cc.sbox.textproto"))
 			cmdStr := manifest.Commands[0].GetCommand()

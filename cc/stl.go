@@ -118,21 +118,6 @@ func (stl *stl) begin(ctx BaseModuleContext) {
 	}()
 }
 
-func staticUnwinder(ctx android.BaseModuleContext) string {
-	vndkVersion := ctx.Module().(*Module).VndkVersion()
-
-	// Modules using R vndk use different unwinder
-	if vndkVersion == "30" {
-		if ctx.Arch().ArchType == android.Arm {
-			return "libunwind_llvm"
-		} else {
-			return "libgcc_stripped"
-		}
-	}
-
-	return "libunwind"
-}
-
 func (stl *stl) deps(ctx BaseModuleContext, deps Deps) Deps {
 	switch stl.Properties.SelectedStl {
 	case "libstdc++":
@@ -154,7 +139,7 @@ func (stl *stl) deps(ctx BaseModuleContext, deps Deps) Deps {
 		}
 		if ctx.toolchain().Bionic() {
 			if ctx.staticBinary() {
-				deps.StaticLibs = append(deps.StaticLibs, "libm", "libc", staticUnwinder(ctx))
+				deps.StaticLibs = append(deps.StaticLibs, "libm", "libc", "libunwind")
 			} else {
 				deps.StaticUnwinderIfLegacy = true
 			}
@@ -187,6 +172,9 @@ func (stl *stl) deps(ctx BaseModuleContext, deps Deps) Deps {
 func (stl *stl) flags(ctx ModuleContext, flags Flags) Flags {
 	switch stl.Properties.SelectedStl {
 	case "libc++", "libc++_static":
+		if stl.Properties.SelectedStl == "libc++_static" && !ctx.Darwin() && !ctx.Windows() {
+			flags.Local.LdFlags = flags.Local.LdFlags.AppendNoDeps("-Wl,--exclude-libs,libc++_static.a", "-Wl,--exclude-libs,libc++demangle.a")
+		}
 		if ctx.Darwin() {
 			// libc++'s headers are annotated with availability macros that
 			// indicate which version of Mac OS was the first to ship with a
@@ -195,15 +183,15 @@ func (stl *stl) flags(ctx ModuleContext, flags Flags) Flags {
 			// these availability attributes are meaningless for us but cause
 			// build breaks when we try to use code that would not be available
 			// in the system's dylib.
-			flags.Local.CppFlags = append(flags.Local.CppFlags,
+			flags.Local.CppFlags = flags.Local.CppFlags.AppendNoDeps(
 				"-D_LIBCPP_DISABLE_AVAILABILITY")
 		}
 
 		if !ctx.toolchain().Bionic() {
-			flags.Local.CppFlags = append(flags.Local.CppFlags, "-nostdinc++")
+			flags.Local.CppFlags = flags.Local.CppFlags.AppendNoDeps("-nostdinc++")
 			flags.extraLibFlags = append(flags.extraLibFlags, "-nostdlib++")
 			if ctx.Windows() {
-				flags.Local.CppFlags = append(flags.Local.CppFlags,
+				flags.Local.CppFlags = flags.Local.CppFlags.AppendNoDeps(
 					// These macros can also be defined by libc++'s __config
 					// or __config_site headers so define them the same way
 					// (i.e. to nothing). Disable visibility annotations since
@@ -211,7 +199,7 @@ func (stl *stl) flags(ctx ModuleContext, flags Flags) Flags {
 					"-D_LIBCPP_DISABLE_VISIBILITY_ANNOTATIONS=",
 					"-D_LIBCXXABI_DISABLE_VISIBILITY_ANNOTATIONS=")
 				// Use Win32 threads in libc++.
-				flags.Local.CppFlags = append(flags.Local.CppFlags, "-D_LIBCPP_HAS_THREAD_API_WIN32=1")
+				flags.Local.CppFlags = flags.Local.CppFlags.AppendNoDeps("-D_LIBCPP_HAS_THREAD_API_WIN32=1")
 			}
 		}
 	case "libstdc++":
@@ -219,14 +207,17 @@ func (stl *stl) flags(ctx ModuleContext, flags Flags) Flags {
 	case "ndk_system":
 		// Nothing: The exports of ndk_system will be added automatically to the local cflags
 	case "ndk_libc++_shared", "ndk_libc++_static":
+		if stl.Properties.SelectedStl == "ndk_libc++_static" && !ctx.Darwin() && !ctx.Windows() {
+			flags.Local.LdFlags = flags.Local.LdFlags.AppendNoDeps("-Wl,--exclude-libs,libc++_static.a", "-Wl,--exclude-libs,libc++abi.a")
+		}
 		if ctx.Arch().ArchType == android.Arm {
 			// Make sure the _Unwind_XXX symbols are not re-exported.
-			flags.Local.LdFlags = append(flags.Local.LdFlags, "-Wl,--exclude-libs,libunwind.a")
+			flags.Local.LdFlags = flags.Local.LdFlags.AppendNoDeps("-Wl,--exclude-libs,libunwind.a")
 		}
 	case "":
 		// None or error.
 		if !ctx.toolchain().Bionic() {
-			flags.Local.CppFlags = append(flags.Local.CppFlags, "-nostdinc++")
+			flags.Local.CppFlags = flags.Local.CppFlags.AppendNoDeps("-nostdinc++")
 			flags.extraLibFlags = append(flags.extraLibFlags, "-nostdlib++")
 		}
 	default:

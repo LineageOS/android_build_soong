@@ -199,6 +199,10 @@ func RegisterReplaceDepsPostDepsMutators(ctx RegisterMutatorsContext) {
 	ctx.BottomUp("replace_deps_on_override", replaceDepsOnOverridingModuleMutator).UsesReplaceDependencies()
 }
 
+func RegisterOverrideFinalDepsMutators(ctx RegisterMutatorsContext) {
+	ctx.BottomUp("replace_deps_on_override_final", replaceDepsOnOverridingModuleMutator).UsesReplaceDependencies()
+}
+
 type overrideBaseDependencyTag struct {
 	blueprint.BaseDependencyTag
 }
@@ -254,10 +258,22 @@ func overrideModuleDepsMutator(ctx BottomUpMutatorContext) {
 				ctx.OtherModuleName(prebuiltDep))
 		}
 		SetProvider(ctx, overrideModuleDefaultInfoProvider, info)
+		SetProvider(ctx, OverrideModuleInfoProvider, OverrideModuleInfo{
+			OverriddenModuleName: base,
+		})
 	}
 }
 
 var overrideModuleDefaultInfoProvider = blueprint.NewMutatorProvider[overrideTransitionMutatorInfo]("override_deps")
+
+// OverrideModuleInfo contains the base module name overridden by this override module.
+// @auto-generate: gob
+type OverrideModuleInfo struct {
+	OverriddenModuleName string
+}
+
+// OverrideModuleInfoProvider is the provider key for OverrideModuleInfo.
+var OverrideModuleInfoProvider = blueprint.NewMutatorProvider[OverrideModuleInfo]("override_deps")
 
 var OverrideInfoProvider = blueprint.NewMutatorProvider[OverrideInfo]("override_mutate")
 
@@ -279,12 +295,18 @@ type overrideTransitionMutatorInfo struct {
 	overrideModuleUsePrebuilt        bool
 	overrideModulePrebuiltPartitions []string
 	overrideModulePrebuiltNames      []string
+
+	matchesAny bool
 }
 
 var overrideTransitionMutatorEmptyVariation = overrideTransitionMutatorInfo{name: ""}
 
 func (info overrideTransitionMutatorInfo) Variation() string {
 	return info.name
+}
+
+func (o overrideTransitionMutatorInfo) MatchesAny() bool {
+	return o.matchesAny
 }
 
 func (overrideTransitionMutator) Split(ctx BaseModuleContext) []overrideTransitionMutatorInfo {
@@ -300,6 +322,10 @@ func (overrideTransitionMutator) Split(ctx BaseModuleContext) []overrideTransiti
 }
 
 func (overrideTransitionMutator) SplitOnDemand(ctx BaseModuleContext) []overrideTransitionMutatorInfo {
+	if _, ok := ctx.Module().(OverridableModule); ok {
+		return []overrideTransitionMutatorInfo{{matchesAny: true}}
+	}
+
 	return nil
 }
 
@@ -339,8 +365,8 @@ func (overrideTransitionMutator) Mutate(ctx BottomUpMutatorContext, info overrid
 	}
 }
 
-func (overrideTransitionMutator) TransitionInfoFromVariation(variation string) overrideTransitionMutatorInfo {
-	return overrideTransitionMutatorInfo{name: variation}
+func (overrideTransitionMutator) TransitionInfoFromVariation(variation string) (overrideTransitionMutatorInfo, error) {
+	return overrideTransitionMutatorInfo{name: variation}, nil
 }
 
 func checkPrebuiltReplacesOverride(ctx BottomUpMutatorContext, bm OverridableModule, info overrideTransitionMutatorInfo) {
@@ -368,7 +394,7 @@ func replaceDepsOnOverridingModuleMutator(ctx BottomUpMutatorContext) {
 			// Redirect dependencies on the overriding module to this overridden module. Overriding
 			// modules are basically pseudo modules, and all build actions are associated to overridden
 			// modules. Therefore, dependencies on overriding modules need to be forwarded there as well.
-			ctx.ReplaceDependencies(o)
+			ctx.ReplaceDependenciesIf(o, nil, true)
 		}
 	}
 }

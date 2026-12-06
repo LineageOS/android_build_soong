@@ -24,14 +24,29 @@ import (
 
 var (
 	// Command line tool to generate SBOM in Soong
-	genSbom = pctx.HostBinToolVariable("genSbom", "gen_sbom")
+	genSbom        = pctx.HostTool("gen_sbom")
+	soongApiServer = pctx.HostTool("soong_api_server")
 
 	// Command to generate SBOM in Soong.
 	genSbomRule = pctx.AndroidStaticRule("genSbomRule", blueprint.RuleParams{
-		Command:         "rm -rf $out && ${genSbom} --output_file ${out} --metadata ${in} --product_out ${productOut} --soong_out ${soongOut} --build_version \"$$(cat ${buildFingerprintFile})\" --product_mfr \"${productManufacturer}\" --json ${unbundledModule}",
-		CommandDeps:     []string{"${genSbom}"},
-		SandboxDisabled: true,
+		Command2: blueprint.NewCommand(
+			Rm, " -rf $out && ",
+			genSbom, " --output_file ${out} --metadata ${in} --product_out ${productOut} --soong_out ${soongOut} --build_version \"$$(",
+			Cat, " ${buildFingerprintFile})\" --product_mfr \"${productManufacturer}\" --json ${unbundledModule}",
+		),
+		Pool: midmemPool,
 	}, "productOut", "soongOut", "buildFingerprintFile", "productManufacturer", "unbundledModule")
+
+	// Command to generate SBOM in Soong using Soong API (SNAPI).
+	genSbomWithSnapiRule = pctx.AndroidStaticRule("genSbomWithSnapiRule", blueprint.RuleParams{
+		Command2: blueprint.NewCommand(
+			Rm, " -rf $out && ",
+			genSbom, " --output_file ${out} --metadata ${in} --product_out ${productOut} --soong_out ${soongOut} --build_version \"$$(",
+			Cat, " ${buildFingerprintFile})\" --product_mfr \"${productManufacturer}\" --json --snapi --server_path ${serverPath}",
+		),
+		CommandDepsTools: []blueprint.HostTool{soongApiServer},
+		Pool:             midmemPool,
+	}, "productOut", "soongOut", "buildFingerprintFile", "productManufacturer", "serverPath")
 )
 
 func init() {
@@ -39,7 +54,8 @@ func init() {
 }
 
 func RegisterSbomSingleton(ctx RegistrationContext) {
-	ctx.RegisterParallelSingletonType("sbom_singleton", sbomSingletonFactory)
+	ctx.RegisterParallelSingletonType("sbom_singleton", sbomSingletonFactory).
+		AddToolDeps("gen_sbom", "soong_api_server")
 }
 
 // sbomSingleton is used to generate build actions of generating SBOM of products.
@@ -76,6 +92,15 @@ func (this *sbomSingleton) GenerateBuildActions(ctx SingletonContext) {
 		installedFilesStamp := PathForOutput(ctx, "compliance-metadata", ctx.Config().DeviceProduct(), "installed_files.stamp")
 		implicits = append(implicits, installedFilesStamp)
 
+		// Collect all license text files across modules and add them to implicit inputs.
+		// For any license text file that is a symlink, also resolve and append its real target path.
+		ctx.VisitAllModuleProxies(func(module ModuleProxy) {
+			if licenseInfo, ok := OtherModuleProvider(ctx, module, LicenseInfoProvider); ok {
+				implicits = append(implicits, collectLicenseTextImplicits(ctx, licenseInfo)...)
+			}
+		})
+		implicits = SortedUniquePaths(implicits)
+
 		sbomFile := PathForOutput(ctx, "sbom", ctx.Config().DeviceProduct(), "sbom.spdx.json")
 		ctx.Build(pctx, BuildParams{
 			Rule:      genSbomRule,
@@ -90,13 +115,54 @@ func (this *sbomSingleton) GenerateBuildActions(ctx SingletonContext) {
 			},
 		})
 
+		snapiSbomFile := PathForOutput(ctx, "sbom", ctx.Config().DeviceProduct(), "snapi-sbom.spdx.json")
+		soongApiDb := PathForOutput(ctx, "soong_api", ctx.Config().DeviceProduct(), "soong_api.db")
+		ctx.Build(pctx, BuildParams{
+			Rule:      genSbomWithSnapiRule,
+			Input:     soongApiDb,
+			Implicits: implicits,
+			Output:    snapiSbomFile,
+			Args: map[string]string{
+				"productOut":           productOut,
+				"soongOut":             ctx.Config().soongOutDir,
+				"buildFingerprintFile": buildFingerprintFile.String(),
+				"productManufacturer":  ctx.Config().ProductVariables().ProductManufacturer,
+				"serverPath":           ctx.Config().HostToolPath(ctx, "soong_api_server").String(),
+			},
+		})
+
+		finalSbomFile := snapiSbomFile
 		ctx.Build(pctx, BuildParams{
 			Rule:   blueprint.Phony,
-			Inputs: []Path{sbomFile},
+			Inputs: []Path{finalSbomFile},
 			Output: PathForPhony(ctx, "sbom"),
 		})
-		ctx.DistForGoalWithFilename("droid", sbomFile, "sbom/sbom.spdx.json")
+
+		ctx.Build(pctx, BuildParams{
+			Rule:   blueprint.Phony,
+			Inputs: []Path{snapiSbomFile},
+			Output: PathForPhony(ctx, "sbom-snapi"),
+		})
+		ctx.DistForGoalWithFilename("droid", finalSbomFile, "sbom/sbom.spdx.json")
 	}
+}
+
+func collectLicenseTextImplicits(ctx PathGlobContext, licenseInfo LicenseInfo) Paths {
+	var paths Paths
+	for _, p := range licenseInfo.EffectiveLicenseText {
+		if pPath := ExistentPathForSource(ctx, p.Path.String()); pPath.Valid() {
+			paths = append(paths, pPath.Path())
+			absPath := absolutePath(p.Path.String())
+			if realPath, err := filepath.EvalSymlinks(absPath); err == nil {
+				if relPath, err := filepath.Rel(absSrcDir, realPath); err == nil && !strings.HasPrefix(relPath, "..") && !filepath.IsAbs(relPath) && relPath != p.Path.String() {
+					if relPathObj := ExistentPathForSource(ctx, relPath); relPathObj.Valid() {
+						paths = append(paths, relPathObj.Path())
+					}
+				}
+			}
+		}
+	}
+	return paths
 }
 
 func BuildUnbundledSbom(ctx ModuleContext, module ModuleProxy) {
@@ -109,6 +175,12 @@ func BuildUnbundledSbom(ctx ModuleContext, module ModuleProxy) {
 		implicits = append(implicits, buildFingerprintFile)
 		installedFile := metadataInfo.filesContained[0]
 		implicits = append(implicits, PathForArbitraryOutput(ctx, strings.TrimPrefix(installedFile, ctx.Config().OutDir()+"/")))
+
+		// Collect all license text files and resolved symlink targets for the unbundled module
+		if licenseInfo, ok := OtherModuleProvider(ctx, module, LicenseInfoProvider); ok {
+			implicits = append(implicits, collectLicenseTextImplicits(ctx, licenseInfo)...)
+		}
+		implicits = SortedUniquePaths(implicits)
 
 		sbomFile := PathForOutput(ctx, "sbom", ctx.Config().DeviceProduct(), module.Name(), path.Base(installedFile)+".spdx.json")
 		ctx.Build(pctx, BuildParams{

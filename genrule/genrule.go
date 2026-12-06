@@ -18,6 +18,8 @@
 
 package genrule
 
+//go:generate go run ../../blueprint/gobtools/codegen
+
 import (
 	"fmt"
 	"io"
@@ -26,6 +28,7 @@ import (
 	"strings"
 
 	"github.com/google/blueprint"
+	"github.com/google/blueprint/prebuiltos"
 	"github.com/google/blueprint/proptools"
 
 	"android/soong/android"
@@ -47,7 +50,31 @@ func init() {
 // preparer.
 var PrepareForTestWithGenRuleBuildComponents = android.GroupFixturePreparers(
 	android.FixtureRegisterWithContext(RegisterGenruleBuildComponents),
+	android.PrepareForTestWithHostTools("sbox", "dir_to_depfile", "dep_fixer"),
+	prepareForTestWithPrebuiltDefaultHostTools,
 )
+
+// Adds all the prebuilt/build-tools files for the default host tools to the mock filesystem.
+var prepareForTestWithPrebuiltDefaultHostTools = prepareForTestWithPrebuiltDefaultHostToolsFs()
+
+func prepareForTestWithPrebuiltDefaultHostToolsFs() android.FixturePreparer {
+	fs := make(android.MockFS)
+	os := prebuiltos.PrebuiltOS()
+	fs["prebuilts/build-tools/"+os+"/bin/bash"] = nil
+	fs["prebuilts/build-tools/"+os+"/bin/one-true-awk"] = nil
+	fs["prebuilts/build-tools/"+os+"/bin/py3-cmd"] = nil
+	fs["prebuilts/build-tools/"+os+"/bin/ziptool"] = nil
+	switch os {
+	case "linux-x86":
+		fs["prebuilts/build-tools/"+os+"/lib64/libc++.so"] = nil
+	case "darwin-x86":
+		fs["prebuilts/build-tools/"+os+"/lib64/libc++.dylib"] = nil
+	}
+	for _, name := range []string{"bash", "sh", "awk", "python", "python3", "zipinfo"} {
+		fs["prebuilts/build-tools/path/"+os+"/"+name] = nil
+	}
+	return fs.AddToFixture()
+}
 
 // Prepare a fixture to use all genrule module types, mutators and singletons fully.
 //
@@ -73,24 +100,32 @@ var (
 	// Used by gensrcs when there is more than 1 shard to merge the outputs
 	// of each shard into a zip file.
 	gensrcsMerge = pctx.AndroidStaticRule("gensrcsMerge", blueprint.RuleParams{
-		Command:         "${soongZip} -o ${tmpZip} @${tmpZip}.rsp && ${zipSync} -d ${genDir} ${tmpZip}",
-		CommandDeps:     []string{"${soongZip}", "${zipSync}"},
-		Rspfile:         "${tmpZip}.rsp",
-		RspfileContent:  "${zipArgs}",
-		SandboxDisabled: true,
-	}, "tmpZip", "genDir", "zipArgs")
+		Command2: blueprint.NewCommand(
+			android.SoongZip, " -o ${tmpZip} @${genDir}.rsp && ",
+			android.ZipSync, " -d ${genDir} ${tmpZip} && ",
+			android.Rm, " ${tmpZip} && ",
+			android.Touch, " ${stampFile}",
+		),
+		Rspfile:        "${genDir}.rsp",
+		RspfileContent: "${zipArgs}",
+	}, "tmpZip", "stampFile", "genDir", "zipArgs")
 )
 
 func init() {
 	pctx.Import("android/soong/android")
-
-	pctx.HostBinToolVariable("soongZip", "soong_zip")
-	pctx.HostBinToolVariable("zipSync", "zipsync")
 }
 
 type SourceFileGenerator interface {
 	android.SourceFileGenerator
 }
+
+// GenruleInfo contains the direct input source files of a genrule module.
+// @auto-generate: gob
+type GenruleInfo struct {
+	Srcs android.Paths
+}
+
+var GenruleInfoProvider = blueprint.NewProvider[GenruleInfo]()
 
 type hostToolDependencyTag struct {
 	blueprint.BaseDependencyTag
@@ -113,7 +148,29 @@ func (t hostToolDependencyTag) AllowDisabledModuleDependencyProxy(
 
 var _ android.AllowDisabledModuleDependency = (*hostToolDependencyTag)(nil)
 
+type remote string
+
+const (
+	RemoteEnabled          remote = "enabled"
+	RemoteEnabledDevBuilds remote = "enabled_dev_builds"
+	RemoteDisabled         remote = "disabled"
+)
+
+func (r remote) String() string {
+	return string(r)
+}
+
+type GeneratorRemoteProperties struct {
+	// Enable remote execution for this genrule. Can be one of the three values:
+	// "enabled": enable remote execution.
+	// "enabled_dev_builds": enable remote execution only for dev builds.
+	// "disabled": disable remote execution.
+	Remote *string
+}
+
 type generatorProperties struct {
+	GeneratorRemoteProperties
+
 	// The command to run on one or more input files. Cmd supports substitution of a few variables.
 	//
 	// Available variables for substitution:
@@ -249,6 +306,25 @@ type generateTask struct {
 	keepGendir bool
 }
 
+func enableRemoteExecution(ctx android.ModuleContext, remote *string, rule *android.RuleBuilder) *android.RuleBuilder {
+	switch remoteString := proptools.StringDefault(remote, RemoteDisabled.String()); remoteString {
+	case RemoteEnabled.String():
+		return rule.Remote(android.RuleBuilderRemoteOptions{
+			Platform: blueprint.RemotePlatformDefault,
+		})
+	case RemoteEnabledDevBuilds.String():
+		return rule.Remote(android.RuleBuilderRemoteOptions{
+			Platform:      blueprint.RemotePlatformDefault,
+			DevBuildsOnly: true,
+		})
+	case RemoteDisabled.String():
+		return rule.SandboxDisabled()
+	default:
+		ctx.PropertyErrorf("remote", "unknown remote value: %s", remoteString)
+	}
+	return rule
+}
+
 func (g *Module) GeneratedSourceFiles() android.Paths {
 	return g.outputFiles
 }
@@ -274,7 +350,24 @@ func toolDepsMutator(ctx android.BottomUpMutatorContext) {
 			if m := android.SrcIsModule(tool); m != "" {
 				tool = m
 			}
-			ctx.AddFarVariationDependencies(ctx.Config().BuildOSTarget.Variations(), tag, tool)
+			if _, ok := android.GetSpecialHostTool(tool); ok {
+				continue
+			}
+			target := ctx.Config().BuildOSTarget
+			if ctx.Config().IsEnvTrue("HOST_PREFER_32_BIT") && ctx.Config().BuildOSHas32Target {
+				switch tool {
+				case "dex2oat", "dex2oatd", "profman", "profmand", "hiddenapi", "hiddenapid", "dexdump":
+					target = ctx.Config().BuildOS32Target
+				}
+			}
+			ctx.AddFarVariationDependencies(target.Variations(), tag, tool)
+		}
+		useNsjail := false
+		if extra, ok := g.Extra.(*genRuleProperties); ok && Bool(extra.Use_nsjail) {
+			useNsjail = true
+		}
+		if !useNsjail {
+			ctx.AddHostToolDependencies("sbox", "dir_to_depfile", "dep_fixer")
 		}
 	}
 }
@@ -366,6 +459,31 @@ func isModuleInBuildDateAllowlist(ctx android.ModuleContext) bool {
 	return ok
 }
 
+var genruleDefaultInstalledHostToolsOnceKey = android.NewOnceKey("genruleDefaultInstalledHostToolsOnceKey")
+
+// genruleDefaultInstalledHostTools returns the default installed host tools for genrule.
+func genruleDefaultInstalledHostTools(ctx android.ModuleContext) android.Paths {
+	return ctx.Config().Once(genruleDefaultInstalledHostToolsOnceKey, func() interface{} {
+		var deps android.Paths
+		for _, tool := range []blueprint.HostTool{
+			android.Bash, android.Sh, android.Awk, android.ZipInfo, android.Python, android.Python3,
+		} {
+			paths, orderOnlyDeps, err := ctx.Config().DepsPathsFromHostTool(ctx, tool)
+			if err != nil {
+				ctx.ModuleErrorf("%s", err)
+			}
+			// These tools should not have order-only deps
+			if len(orderOnlyDeps) > 0 {
+				// tool name error is caught in DepsPathsFromHostTool
+				toolName, _ := tool.Name(ctx.Config())
+				ctx.ModuleErrorf("Unexpected order-only deps for tool %s: %v", toolName, orderOnlyDeps)
+			}
+			deps = append(deps, paths...)
+		}
+		return deps
+	}).(android.Paths)
+}
+
 // generateCommonBuildActions contains build action generation logic
 // common to both the mixed build case and the legacy case of genrule processing.
 // To fully support genrule in mixed builds, the contents of this function should
@@ -410,6 +528,7 @@ func (g *Module) generateCommonBuildActions(ctx android.ModuleContext) {
 	}
 
 	var tools android.Paths
+	var toolsOrderOnlys android.Paths
 	var packagedTools []android.PackagingSpec
 	if len(g.properties.Tools) > 0 {
 		seenTools := make(map[string]bool)
@@ -451,6 +570,10 @@ func (g *Module) generateCommonBuildActions(ctx android.ModuleContext) {
 						tools = append(tools, path.Path())
 						addLocationLabel(tag.label, toolLocation{android.Paths{path.Path()}})
 					}
+					if info := android.OtherModulePointerProviderOrDefault(ctx, module, android.CommonModuleInfoProvider); info != nil {
+						tools = append(tools, info.RuntimeHostToolDeps...)
+						toolsOrderOnlys = append(toolsOrderOnlys, info.RuntimeHostToolOrderOnlys...)
+					}
 				} else {
 					if ctx.Config().AllowMissingDependencies() {
 						ctx.AddMissingDependencies([]string{tool})
@@ -463,6 +586,17 @@ func (g *Module) generateCommonBuildActions(ctx android.ModuleContext) {
 				seenTools[tag.label] = true
 			}
 		})
+
+		for _, toolName := range g.properties.Tools {
+			if !seenTools[toolName] {
+				if toolPath, paths, orderOnlys, found := ctx.Config().HostToolAndDepsPathsFromHostToolName(ctx, toolName); found {
+					tools = append(tools, paths...)
+					toolsOrderOnlys = append(toolsOrderOnlys, orderOnlys...)
+					addLocationLabel(toolName, toolLocation{android.Paths{toolPath}})
+					seenTools[toolName] = true
+				}
+			}
+		}
 
 		// If AllowMissingDependencies is enabled, the build will not have stopped when
 		// AddFarVariationDependencies was called on a missing tool, which will result in nonsensical
@@ -521,7 +655,11 @@ func (g *Module) generateCommonBuildActions(ctx android.ModuleContext) {
 	srcFiles = append(srcFiles, addLabelsForInputs("device_common_srcs", g.properties.Device_common_srcs.GetOrDefault(ctx, nil), nil)...)
 	srcFiles = append(srcFiles, addLabelsForInputs("common_os_srcs", g.properties.Common_os_srcs.GetOrDefault(ctx, nil), nil)...)
 	srcFiles = append(srcFiles, addLabelsForInputs("host_first_src", g.properties.Host_first_srcs.GetOrDefault(ctx, nil), nil)...)
-	srcFiles = append(srcFiles, addLabelsForInputs("host_second_src", g.properties.Host_second_srcs.GetOrDefault(ctx, nil), nil)...)
+	var hostSecondSrcs []string
+	if ctx.Config().BuildOSHas32Target {
+		hostSecondSrcs = g.properties.Host_second_srcs.GetOrDefault(ctx, nil)
+	}
+	srcFiles = append(srcFiles, addLabelsForInputs("host_second_src", hostSecondSrcs, nil)...)
 
 	var copyFrom android.Paths
 	var outputFiles android.WritablePaths
@@ -572,13 +710,21 @@ func (g *Module) generateCommonBuildActions(ctx android.ModuleContext) {
 			manifestPath := android.PathForModuleOut(ctx, manifestName)
 
 			// Use a RuleBuilder to create a rule that runs the command inside an sbox sandbox.
-			rule = android.NewRuleBuilder(pctx, ctx).SandboxDisabled().Sbox(task.genDir, manifestPath)
+			rule = android.NewRuleBuilder(pctx, ctx).Sbox(task.genDir, manifestPath)
+			rule = enableRemoteExecution(ctx, g.properties.Remote, rule)
 			rule.DirDepsFile(task.genDir.Join(ctx, "dir_deps.d"))
 		}
 		if Bool(g.properties.Write_if_changed) {
 			rule.Restat()
 		}
 		cmd := rule.Command()
+		for _, tool := range g.RuntimeHostToolDeps() {
+			paths, orderOnlys, found := ctx.Config().DepsPathsFromHostToolName(ctx, tool)
+			if found {
+				cmd.Implicits(paths)
+				cmd.OrderOnlys(orderOnlys)
+			}
+		}
 
 		for _, out := range task.out {
 			addLocationLabel(out.Rel(), outputLocation{out})
@@ -672,6 +818,7 @@ func (g *Module) generateCommonBuildActions(ctx android.ModuleContext) {
 		cmd.ImplicitOutputs(task.out)
 		cmd.Implicits(task.in)
 		cmd.ImplicitTools(tools)
+		cmd.OrderOnlys(toolsOrderOnlys)
 		cmd.ImplicitPackagedTools(packagedTools)
 		if proptools.Bool(g.properties.Uses_order_only_build_number_file) {
 			if !isModuleInBuildNumberAllowlist(ctx) {
@@ -690,6 +837,9 @@ func (g *Module) generateCommonBuildActions(ctx android.ModuleContext) {
 			cmd.ImplicitDirectory(input)
 		}
 
+		cmd.ImplicitsWithNinjaPhony(ctx, android.AllToyboxToolDeps(ctx), "all-toybox-tool-deps")
+		cmd.ImplicitsWithNinjaPhony(ctx, genruleDefaultInstalledHostTools(ctx), "genrule-default-installed-host-tool-deps")
+
 		// Create the rule to run the genrule command inside sbox.
 		rule.Build(name, desc)
 
@@ -702,8 +852,12 @@ func (g *Module) generateCommonBuildActions(ctx android.ModuleContext) {
 			// zip all the per-shard directories into a single zip.
 			outputFiles = append(outputFiles, task.copyTo...)
 			copyFrom = append(copyFrom, task.out.Paths()...)
-			zipArgs.WriteString(" -C " + task.genDir.String())
-			zipArgs.WriteString(android.JoinWithPrefix(task.out.Strings(), " -f "))
+			zipArgs.WriteString(" -C ")
+			zipArgs.WriteString(task.genDir.String())
+			for _, out := range task.out.Strings() {
+				zipArgs.WriteString(" -f ")
+				zipArgs.WriteString(out)
+			}
 		} else {
 			outputFiles = append(outputFiles, task.out...)
 		}
@@ -711,21 +865,28 @@ func (g *Module) generateCommonBuildActions(ctx android.ModuleContext) {
 
 	if len(copyFrom) > 0 {
 		// Create a rule that zips all the per-shard directories into a single zip and then
-		// uses zipsync to unzip it into the final directory.
+		// uses zipsync to unzip it into the final directory. The stamp file is just so
+		// that landlock sandboxing considers the directory writable.
+		stampFile := android.PathForModuleGen(ctx, g.subDir+"_stamp.txt")
 		ctx.Build(pctx, android.BuildParams{
 			Rule:        gensrcsMerge,
 			Implicits:   copyFrom,
-			Outputs:     outputFiles,
+			Outputs:     append(outputFiles, stampFile),
 			Description: "merge shards",
 			Args: map[string]string{
-				"zipArgs": zipArgs.String(),
-				"tmpZip":  android.PathForModuleGen(ctx, g.subDir+".zip").String(),
-				"genDir":  android.PathForModuleGen(ctx, g.subDir).String(),
+				"zipArgs":   zipArgs.String(),
+				"stampFile": stampFile.String(),
+				"tmpZip":    android.PathForModuleGen(ctx, g.subDir+".zip").String(),
+				"genDir":    android.PathForModuleGen(ctx, g.subDir).String(),
 			},
 		})
 	}
 
 	g.outputFiles = outputFiles.Paths()
+
+	android.SetProvider(ctx, GenruleInfoProvider, GenruleInfo{
+		Srcs: srcFiles,
+	})
 }
 
 func (g *Module) GenerateAndroidBuildActions(ctx android.ModuleContext) {
@@ -835,6 +996,10 @@ func (x noopImageInterface) DebugRamdiskVariantNeeded(android.ImageInterfaceCont
 	return false
 }
 func (x noopImageInterface) RecoveryVariantNeeded(android.ImageInterfaceContext) bool { return false }
+func (x noopImageInterface) OtaRecoveryRamdiskVariantNeeded(android.ImageInterfaceContext) bool {
+	return false
+}
+
 func (x noopImageInterface) ExtraImageVariations(ctx android.ImageInterfaceContext) []string {
 	return nil
 }
@@ -912,7 +1077,8 @@ func NewGenSrcs() *Module {
 			// TODO(ccross): this RuleBuilder is a hack to be able to call
 			// rule.Command().PathForOutput.  Replace this with passing the rule into the
 			// generator.
-			rule := android.NewRuleBuilder(pctx, ctx).SandboxDisabled().Sbox(genDir, nil)
+			rule := android.NewRuleBuilder(pctx, ctx).Sbox(genDir, nil)
+			rule = enableRemoteExecution(ctx, properties.Remote, rule)
 
 			for _, in := range shard {
 				outFileRaw, err := expandOutputPath(properties, in)
@@ -987,6 +1153,8 @@ func GenSrcsFactory() android.Module {
 }
 
 type genSrcsProperties struct {
+	GeneratorRemoteProperties
+
 	// The output filename template.
 	//
 	// This template string allows the output file name to be generated for

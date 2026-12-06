@@ -171,6 +171,10 @@ func runKati(ctx Context, config Config, e *TraceEvent, extraSuffix string, args
 	}
 
 	cmd := Command(ctx, config, e, "kati", executable, args...)
+	if targetRelease, ok := cmd.Environment.Get("TARGET_RELEASE"); ok {
+		cmd.Args = append(cmd.Args, fmt.Sprintf("TARGET_RELEASE=%s", targetRelease))
+		cmd.Environment.Unset("TARGET_RELEASE")
+	}
 
 	// Set up the nsjail sandbox.
 	cmd.Sandbox = katiSandbox

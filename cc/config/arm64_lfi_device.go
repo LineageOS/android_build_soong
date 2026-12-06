@@ -22,38 +22,44 @@ type toolchainLFIArm64 struct {
 	toolchainLFI
 	toolchain64Bit
 
-	toolchainLdflags string
-	toolchainCflags  string
+	toolchainLdflags []string
+	toolchainCflags  []string
 }
 
 func (t *toolchainLFIArm64) Name() string {
 	return "arm64_lfi"
 }
 
-func (t *toolchainLFIArm64) IncludeFlags() string {
-	return ""
+func (t *toolchainLFIArm64) IncludeFlags(ctx ToolchainFlagsContext) FlagsWithDeps {
+	return FlagsWithDeps{}
 }
 
 func (t *toolchainLFIArm64) ClangTriple() string {
 	return "aarch64_lfi-unknown-linux-android30"
 }
 
-func (t *toolchainLFIArm64) Cflags() string {
-	return "${config.Arm64Cflags} -mno-outline-atomics"
+func (t *toolchainLFIArm64) Cflags(ctx ToolchainFlagsContext) FlagsWithDeps {
+	return FlagsWithDeps{
+		Flags: []string{"${config.Arm64Cflags}", "-mno-outline-atomics"},
+	}
 }
 
-func (t *toolchainLFIArm64) Cppflags() string {
-	return "${config.Arm64Cppflags}"
+func (t *toolchainLFIArm64) Cppflags(ctx ToolchainFlagsContext) FlagsWithDeps {
+	return FlagsWithDeps{
+		Flags: []string{"${config.Arm64Cppflags}"},
+	}
 }
 
 func (t *toolchainLFIArm64) Ldflags(ctx ToolchainFlagsContext) FlagsWithDeps {
 	return FlagsWithDeps{
-		Flags: "${config.Arm64Ldflags}",
+		Flags: []string{"${config.Arm64Ldflags}"},
 	}
 }
 
-func (t *toolchainLFIArm64) ToolchainCflags() string {
-	return t.toolchainCflags
+func (t *toolchainLFIArm64) ToolchainCflags() FlagsWithDeps {
+	return FlagsWithDeps{
+		Flags: t.toolchainCflags,
+	}
 }
 
 func (t *toolchainLFIArm64) ToolchainLdflags() FlagsWithDeps {

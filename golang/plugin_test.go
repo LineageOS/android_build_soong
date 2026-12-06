@@ -49,6 +49,9 @@ func TestPluginAllowList(t *testing.T) {
 			})
 			android.RegisterPluginSingletonBuildComponents(ctx)
 		}),
+		android.FixtureModifyContext(func(ctx *android.TestContext) {
+			ctx.SetMandatoryAnalysisTargets([]string{"soong_build"})
+		}),
 	).ExtendWithErrorHandler(android.FixtureExpectsOneErrorPattern(`New plugins are not supported; however \["bad_plugin"\] were found.`)).
 		RunTestWithBp(t, bp)
 }

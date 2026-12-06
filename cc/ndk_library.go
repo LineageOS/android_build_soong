@@ -31,17 +31,19 @@ import (
 
 func init() {
 	pctx.HostBinToolVariable("ndkStubGenerator", "ndkstubgen")
-	pctx.HostBinToolVariable("stg", "stg")
-	pctx.HostBinToolVariable("stgdiff", "stgdiff")
 }
+
+var (
+	stgTool     = pctx.HostTool("stg")
+	stgdiffTool = pctx.HostTool("stgdiff")
+)
 
 var (
 	genStubSrc = pctx.AndroidStaticRule("genStubSrc",
 		blueprint.RuleParams{
 			Command: "$ndkStubGenerator --arch $arch --api $apiLevel " +
 				"--api-map $apiMap $flags $in $out",
-			CommandDeps:     []string{"$ndkStubGenerator"},
-			SandboxDisabled: true,
+			CommandDeps: []string{"$ndkStubGenerator"},
 		}, "arch", "apiLevel", "apiMap", "flags")
 
 	// $headersList should include paths to public headers. All types
@@ -52,9 +54,7 @@ var (
 	// so there is no need to add them to dependencies.
 	stg = pctx.AndroidStaticRule("stg",
 		blueprint.RuleParams{
-			Command:         "$stg -S :$symbolList --file-filter :$headersList --elf $in -o $out",
-			CommandDeps:     []string{"$stg"},
-			SandboxDisabled: true,
+			Command2: blueprint.NewCommand(stgTool, " -S :$symbolList --file-filter :$headersList --elf $in -o $out"),
 		}, "symbolList", "headersList")
 
 	stgdiff = pctx.AndroidStaticRule("stgdiff",
@@ -63,9 +63,7 @@ var (
 			// because we don't want to spam the build output with "nothing
 			// changed" messages, so redirect output message to $out, and if
 			// changes were detected print the output and fail.
-			Command:         "$stgdiff $args --stg $in -o $out || (cat $out && echo 'Run $$ANDROID_BUILD_TOP/development/tools/ndk/update_ndk_abi.sh to update the ABI dumps.' && false)",
-			CommandDeps:     []string{"$stgdiff"},
-			SandboxDisabled: true,
+			Command2: blueprint.NewCommand(stgdiffTool, " $args --stg $in -o $out || (", android.Cat, " $out && ", android.Echo, " 'Run $$ANDROID_BUILD_TOP/development/tools/ndk/update_ndk_abi.sh to update the ABI dumps.' && false)"),
 		}, "args")
 
 	ndkLibrarySuffix = ".ndk"
@@ -156,7 +154,7 @@ func (stub *stubDecorator) ImplementationModuleName(name string) string {
 	return strings.TrimSuffix(name, ndkLibrarySuffix)
 }
 
-func ndkLibraryVersions(ctx android.BaseModuleContext, from android.ApiLevel) []string {
+func ndkLibraryVersions(ctx VersionedInterfaceContext, from android.ApiLevel) []string {
 	versionStrs := []string{}
 	for _, version := range ctx.Config().FinalApiLevels() {
 		if version.GreaterThanOrEqualTo(from) {
@@ -168,7 +166,7 @@ func ndkLibraryVersions(ctx android.BaseModuleContext, from android.ApiLevel) []
 	return versionStrs
 }
 
-func (this *stubDecorator) StubsVersions(ctx android.BaseModuleContext) []string {
+func (this *stubDecorator) StubsVersions(ctx VersionedInterfaceContext) []string {
 	if !ctx.Module().Enabled(ctx) {
 		return nil
 	}
@@ -212,10 +210,15 @@ func getNDKKnownLibs(config android.Config) *[]string {
 	}).(*[]string)
 }
 
-func (c *stubDecorator) compilerInit(ctx BaseModuleContext) {
-	c.baseCompiler.compilerInit(ctx)
-
-	name := ctx.baseModuleName()
+func ndkLibsMutator(ctx android.BottomUpMutatorContext) {
+	if ctx.ModuleType() == "ndk_headers" {
+		ctx.AppendMandatoryAnalysisTargets([]string{ctx.ModuleName()})
+		return
+	}
+	if !strings.HasSuffix(ctx.ModuleName(), ndkLibrarySuffix) {
+		return
+	}
+	name := ctx.Module().BaseModuleName()
 	if strings.HasSuffix(name, ndkLibrarySuffix) {
 		ctx.PropertyErrorf("name", "Do not append %q manually, just use the base name", ndkLibrarySuffix)
 	}
@@ -250,10 +253,10 @@ func init() {
 }
 
 func AddStubLibraryCompilerFlags(flags Flags) Flags {
-	flags.Global.CFlags = append(flags.Global.CFlags, stubLibraryCompilerFlags...)
+	flags.Global.CFlags = flags.Global.CFlags.AppendNoDeps(stubLibraryCompilerFlags...)
 	// All symbols in the stubs library should be visible.
-	if inList("-fvisibility=hidden", flags.Local.CFlags) {
-		flags.Local.CFlags = append(flags.Local.CFlags, "-fvisibility=default")
+	if inList("-fvisibility=hidden", flags.Local.CFlags.Flags) {
+		flags.Local.CFlags = flags.Local.CFlags.AppendNoDeps("-fvisibility=default")
 	}
 	return flags
 }
@@ -303,9 +306,9 @@ func CompileStubLibrary(ctx android.ModuleContext, flags Flags, src android.Path
 	// libc/libm stubs libraries end up mismatching with clang's internal definition of these
 	// functions (which have noreturn attributes and other things). Because we just want to create a
 	// stub with symbol definitions, and types aren't important in C, ignore the mismatch.
-	flags.Local.ConlyFlags = append(flags.Local.ConlyFlags, "-fno-builtin")
+	flags.Local.ConlyFlags = flags.Local.ConlyFlags.AppendNoDeps("-fno-builtin")
 	return compileObjs(ctx, flagsToBuilderFlags(flags), "",
-		android.Paths{src}, nil, nil, nil, nil, sharedFlags)
+		android.Paths{src}, nil, nil, nil, sharedFlags)
 }
 
 func (this *stubDecorator) findImplementationLibrary(ctx ModuleContext) android.Path {
@@ -544,7 +547,7 @@ func AddStubLibraryLinkerFlags(ctx android.ModuleContext, flags Flags) Flags {
 	// bti-report option than it is to actually add BTI.
 	if ctx.Target().Arch.ArchType == android.Arm64 &&
 		slices.Contains(ctx.Target().Arch.ArchFeatures, "branchprot") {
-		flags.Local.LdFlags = append(flags.Local.LdFlags, "-Wl,-z,bti-report=none")
+		flags.Local.LdFlags = flags.Local.LdFlags.AppendNoDeps("-Wl,-z,bti-report=none")
 	}
 	return flags
 }
@@ -566,8 +569,8 @@ func (stub *stubDecorator) link(ctx ModuleContext, flags Flags, deps PathDeps,
 
 	if shouldUseVersionScript(ctx, stub) {
 		linkerScriptFlag := "-Wl,--version-script," + stub.versionScriptPath.String()
-		flags.Local.LdFlags = append(flags.Local.LdFlags, linkerScriptFlag)
-		flags.LdFlagsDeps = append(flags.LdFlagsDeps, stub.versionScriptPath)
+		flags.Local.LdFlags = flags.Local.LdFlags.AppendNoDeps(linkerScriptFlag)
+		flags.Local.LdFlags.Deps = append(flags.Local.LdFlags.Deps, stub.versionScriptPath)
 	}
 
 	stub.libraryDecorator.skipAPIDefine = true
@@ -631,20 +634,24 @@ func newStubLibrary() *Module {
 			// Create an empty denylist to satisfy all_artless_denylists, which
 			// unconditionally adds dependencies for all NDK libraries.
 			props := &struct {
-				Name *string
+				Name                    *string
+				Native_bridge_supported *bool
 			}{
-				Name: proptools.StringPtr(libName + "_denylist"),
+				Name:                    proptools.StringPtr(libName + "_denylist"),
+				Native_bridge_supported: proptools.BoolPtr(true),
 			}
 			ctx.CreateModule(ArtlessDenylistFactory, props)
 			return
 		}
 		if stub.properties.Symbol_file != nil {
 			props := &struct {
-				Name        *string
-				Symbol_file *string `android:"path"`
+				Name                    *string
+				Symbol_file             *string `android:"path"`
+				Native_bridge_supported *bool
 			}{
-				Name:        proptools.StringPtr(libName + "_denylist"),
-				Symbol_file: stub.properties.Symbol_file,
+				Name:                    proptools.StringPtr(libName + "_denylist"),
+				Symbol_file:             stub.properties.Symbol_file,
+				Native_bridge_supported: proptools.BoolPtr(true),
 			}
 			ctx.CreateModule(ArtlessDenylistFactory, props)
 		}

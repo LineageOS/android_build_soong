@@ -1594,7 +1594,7 @@ func TestPathRelativeToTop(t *testing.T) {
 
 func TestDirectoryPathIsIncompatibleWithPath(t *testing.T) {
 	d := (DirectoryPath)(&directoryPath{})
-	_, ok := d.(Path)
+	_, ok := (any)(d).(Path)
 	AssertBoolEquals(t, "directoryPath shouldn't implement Path", ok, false)
 }
 
@@ -1671,5 +1671,19 @@ func BenchmarkFirstUniquePaths(b *testing.B) {
 				})
 			}
 		})
+	}
+}
+
+func TestDirectoryPathDoesNotImplementPath(t *testing.T) {
+	pathType := reflect.TypeOf((*Path)(nil)).Elem()
+	directoryPathType := reflect.TypeOf((*DirectoryPath)(nil)).Elem()
+	writableDirectoryPathType := reflect.TypeOf((*WritableDirectoryPath)(nil)).Elem()
+
+	if directoryPathType.Implements(pathType) {
+		t.Errorf("DirectoryPath.Implements(Path) = true, want false")
+	}
+
+	if writableDirectoryPathType.Implements(pathType) {
+		t.Errorf("WritableDirectoryPath.Implements(Path) = true, want false")
 	}
 }

@@ -80,7 +80,15 @@ func main() {
 	}
 
 	if len(srcs16k) > 0 {
-		args = append(args, "-P", "16k-mode")
+		load16kFile := filepath.Join(outDir, "16k_modules.load")
+		var load16kContents strings.Builder
+		for _, mod := range srcs16k {
+			load16kContents.WriteString(filepath.Base(mod))
+			load16kContents.WriteString("\n")
+		}
+		must(os.WriteFile(load16kFile, []byte(load16kContents.String()), 0o644))
+
+		args = append(args, "-P", "16k-mode", "-e", "modules.load", "-f", load16kFile)
 		for _, mod := range srcs16k {
 			args = append(args, "-f", mod)
 		}
@@ -144,7 +152,7 @@ func runDepmod(modules []string, loadFile string, systemModulesZip string, zipsT
 
 	// Add a leading slash to paths in modules.dep of android dlkm and vendor ramdisk
 	switch installPartition {
-	case "system_dlkm", "vendor_dlkm", "odm_dlkm", "vendor_ramdisk", "vendor_kernel_ramdisk":
+	case "system_dlkm", "vendor_dlkm", "odm_dlkm", "vendor_ramdisk", "vendor_kernel_ramdisk", "ota_recovery_dlkm":
 		r := regexp.MustCompile(`[^:\s]*lib/modules/[^:\s]*`)
 		contents := must2(os.ReadFile(depFile))
 		contents = r.ReplaceAll(contents, []byte("/$0"))
@@ -172,7 +180,7 @@ func modulesDirForAndroidDlkm(modulesDir string, system bool) string {
 		return filepath.Join(modulesDir, "vendor", "lib", "modules")
 	} else if installPartition == "odm_dlkm" {
 		return filepath.Join(modulesDir, "odm", "lib", "modules")
-	} else if installPartition == "vendor_ramdisk" || installPartition == "vendor_kernel_ramdisk" {
+	} else if installPartition == "vendor_ramdisk" || installPartition == "vendor_kernel_ramdisk" || installPartition == "ota_recovery_dlkm" {
 		return filepath.Join(modulesDir, "lib", "modules")
 	} else {
 		// not an android dlkm module.

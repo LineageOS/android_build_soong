@@ -12,6 +12,7 @@ bootstrap_go_package {
         "soong-android",
         "soong-genrule",
         "soong-java",
+        "soong-java-config",
     ],
     srcs: ["system_features.go"],
     testSrcs: ["system_features_test.go"],

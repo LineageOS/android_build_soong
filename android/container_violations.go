@@ -828,6 +828,10 @@ var ContainerDependencyViolationAllowlist = map[string][]string{
 		"framework", // cts -> unstable
 	},
 
+	"CtsTelephonySatelliteTestCases-2": {
+		"framework", // cts -> unstable
+	},
+
 	"CtsTelephonyTestCases": {
 		"framework", // cts -> unstable
 	},
@@ -1438,10 +1442,6 @@ var ContainerDependencyViolationAllowlist = map[string][]string{
 	},
 
 	"TetheringApiCurrentLib": {
-		"connectivity-internal-api-util", // apex [com.android.tethering] -> system
-	},
-
-	"TetheringNext": {
 		"connectivity-internal-api-util", // apex [com.android.tethering] -> system
 	},
 

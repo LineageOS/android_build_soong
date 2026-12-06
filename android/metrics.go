@@ -23,6 +23,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"strconv"
+	"strings"
 	"time"
 
 	"github.com/google/blueprint"
@@ -93,11 +94,11 @@ func (soongMetricsSingleton) GenerateBuildActions(ctx SingletonContext) {
 		if info.IncrementalRestored {
 			metrics.incrementalModules.cacheHit++
 
-			for i, unRestored := range info.HasUnrestoredProvider {
+			for i := range info.HasUnrestoredProvider {
 				if info.ProviderInitialValueHashes[i] != proptools.ZeroHash && blueprint.ProviderMutator(i) == "" {
 					metrics.incrementalModules.providersCached[blueprint.ProviderType(i)]++
 					metrics.incrementalModules.totalProvidersCached++
-					if !unRestored {
+					if !info.HasUnrestoredProvider[i].Load() {
 						metrics.incrementalModules.providersRestored[blueprint.ProviderType(i)]++
 						metrics.incrementalModules.totalProvidersRestored++
 					}
@@ -158,16 +159,20 @@ func collectMetrics(ctx *Context, config Config, eventHandler *metrics.EventHand
 	metrics.IncrementalInfo.CachedGlobs = proto.Uint64(restoredGlobMetrics.CachedGlobs)
 	metrics.IncrementalInfo.RestoredGlobs = proto.Uint64(restoredGlobMetrics.RestoredGlobs)
 
-	if config.IsActionSandboxedBuild() && config.ActionSandboxMetrics() != nil {
-		sandboxMetrics := config.ActionSandboxMetrics()
+	sandboxMetrics := ctx.GetSandboxMetrics()
+	if config.IsActionSandboxedBuild() && sandboxMetrics != nil {
 		metrics.SandboxMetrics = &soong_metrics_proto.SandboxMetrics{
 			TotalRules:    proto.Uint32(uint32(sandboxMetrics.TotalRules())),
 			DisabledRules: proto.Uint32(uint32(sandboxMetrics.DisabledRules())),
+			RemotedRules:  proto.Uint32(uint32(sandboxMetrics.RemotedRules())),
+			TotalBuilds:   proto.Uint32(uint32(sandboxMetrics.TotalBuilds())),
+			RemotedBuilds: proto.Uint32(uint32(sandboxMetrics.RemotedBuilds())),
 		}
 		for _, rule := range sandboxMetrics.Actions() {
 			metrics.SandboxMetrics.Actions = append(metrics.SandboxMetrics.Actions, &soong_metrics_proto.SandboxAction{
 				Name:      &rule.Name,
 				Sandboxed: &rule.Sandboxed,
+				Remote:    &rule.Remote,
 			})
 		}
 	}
@@ -194,6 +199,12 @@ func collectMetrics(ctx *Context, config Config, eventHandler *metrics.EventHand
 			RealTime:    proto.Uint64(event.RuntimeNanoseconds()),
 		}
 		metrics.Events = append(metrics.Events, &perfInfo)
+	}
+
+	if targets := ctx.GetPartialAnalysisTargets(); len(targets) > 0 {
+		metrics.PartialAnalysisInfo = &soong_metrics_proto.PartialAnalysisInfo{
+			PartialAnalysisTargets: proto.String(strings.Join(targets, ",")),
+		}
 	}
 
 	return metrics

@@ -33,9 +33,14 @@ func wasGenerated(t *testing.T, m *android.TestingModule, fileName string, ruleT
 	}
 }
 
+var prepareForCmakeSnapshotTest = android.GroupFixturePreparers(
+	PrepareForIntegrationTestWithCc,
+	android.PrepareForTestWithHostTools("soong_zip"),
+)
+
 func TestEmptyCmakeSnapshot(t *testing.T) {
 	t.Parallel()
-	result := PrepareForIntegrationTestWithCc.RunTestWithBp(t, `
+	result := prepareForCmakeSnapshotTest.RunTestWithBp(t, `
 		cc_cmake_snapshot {
 			name: "foo",
 			modules_host: [],
@@ -64,7 +69,7 @@ func TestCmakeSnapshotWithBinary(t *testing.T) {
 			cmake_snapshot_supported: true,
 		}
 	`)
-	result := android.GroupFixturePreparers(PrepareForIntegrationTestWithCc, xtra).RunTestWithBp(t, `
+	result := android.GroupFixturePreparers(prepareForCmakeSnapshotTest, xtra).RunTestWithBp(t, `
 		cc_cmake_snapshot {
 			name: "foo",
 			modules_system: [
@@ -84,7 +89,7 @@ func TestCmakeSnapshotWithBinary(t *testing.T) {
 
 func TestCmakeSnapshotAsTestData(t *testing.T) {
 	t.Parallel()
-	result := PrepareForIntegrationTestWithCc.RunTestWithBp(t, `
+	result := prepareForCmakeSnapshotTest.RunTestWithBp(t, `
 		cc_test {
 			name: "foo_test",
 			gtest: false,

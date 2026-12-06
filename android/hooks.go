@@ -40,6 +40,7 @@ type LoadHookContext interface {
 	CreateModuleInDirectory(ModuleFactory, string, ...interface{}) Module
 
 	registerScopedModuleType(name string, factory blueprint.ModuleFactory)
+	registerScopedModuleTypeWithBase(name string, factory blueprint.ModuleFactory, baseTypeName string)
 	moduleFactories() map[string]blueprint.ModuleFactory
 }
 
@@ -194,6 +195,10 @@ func (l *loadHookContext) CreateModuleInDirectory(factory ModuleFactory, directo
 
 func (l *loadHookContext) registerScopedModuleType(name string, factory blueprint.ModuleFactory) {
 	l.bp.RegisterScopedModuleType(name, factory)
+}
+
+func (l *loadHookContext) registerScopedModuleTypeWithBase(name string, factory blueprint.ModuleFactory, baseTypeName string) {
+	l.bp.RegisterScopedModuleTypeWithBase(name, factory, baseTypeName)
 }
 
 type InstallHookContext interface {

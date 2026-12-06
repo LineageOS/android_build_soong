@@ -15,11 +15,15 @@
 package rust
 
 import (
+	"path/filepath"
+	"strings"
+
 	"android/soong/android"
+	"android/soong/rust/config"
 )
 
 func init() {
-	android.RegisterParallelSingletonType("rustdoc", RustdocSingleton)
+	android.RegisterParallelSingletonType("rustdoc", RustdocSingleton).AddToolDeps("soong_zip")
 }
 
 func RustdocSingleton() android.Singleton {
@@ -31,11 +35,9 @@ type rustdocSingleton struct{}
 func (n *rustdocSingleton) GenerateBuildActions(ctx android.SingletonContext) {
 	docDir := android.PathForOutput(ctx, "rustdoc")
 	docZip := android.PathForOutput(ctx, "rustdoc.zip")
-	rule := android.NewRuleBuilder(pctx, ctx).SandboxDisabled()
-	zipCmd := rule.Command().BuiltTool("soong_zip").
-		FlagWithOutput("-o ", docZip).
-		FlagWithArg("-C ", docDir.String()).
-		FlagWithArg("-D ", docDir.String())
+
+	var rspContent []string
+	var implicits android.Paths
 
 	ctx.VisitAllModuleProxies(func(module android.ModuleProxy) {
 		if !android.OtherModulePointerProviderOrDefault(ctx, module, android.CommonModuleInfoProvider).Enabled {
@@ -43,11 +45,35 @@ func (n *rustdocSingleton) GenerateBuildActions(ctx android.SingletonContext) {
 		}
 
 		if m, ok := android.OtherModuleProvider(ctx, module, RustInfoProvider); ok {
-			if m.CollectDoc && m.DocTimestampFile.Valid() {
-				zipCmd.Implicit(m.DocTimestampFile.Path())
+			if m.CollectDoc && m.DocTimestampFile.Valid() && m.DocPartsDir.Valid() {
+				rspContent = append(rspContent, "--include-parts-dir="+m.DocPartsDir.Path().String())
+				implicits = append(implicits, m.DocTimestampFile.Path())
 			}
 		}
 	})
+
+	rspFile := android.PathForOutput(ctx, "rustdoc.rsp")
+	android.WriteFileRule(ctx, rspFile, strings.Join(rspContent, "\n"))
+
+	rule := android.NewRuleBuilder(pctx, ctx).SandboxDisabled()
+
+	// Finalize phase
+	rule.Command().
+		Text(filepath.Join(config.RustPath(ctx), "bin", "rustdoc")).
+		Flag("-Zunstable-options").
+		Flag("--merge=finalize").
+		Flag("--enable-index-page").
+		FlagWithArg("--out-dir=", docDir.String()).
+		Flag("@" + rspFile.String()).
+		Implicits(implicits).
+		Implicit(rspFile)
+
+	// Zip phase
+	rule.Command().BuiltTool("soong_zip").
+		FlagWithOutput("-o ", docZip).
+		FlagWithArg("-C ", docDir.String()).
+		FlagWithArg("-D ", docDir.String())
+
 	rule.Build("rustdoc-zip", "Zipping all built Rust documentation...")
 	ctx.Phony("rustdoc", docZip)
 }

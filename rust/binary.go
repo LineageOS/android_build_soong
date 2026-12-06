@@ -32,17 +32,28 @@ type BinaryCompilerProperties struct {
 	// Static executables currently only support for bionic targets. Non-bionic targets will not produce a fully static
 	// binary, but will still implicitly imply prefer_rlib true.
 	Static_executable *bool `android:"arch_variant"`
+
+	// install symlinks to the binary.  Symlink names will have the suffix and the binary
+	// extension (if any) appended
+	Symlinks []string `android:"arch_variant"`
+
+	// append to the name of the output
+	Suffix *string `android:"arch_variant"`
 }
 
 type binaryInterface interface {
 	binary() bool
 	staticallyLinked() bool
 	testBinary() bool
+	symlinkList() []string
 }
 
 type binaryDecorator struct {
 	*baseCompiler
 	stripper Stripper
+
+	// Names of symlinks to be installed for use in LOCAL_MODULE_SYMLINKS
+	symlinks []string
 
 	Properties BinaryCompilerProperties
 }
@@ -68,6 +79,7 @@ func NewRustBinary(hod android.HostOrDeviceSupported) (*Module, *binaryDecorator
 	}
 
 	module.compiler = binary
+	module.SetCreateAllSupportedOsVariants(proptools.BoolPtr(true))
 
 	return module, binary
 }
@@ -218,6 +230,14 @@ func (binary *binaryDecorator) binary() bool {
 	return true
 }
 
+func (binary *binaryDecorator) install(ctx ModuleContext) {
+	for _, symlink := range binary.symlinks {
+		ctx.InstallSymlink(binary.baseCompiler.installDir(ctx), symlink,
+			binary.baseCompiler.path)
+	}
+	binary.baseCompiler.install(ctx)
+}
+
 func (binary *binaryDecorator) staticallyLinked() bool {
 	return Bool(binary.Properties.Static_executable)
 }
@@ -229,4 +249,15 @@ func (binary *binaryDecorator) testBinary() bool {
 func (binary *binaryDecorator) moduleInfoJSON(ctx ModuleContext, moduleInfoJSON *android.ModuleInfoJSON) {
 	binary.baseCompiler.moduleInfoJSON(ctx, moduleInfoJSON)
 	moduleInfoJSON.Class = []string{"EXECUTABLES"}
+}
+
+func (binary *binaryDecorator) setSymlinkList(ctx ModuleContext) {
+	for _, symlink := range binary.Properties.Symlinks {
+		binary.symlinks = append(binary.symlinks,
+			symlink+String(binary.Properties.Suffix)+ctx.toolchain().ExecutableSuffix())
+	}
+}
+
+func (binary *binaryDecorator) symlinkList() []string {
+	return binary.symlinks
 }

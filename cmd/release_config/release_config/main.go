@@ -33,13 +33,14 @@ func main() {
 	var err error
 	var configs *rc_lib.ReleaseConfigs
 	var json, pb, textproto, inheritance, container bool
-	var hashFile string
+	var hashFile, depsFile string
 	var product, variant string
 	var allMake bool
 	var useBuildVar, allowMissing bool
 	var withVariant bool
 	var guard bool
 	var duplicateFlags bool
+	var expectAconfigValueSet bool
 
 	defaultProduct := os.Getenv("TARGET_PRODUCT")
 	defaultRelease := os.Getenv("TARGET_RELEASE")
@@ -61,6 +62,7 @@ func main() {
 	flag.BoolVar(&allowMissing, "allow-missing", false, "Use trunk_staging values if release not found")
 	flag.StringVar(&outputDir, "out_dir", rc_lib.GetDefaultOutDir(), "basepath for the output. Multiple formats are created")
 	flag.StringVar(&hashFile, "hashfile", "", "path in which to write a hash to determine when inputs have changed")
+	flag.StringVar(&depsFile, "deps-file", "", "path in which to write a makefile containing KATI_extra_file_deps")
 	flag.BoolVar(&textproto, "textproto", false, "write artifacts as text protobuf")
 	flag.BoolVar(&json, "json", false, "write artifacts as json")
 	flag.BoolVar(&pb, "pb", false, "write artifacts as binary protobuf")
@@ -71,6 +73,7 @@ func main() {
 	flag.BoolVar(&guard, "guard", false, "obsolete")
 	flag.BoolVar(&withVariant, "with-variant", false, "include build variant in artifact names")
 	flag.BoolVar(&duplicateFlags, "duplicate-flags", false, "write duplicate flags artifact")
+	flag.BoolVar(&expectAconfigValueSet, "expect-aconfig-value-set", false, "make it an error when there is not an aconfig_value_set module where we expect it to be, or if the names are different")
 
 	flag.Parse()
 
@@ -94,7 +97,7 @@ func main() {
 	if err != nil {
 		panic(err)
 	}
-	configs, err = rc_lib.ReadReleaseConfigMaps(releaseConfigMapPaths, targetRelease, variant, useBuildVar, allowMissing, false)
+	configs, err = rc_lib.ReadReleaseConfigMaps(releaseConfigMapPaths, targetRelease, variant, useBuildVar, allowMissing, false, expectAconfigValueSet)
 	if err != nil {
 		panic(err)
 	}
@@ -176,6 +179,11 @@ func main() {
 			if err := configs.WriteDuplicateFlags(outputDir, product_variant, "pb"); err != nil {
 				panic(err)
 			}
+		}
+	}
+	if depsFile != "" {
+		if err := config.WriteDepsFile(depsFile, configs); err != nil {
+			panic(err)
 		}
 	}
 }

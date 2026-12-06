@@ -26,6 +26,7 @@ import (
 
 	"android/soong/aidl_library"
 	"android/soong/android"
+	"android/soong/cc/config"
 )
 
 func init() {
@@ -75,17 +76,6 @@ func (t *testApexTransitionMutator) Mutate(ctx android.BottomUpMutatorContext, v
 	android.SetProvider(ctx, android.ApexInfoProvider, apexInfo)
 }
 
-// testCcWithConfig runs tests using the prepareForCcTest
-//
-// See testCc for an explanation as to how to stop using this deprecated method.
-//
-// deprecated
-func testCcWithConfig(t *testing.T, config android.Config) *android.TestContext {
-	t.Helper()
-	result := prepareForCcTest.RunTestWithConfig(t, config)
-	return result.TestContext
-}
-
 // testCc runs tests using the prepareForCcTest
 //
 // Do not add any new usages of this, instead use the prepareForCcTest directly as it makes it much
@@ -103,31 +93,6 @@ func testCc(t *testing.T, bp string) *android.TestContext {
 	return result.TestContext
 }
 
-// testCcErrorWithConfig runs tests using the prepareForCcTest
-//
-// See testCc for an explanation as to how to stop using this deprecated method.
-//
-// deprecated
-func testCcErrorWithConfig(t *testing.T, pattern string, config android.Config) {
-	t.Helper()
-
-	prepareForCcTest.
-		ExtendWithErrorHandler(android.FixtureExpectsAtLeastOneErrorMatchingPattern(pattern)).
-		RunTestWithConfig(t, config)
-}
-
-// testCcError runs tests using the prepareForCcTest
-//
-// See testCc for an explanation as to how to stop using this deprecated method.
-//
-// deprecated
-func testCcError(t *testing.T, pattern string, bp string) {
-	t.Helper()
-	config := TestConfig(t.TempDir(), android.Android, nil, bp, nil)
-	testCcErrorWithConfig(t, pattern, config)
-	return
-}
-
 const (
 	coreVariant     = "android_arm64_armv8-a_shared"
 	vendorVariant   = "android_vendor_arm64_armv8-a_shared"
@@ -141,6 +106,7 @@ func TestPrepareForTestWithCcDefaultModules(t *testing.T) {
 	android.GroupFixturePreparers(
 		PrepareForTestWithCcDefaultModules,
 		android.PrepareForTestDisallowNonExistentPaths,
+		android.PrepareForTestWithHostTools("sbox"),
 	).RunTest(t)
 }
 
@@ -321,12 +287,10 @@ func TestDataLibs(t *testing.T) {
 		}
  `
 
-	config := TestConfig(t.TempDir(), android.Android, nil, bp, nil)
-
-	ctx := testCcWithConfig(t, config)
-	testingModule := ctx.ModuleForTests(t, "main_test", "android_arm_armv7-a-neon")
+	result := prepareForCcTest.RunTestWithBp(t, bp)
+	testingModule := result.ModuleForTests(t, "main_test", "android_arm_armv7-a-neon")
 	testBinary := testingModule.Module().(*Module).linker.(*testBinary)
-	outputFiles := testingModule.OutputFiles(ctx, t, "")
+	outputFiles := testingModule.OutputFiles(result.TestContext, t, "")
 	if len(outputFiles) != 1 {
 		t.Errorf("expected exactly one output file. output files: [%s]", outputFiles)
 		return
@@ -558,13 +522,17 @@ func TestDoubleLoadbleDep(t *testing.T) {
 func TestDoubleLoadableDepError(t *testing.T) {
 	t.Parallel()
 	// Check whether an error is emitted when a LLNDK depends on a non-double_loadable lib.
-	testCcError(t, "module \".*\" variant \".*\": link.* \".*\" which is not LL-NDK, VNDK-SP, .*double_loadable", `
+	prepareForCcTest.
+		ExtendWithErrorHandler(android.FixtureExpectsOneErrorPattern(
+			"module \".*\" variant \".*\": link.* \".*\" which is not LL-NDK, VNDK-SP, .*double_loadable",
+		)).RunTestWithBp(t, `
 		cc_library {
 			name: "libllndk",
 			shared_libs: ["libnondoubleloadable"],
 			llndk: {
 				symbol_file: "libllndk.map.txt",
-			}
+			},
+			split_all_variants: true,
 		}
 
 		cc_library {
@@ -575,14 +543,18 @@ func TestDoubleLoadableDepError(t *testing.T) {
 	`)
 
 	// Check whether an error is emitted when a LLNDK depends on a non-double_loadable vendor_available lib.
-	testCcError(t, "module \".*\" variant \".*\": link.* \".*\" which is not LL-NDK, VNDK-SP, .*double_loadable", `
+	prepareForCcTest.
+		ExtendWithErrorHandler(android.FixtureExpectsOneErrorPattern(
+			"module \".*\" variant \".*\": link.* \".*\" which is not LL-NDK, VNDK-SP, .*double_loadable",
+		)).RunTestWithBp(t, `
 		cc_library {
 			name: "libllndk",
 			no_libcrt: true,
 			shared_libs: ["libnondoubleloadable"],
 			llndk: {
 				symbol_file: "libllndk.map.txt",
-			}
+			},
+			split_all_variants: true,
 		}
 
 		cc_library {
@@ -592,13 +564,17 @@ func TestDoubleLoadableDepError(t *testing.T) {
 	`)
 
 	// Check whether an error is emitted when a LLNDK depends on a non-double_loadable indirectly.
-	testCcError(t, "module \".*\" variant \".*\": link.* \".*\" which is not LL-NDK, VNDK-SP, .*double_loadable", `
+	prepareForCcTest.
+		ExtendWithErrorHandler(android.FixtureExpectsOneErrorPattern(
+			`module \".*\" variant \".*\": link.* \".*\" which is not LL-NDK, VNDK-SP, .*double_loadable`,
+		)).RunTestWithBp(t, `
 		cc_library {
 			name: "libllndk",
 			shared_libs: ["libcoreonly"],
 			llndk: {
 				symbol_file: "libllndk.map.txt",
-			}
+			},
+			split_all_variants: true,
 		}
 
 		cc_library {
@@ -614,7 +590,10 @@ func TestDoubleLoadableDepError(t *testing.T) {
 	`)
 
 	// The error is not from 'client' but from 'libllndk'
-	testCcError(t, "module \"libllndk\".* links a library \"libnondoubleloadable\".*double_loadable", `
+	prepareForCcTest.
+		ExtendWithErrorHandler(android.FixtureExpectsOneErrorPattern(
+			"module \"libllndk\".* links a library \"libnondoubleloadable\".*double_loadable",
+		)).RunTestWithBp(t, `
 		cc_library {
 			name: "client",
 			vendor_available: true,
@@ -641,6 +620,7 @@ func TestMakeLinkType(t *testing.T) {
 		cc_library {
 			name: "libvendor",
 			vendor: true,
+			split_all_variants: true,
 		}
 		vndk_prebuilt_shared {
 			name: "prevndk",
@@ -662,7 +642,8 @@ func TestMakeLinkType(t *testing.T) {
 			name: "libllndk",
 			llndk: {
 				symbol_file: "libllndk.map.txt",
-			}
+			},
+			split_all_variants: true,
 		}
 		cc_library {
 			name: "libllndkprivate",
@@ -673,12 +654,13 @@ func TestMakeLinkType(t *testing.T) {
 		}
 		llndk_libraries_txt {
 			name: "llndk.libraries.txt",
+			deps: ["libc", "libdl", "libft2", "libllndk", "libllndkprivate", "libm"],
 		}
+
 	`
 
-	config := TestConfig(t.TempDir(), android.Android, nil, bp, nil)
 	// native:vndk
-	ctx := testCcWithConfig(t, config)
+	result := prepareForCcTest.RunTestWithBp(t, bp)
 
 	vendorVariant27 := "android_vendor.27_arm64_armv8-a_shared"
 
@@ -694,7 +676,7 @@ func TestMakeLinkType(t *testing.T) {
 	}
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {
-			module := ctx.ModuleForTests(t, test.name, test.variant).Module().(*Module)
+			module := result.ModuleForTests(t, test.name, test.variant).Module().(*Module)
 			assertString(t, module.makeLinkType, test.expected)
 		})
 	}
@@ -1723,7 +1705,10 @@ func TestStaticDepsOrderWithStubs(t *testing.T) {
 
 func TestErrorsIfAModuleDependsOnDisabled(t *testing.T) {
 	t.Parallel()
-	testCcError(t, `module "libA" .* depends on disabled module "libB"`, `
+	prepareForCcTest.
+		ExtendWithErrorHandler(android.FixtureExpectsAtLeastOneErrorMatchingPattern(
+			`module "libA" .* depends on disabled module "libB"`,
+		)).RunTestWithBp(t, `
 		cc_library {
 			name: "libA",
 			srcs: ["foo.c"],
@@ -1863,18 +1848,68 @@ func TestAFLFuzzTargetForLinuxHost(t *testing.T) {
 	VerifyAFLFuzzTargetVariant(t, "linux_glibc_x86_64")
 }
 
-// Simple smoke test for the cc_fuzz target that ensures the rule compiles
-// correctly.
 func TestFuzzTarget(t *testing.T) {
 	t.Parallel()
-	ctx := testCc(t, `
+	result := android.GroupFixturePreparers(
+		prepareForCcTest,
+		PrepareForAsanTest,
+	).RunTestWithBp(t, `
 		cc_fuzz {
 			name: "fuzz_smoke_test",
 			srcs: ["foo.c"],
 		}`)
 
-	variant := "android_arm64_armv8-a_fuzzer"
-	ctx.ModuleForTests(t, "fuzz_smoke_test", variant).Rule("cc")
+	variant := "android_arm64_armv8-a_asan_fuzzer"
+	result.ModuleForTests(t, "fuzz_smoke_test", variant).Rule("cc")
+}
+
+func TestFuzzTargetWithCorpusZip(t *testing.T) {
+	t.Parallel()
+	result := android.GroupFixturePreparers(
+		prepareForCcTest,
+		PrepareForAsanTest,
+	).RunTestWithBp(t, `
+		cc_fuzz {
+			name: "fuzz_with_corpus_zip",
+			srcs: ["foo.c"],
+			corpus: ["bar1.txt", "bar2.txt"],
+			corpus_zip: ["my_corpus1.zip", "my_corpus2.zip"],
+		}
+
+		cc_binary_host {
+			name: "zipsync",
+		}
+		cc_binary_host {
+			name: "merge_zips",
+		}
+	`)
+
+	variant := "android_arm64_armv8-a_asan_fuzzer"
+	module := result.ModuleForTests(t, "fuzz_with_corpus_zip", variant)
+
+	expectedZips := []string{"my_corpus1.zip", "my_corpus2.zip"}
+	for _, zipName := range expectedZips {
+		installRule := module.Description("install corpus_zip_unpacked_" + zipName)
+		extraCmds := installRule.Args["extraCmds"]
+		android.AssertStringDoesContain(t, "Command should use zipsync to unpack zip", extraCmds, "zipsync")
+
+		inputs := append(installRule.Inputs.Strings(), installRule.Implicits.Strings()...)
+		hasZip := false
+		for _, input := range inputs {
+			if strings.HasSuffix(input, zipName) {
+				hasZip = true
+				break
+			}
+		}
+		if !hasZip {
+			t.Errorf("Expected corpus archive %q in inputs, but got: %v", zipName, inputs)
+		}
+	}
+
+	expectedFiles := []string{"corpus/bar1.txt", "corpus/bar2.txt"}
+	for _, file := range expectedFiles {
+		module.Output(file)
+	}
 }
 
 func assertString(t *testing.T, got, expected string) {
@@ -1992,7 +2027,7 @@ func TestProductVariableDefaults(t *testing.T) {
 	).RunTestWithBp(t, bp)
 
 	libfoo := result.Module("libfoo", "android_arm64_armv8-a_static").(*Module)
-	android.AssertStringListContains(t, "cppflags", libfoo.flags.Local.CppFlags, "-DBAR")
+	android.AssertStringListContains(t, "cppflags", libfoo.flags.Local.CppFlags.Flags, "-DBAR")
 }
 
 func TestEmptyWholeStaticLibsAllowMissingDependencies(t *testing.T) {
@@ -2066,14 +2101,13 @@ func TestInstallSharedLibs(t *testing.T) {
 		}
 	`
 
-	config := TestConfig(t.TempDir(), android.Android, nil, bp, nil)
-	ctx := testCcWithConfig(t, config)
+	result := prepareForCcTest.RunTestWithBp(t, bp)
 
-	hostBin := ctx.ModuleForTests(t, "bin", config.BuildOSTarget.String()).Description("install")
-	hostShared := ctx.ModuleForTests(t, "libshared", config.BuildOSTarget.String()+"_shared").Description("install")
-	hostRuntime := ctx.ModuleForTests(t, "libruntime", config.BuildOSTarget.String()+"_shared").Description("install")
-	hostTransitive := ctx.ModuleForTests(t, "libtransitive", config.BuildOSTarget.String()+"_shared").Description("install")
-	hostTool := ctx.ModuleForTests(t, "tool", config.BuildOSTarget.String()).Description("install")
+	hostBin := result.ModuleForTests(t, "bin", result.Config.BuildOSTarget.String()).Description("install")
+	hostShared := result.ModuleForTests(t, "libshared", result.Config.BuildOSTarget.String()+"_shared").Description("install")
+	hostRuntime := result.ModuleForTests(t, "libruntime", result.Config.BuildOSTarget.String()+"_shared").Description("install")
+	hostTransitive := result.ModuleForTests(t, "libtransitive", result.Config.BuildOSTarget.String()+"_shared").Description("install")
+	hostTool := result.ModuleForTests(t, "tool", result.Config.BuildOSTarget.String()).Description("install")
 
 	if g, w := hostBin.Implicits.Strings(), hostShared.Output.String(); !android.InList(w, g) {
 		t.Errorf("expected host bin dependency %q, got %q", w, g)
@@ -2095,10 +2129,10 @@ func TestInstallSharedLibs(t *testing.T) {
 		t.Errorf("expected no host bin dependency %q, got %q", w, g)
 	}
 
-	deviceBin := ctx.ModuleForTests(t, "bin", "android_arm64_armv8-a").Description("install")
-	deviceShared := ctx.ModuleForTests(t, "libshared", "android_arm64_armv8-a_shared").Description("install")
-	deviceTransitive := ctx.ModuleForTests(t, "libtransitive", "android_arm64_armv8-a_shared").Description("install")
-	deviceRuntime := ctx.ModuleForTests(t, "libruntime", "android_arm64_armv8-a_shared").Description("install")
+	deviceBin := result.ModuleForTests(t, "bin", "android_arm64_armv8-a").Description("install")
+	deviceShared := result.ModuleForTests(t, "libshared", "android_arm64_armv8-a_shared").Description("install")
+	deviceTransitive := result.ModuleForTests(t, "libtransitive", "android_arm64_armv8-a_shared").Description("install")
+	deviceRuntime := result.ModuleForTests(t, "libruntime", "android_arm64_armv8-a_shared").Description("install")
 
 	if g, w := deviceBin.OrderOnly.Strings(), deviceShared.Output.String(); !android.InList(w, g) {
 		t.Errorf("expected device bin dependency %q, got %q", w, g)
@@ -2493,7 +2527,11 @@ func TestIncludeDirsExporting(t *testing.T) {
 			`),
 			expectedSystemIncludeDirs(`foo/system`),
 			expectedGeneratedHeaders(`.intermediates/genrule_foo/gen/generated_headers/foo/generated_header.h`),
-			expectedOrderOnlyDeps(`.intermediates/genrule_foo/gen/generated_headers/foo/generated_header.h`),
+			expectedOrderOnlyDeps(`
+				cc_include_dir_foo_standard
+				cc_include_dir_foo_system
+				.intermediates/genrule_foo/gen/generated_headers/foo/generated_header.h
+			`),
 		)
 
 		bar := ctx.ModuleForTests(t, "libbar", "android_arm64_armv8-a_shared").Module()
@@ -2504,7 +2542,11 @@ func TestIncludeDirsExporting(t *testing.T) {
 			`),
 			expectedSystemIncludeDirs(`bar/system`),
 			expectedGeneratedHeaders(`.intermediates/genrule_bar/gen/generated_headers/bar/generated_header.h`),
-			expectedOrderOnlyDeps(`.intermediates/genrule_bar/gen/generated_headers/bar/generated_header.h`),
+			expectedOrderOnlyDeps(`
+				cc_include_dir_bar_standard
+				cc_include_dir_bar_system
+				.intermediates/genrule_bar/gen/generated_headers/bar/generated_header.h
+			`),
 		)
 	})
 
@@ -2539,7 +2581,11 @@ func TestIncludeDirsExporting(t *testing.T) {
 			`),
 			expectedSystemIncludeDirs(`foo/system`),
 			expectedGeneratedHeaders(`.intermediates/genrule_foo/gen/generated_headers/foo/generated_header.h`),
-			expectedOrderOnlyDeps(`.intermediates/genrule_foo/gen/generated_headers/foo/generated_header.h`),
+			expectedOrderOnlyDeps(`
+				cc_include_dir_foo_standard
+				cc_include_dir_foo_system
+				.intermediates/genrule_foo/gen/generated_headers/foo/generated_header.h
+			`),
 		)
 
 		bar := ctx.ModuleForTests(t, "libbar", "android_arm64_armv8-a_shared").Module()
@@ -2559,6 +2605,10 @@ func TestIncludeDirsExporting(t *testing.T) {
 				.intermediates/genrule_bar/gen/generated_headers/bar/generated_header.h
 			`),
 			expectedOrderOnlyDeps(`
+				cc_include_dir_bar_standard
+				cc_include_dir_bar_system
+				cc_include_dir_foo_standard
+				cc_include_dir_foo_system
 				.intermediates/genrule_foo/gen/generated_headers/foo/generated_header.h
 				.intermediates/genrule_bar/gen/generated_headers/bar/generated_header.h
 			`),
@@ -2692,7 +2742,7 @@ func TestIncludeDirectoryOrdering(t *testing.T) {
 
 	expectedTargetNDKFlags := []string{
 		"-target",
-		"armv7a-linux-androideabi21",
+		"armv7a-linux-androideabi23",
 	}
 
 	expectedTargetPlatformFlags := []string{
@@ -2738,16 +2788,14 @@ func TestIncludeDirectoryOrdering(t *testing.T) {
 
 	cflags := []string{"-Werror", "-std=candcpp"}
 	cstd := []string{"-std=gnu23", "-std=conly"}
-	cppstd := []string{"-std=gnu++20", "-std=cpp", "-fno-rtti"}
+	cppstd := []string{"-std=gnu++23", "-std=cpp", "-fno-rtti"}
 
 	lastNDKFlags := []string{
 		"--sysroot",
 		"out/soong/ndk/sysroot",
 	}
 
-	lastPlatformIncludes := []string{
-		"${config.CommonGlobalIncludes}",
-	}
+	lastPlatformIncludes := config.CommonGlobalIncludeDirs()
 
 	testCases := []struct {
 		name             string
@@ -3139,13 +3187,13 @@ func TestStrippedAllOutputFile(t *testing.T) {
 			dist: {
 				targets: [ "dist_target" ],
 				tag: "stripped_all",
-			}
+			},
+			split_all_variants: true,
 		}
  `
-	config := TestConfig(t.TempDir(), android.Android, nil, bp, nil)
-	ctx := testCcWithConfig(t, config)
-	testingModule := ctx.ModuleForTests(t, "test_lib", "android_arm_armv7-a-neon_shared")
-	outputFile := testingModule.OutputFiles(ctx, t, "stripped_all")
+	result := prepareForCcTest.RunTestWithBp(t, bp)
+	testingModule := result.ModuleForTests(t, "test_lib", "android_arm_armv7-a-neon_shared")
+	outputFile := testingModule.OutputFiles(result.TestContext, t, "stripped_all")
 	if !strings.HasSuffix(outputFile.Strings()[0], "/stripped_all/test_lib.so") {
 		t.Errorf("Unexpected output file: %s", outputFile.Strings()[0])
 		return
@@ -3295,4 +3343,84 @@ func TestDeviceDataDepOfHostTest(t *testing.T) {
 			variables.Platform_version_active_codenames = []string{"UpsideDownCake", "Tiramisu"}
 		}),
 	).RunTestWithBp(t, bp)
+}
+
+func TestExtraExportIncludeDirsDeps(t *testing.T) {
+	t.Parallel()
+	result := prepareForCcTest.RunTestWithBp(t, `
+		cc_library_headers {
+			name: "headers",
+			export_include_dirs: ["my_include"],
+			extra_export_include_dirs_deps: ["my_include/extra.txt"],
+		}
+
+		cc_library {
+			name: "libfoo",
+			srcs: ["foo.c"],
+			header_libs: ["headers"],
+		}
+
+		cc_library {
+			name: "libbar",
+			srcs: ["bar.c"],
+			export_include_dirs: ["bar_include"],
+			extra_export_include_dirs_deps: ["bar_include/extra2.txt"],
+		}
+	`)
+
+	headers := result.ModuleForTests(t, "headers", "android_arm64_armv8-a").Module()
+	headersInfo, _ := android.OtherModuleProvider(result, headers, FlagExporterInfoProvider)
+	android.AssertStringListContains(t, "headers exported deps", headersInfo.Deps.Strings(), "my_include/extra.txt")
+
+	fooCc := result.ModuleForTests(t, "libfoo", "android_arm64_armv8-a_static").Rule("cc")
+	android.AssertStringListContains(t, "libfoo orderOnlys", fooCc.OrderOnly.Strings(), "my_include/extra.txt")
+
+	barCc := result.ModuleForTests(t, "libbar", "android_arm64_armv8-a_static").Rule("cc")
+	android.AssertStringListContains(t, "libbar implicits", barCc.Implicits.Strings(), "bar_include/extra2.txt")
+}
+
+func TestExtraExportIncludeDirsDeps_Error(t *testing.T) {
+	t.Parallel()
+	prepareForCcTest.
+		ExtendWithErrorHandler(android.FixtureExpectsOneErrorPattern(
+			`extra_export_include_dirs_deps: other_dir/extra.txt must be a subdirectory of one of the export_include_dirs`,
+		)).
+		RunTestWithBp(t, `
+			cc_library_headers {
+				name: "headers",
+				export_include_dirs: ["my_include"],
+				extra_export_include_dirs_deps: ["other_dir/extra.txt"],
+			}
+		`)
+}
+
+func TestExtraIncludeDirDeps(t *testing.T) {
+	t.Parallel()
+	result := prepareForCcTest.RunTestWithBp(t, `
+		cc_library {
+			name: "libfoo",
+			srcs: ["foo.c"],
+			local_include_dirs: ["my_include"],
+			extra_include_dir_deps: ["my_include/extra.txt"],
+		}
+	`)
+
+	fooCc := result.ModuleForTests(t, "libfoo", "android_arm64_armv8-a_static").Rule("cc")
+	android.AssertStringListContains(t, "libfoo implicits", fooCc.Implicits.Strings(), "my_include/extra.txt")
+}
+
+func TestExtraIncludeDirDeps_Error(t *testing.T) {
+	t.Parallel()
+	prepareForCcTest.
+		ExtendWithErrorHandler(android.FixtureExpectsOneErrorPattern(
+			`extra_include_dir_deps: All entries must be files from an include directory: other_dir/extra.txt`,
+		)).
+		RunTestWithBp(t, `
+			cc_library {
+				name: "libfoo",
+				srcs: ["foo.c"],
+				local_include_dirs: ["my_include"],
+				extra_include_dir_deps: ["other_dir/extra.txt"],
+			}
+		`)
 }

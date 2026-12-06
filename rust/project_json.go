@@ -17,7 +17,7 @@ package rust
 import (
 	"encoding/json"
 	"fmt"
-	"strings"
+	"path/filepath"
 
 	"github.com/google/blueprint/proptools"
 
@@ -86,14 +86,14 @@ type rustProjectIncludeDirs struct {
 // crateInfo is used during the processing to keep track of the known crates.
 type crateInfo struct {
 	Idx    int            // Index of the crate in rustProjectJson.Crates slice.
-	Deps   map[string]int // The keys are the module names and not the crate names.
+	Deps   map[string]int // The keys are the unique module keys (name:sourceroot) and not the crate names.
 	Device bool           // True if the crate at idx was a device crate
 }
 
 type projectGeneratorSingleton struct {
 	project        rustProjectJson
 	targetMappings rustTargetMappingsJson
-	knownCrates    map[string]crateInfo // Keys are module names.
+	knownCrates    map[string]crateInfo // Keys are unique module keys (name:sourceroot).
 }
 
 func rustProjectGeneratorSingleton() android.Singleton {
@@ -121,7 +121,8 @@ func (singleton *projectGeneratorSingleton) mergeDependencies(ctx android.Single
 		}
 		// For unknown dependency, add it first.
 		var childId int
-		cInfo, known := singleton.knownCrates[child.Name()]
+		childKey := child.Name() + ":" + rustInfo.CompilerInfo.CrateRootPath.String()
+		cInfo, known := singleton.knownCrates[childKey]
 		if !known {
 			childId, ok = singleton.addCrate(ctx, child, rustInfo, commonInfo)
 			if !ok {
@@ -131,11 +132,11 @@ func (singleton *projectGeneratorSingleton) mergeDependencies(ctx android.Single
 			childId = cInfo.Idx
 		}
 		// Is this dependency known already?
-		if _, ok = deps[child.Name()]; ok {
+		if _, ok = deps[childKey]; ok {
 			return
 		}
 		crate.Deps = append(crate.Deps, rustProjectDep{Crate: childId, Name: rustInfo.CompilerInfo.CrateName})
-		deps[child.Name()] = childId
+		deps[childKey] = childId
 	})
 }
 
@@ -148,6 +149,9 @@ func isModuleSupported(ctx android.SingletonContext, module android.ModuleProxy)
 	}
 	commonInfo := android.OtherModuleProviderOrDefault(ctx, module, android.CommonModuleInfoProvider)
 	if !commonInfo.Enabled {
+		return nil, nil, false
+	}
+	if info.CompilerInfo == nil || info.CompilerInfo.CrateRootPath == nil {
 		return nil, nil, false
 	}
 	return info, commonInfo, true
@@ -171,9 +175,9 @@ func (singleton *projectGeneratorSingleton) addCrate(ctx android.SingletonContex
 
 	var rootmodule = rustInfo.CompilerInfo.CrateRootPath.String()
 	include_dir := []string{ctx.ModuleDir(module)}
-	// Aidl generates rust files so we include those files in the include_dir parameter.
-	if strings.Contains(rootmodule, "aidl") {
-		include_dir = append(include_dir, rootmodule)
+	// If the crate source root is a WritablePath (i.e., a generated file), include its directory in the include_dirs.
+	if _, ok := rustInfo.CompilerInfo.CrateRootPath.(android.WritablePath); ok {
+		include_dir = append(include_dir, filepath.Dir(rootmodule))
 	}
 	crate := rustProjectCrate{
 		DisplayName:    module.Name(),
@@ -200,15 +204,16 @@ func (singleton *projectGeneratorSingleton) addCrate(ctx android.SingletonContex
 
 	singleton.mergeDependencies(ctx, module, &crate, deps)
 
+	key := module.Name() + ":" + rootmodule
 	var idx int
-	if cInfo, ok := singleton.knownCrates[module.Name()]; ok {
+	if cInfo, ok := singleton.knownCrates[key]; ok {
 		idx = cInfo.Idx
 		singleton.project.Crates[idx] = crate
 	} else {
 		idx = len(singleton.project.Crates)
 		singleton.project.Crates = append(singleton.project.Crates, crate)
 	}
-	singleton.knownCrates[module.Name()] = crateInfo{Idx: idx, Deps: deps, Device: commonInfo.Target.Os.Class == android.Device}
+	singleton.knownCrates[key] = crateInfo{Idx: idx, Deps: deps, Device: commonInfo.Target.Os.Class == android.Device}
 	if rustInfo.CompilerInfo.BuildTarget != nil {
 		buildVariant := "user"
 		if ctx.Config().Eng() {
@@ -237,8 +242,10 @@ func (singleton *projectGeneratorSingleton) appendCrateAndDependencies(ctx andro
 	if !ok {
 		return
 	}
+	rootmodule := rustInfo.CompilerInfo.CrateRootPath.String()
+	key := module.Name() + ":" + rootmodule
 	// If we have seen this crate already; merge any new dependencies.
-	if cInfo, ok := singleton.knownCrates[module.Name()]; ok {
+	if cInfo, ok := singleton.knownCrates[key]; ok {
 		// If we have a new device variant, override the old one
 		if !cInfo.Device && commonInfo.Target.Os.Class == android.Device {
 			singleton.addCrate(ctx, module, rustInfo, commonInfo)

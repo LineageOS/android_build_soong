@@ -174,7 +174,7 @@ func RelativeToCwd(path string) (string, error) {
 		return "", err
 	}
 	if strings.HasPrefix(path, "../") {
-		return "", fmt.Errorf("Could not make path relative to current working directory: " + path)
+		return "", fmt.Errorf("Could not make path relative to current working directory: %s", path)
 	}
 	return path, nil
 }
@@ -1594,7 +1594,7 @@ type ifCallParser struct{}
 func (p *ifCallParser) parse(ctx *parseContext, node mkparser.Node, args *mkparser.MakeString) starlarkExpr {
 	words := args.Split(",")
 	if len(words) != 2 && len(words) != 3 {
-		return ctx.newBadExpr(node, "if function should have 2 or 3 arguments, found "+strconv.Itoa(len(words)))
+		return ctx.newBadExpr(node, "if function should have 2 or 3 arguments, found %d", len(words))
 	}
 	condition := ctx.parseMakeString(node, words[0])
 	ifTrue := ctx.parseMakeString(node, words[1])
@@ -1625,7 +1625,7 @@ type ifCallNodeParser struct{}
 func (p *ifCallNodeParser) parse(ctx *parseContext, node mkparser.Node, args *mkparser.MakeString) []starlarkNode {
 	words := args.Split(",")
 	if len(words) != 2 && len(words) != 3 {
-		return []starlarkNode{ctx.newBadNode(node, "if function should have 2 or 3 arguments, found "+strconv.Itoa(len(words)))}
+		return []starlarkNode{ctx.newBadNode(node, "if function should have 2 or 3 arguments, found %d", len(words))}
 	}
 
 	ifn := &ifNode{expr: ctx.parseMakeString(node, words[0])}
@@ -1662,7 +1662,7 @@ type foreachCallParser struct{}
 func (p *foreachCallParser) parse(ctx *parseContext, node mkparser.Node, args *mkparser.MakeString) starlarkExpr {
 	words := args.Split(",")
 	if len(words) != 3 {
-		return ctx.newBadExpr(node, "foreach function should have 3 arguments, found "+strconv.Itoa(len(words)))
+		return ctx.newBadExpr(node, "foreach function should have 3 arguments, found %d", len(words))
 	}
 	if !words[0].Const() || words[0].Empty() || !identifierFullMatchRegex.MatchString(words[0].Strings[0]) {
 		return ctx.newBadExpr(node, "first argument to foreach function must be a simple string identifier")
@@ -1741,7 +1741,7 @@ type foreachCallNodeParser struct{}
 func (p *foreachCallNodeParser) parse(ctx *parseContext, node mkparser.Node, args *mkparser.MakeString) []starlarkNode {
 	words := args.Split(",")
 	if len(words) != 3 {
-		return []starlarkNode{ctx.newBadNode(node, "foreach function should have 3 arguments, found "+strconv.Itoa(len(words)))}
+		return []starlarkNode{ctx.newBadNode(node, "foreach function should have 3 arguments, found %d", len(words))}
 	}
 	if !words[0].Const() || words[0].Empty() || !identifierFullMatchRegex.MatchString(words[0].Strings[0]) {
 		return []starlarkNode{ctx.newBadNode(node, "first argument to foreach function must be a simple string identifier")}
@@ -1866,7 +1866,7 @@ type mathComparisonCallParser struct {
 func (p *mathComparisonCallParser) parse(ctx *parseContext, node mkparser.Node, args *mkparser.MakeString) starlarkExpr {
 	parsedArgs, err := parseIntegerArguments(ctx, node, args, 2)
 	if err != nil {
-		return ctx.newBadExpr(node, err.Error())
+		return ctx.newBadExpr(node, "%s", err.Error())
 	}
 	return &binaryOpExpr{
 		left:       parsedArgs[0],
@@ -1883,7 +1883,7 @@ type mathMaxOrMinCallParser struct {
 func (p *mathMaxOrMinCallParser) parse(ctx *parseContext, node mkparser.Node, args *mkparser.MakeString) starlarkExpr {
 	parsedArgs, err := parseIntegerArguments(ctx, node, args, 2)
 	if err != nil {
-		return ctx.newBadExpr(node, err.Error())
+		return ctx.newBadExpr(node, "%s", err.Error())
 	}
 	return &callExpr{
 		object:     nil,

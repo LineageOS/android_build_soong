@@ -19,6 +19,7 @@ import (
 	"strings"
 
 	"android/soong/android"
+	"android/soong/cc/config"
 
 	"github.com/google/blueprint"
 )
@@ -81,7 +82,7 @@ func (afdo *afdo) flags(ctx ModuleContext, flags Flags) Flags {
 
 	if afdo.Properties.Afdo || afdo.Properties.AfdoDep {
 		// Emit additional debug info for AutoFDO
-		flags.Local.CFlags = append([]string{"-fdebug-info-for-profiling"}, flags.Local.CFlags...)
+		flags.Local.CFlags = flags.Local.CFlags.PrependNoDeps("-fdebug-info-for-profiling")
 		// We use `-funique-internal-linkage-names` to associate profiles to the right internal
 		// functions. This option should be used before generating a profile. Because a profile
 		// generated for a binary without unique names doesn't work well building a binary with
@@ -93,52 +94,50 @@ func (afdo *afdo) flags(ctx ModuleContext, flags Flags) Flags {
 		// 2. Collect an AutoFDO profile for the binary.
 		// 3. Make the profile searchable by the build system. So it's used the next time the binary
 		//	  is built.
-		flags.Local.CFlags = append([]string{"-funique-internal-linkage-names"}, flags.Local.CFlags...)
+		flags.Local.CFlags = flags.Local.CFlags.PrependNoDeps("-funique-internal-linkage-names")
 		// Flags for Flow Sensitive AutoFDO
-		flags.Local.CFlags = append([]string{"-mllvm", "-enable-fs-discriminator=true"}, flags.Local.CFlags...)
-		flags.Local.LdFlags = append([]string{"-Wl,-mllvm,-enable-fs-discriminator=true"}, flags.Local.LdFlags...)
+		flags.Local.CFlags = flags.Local.CFlags.PrependNoDeps("-mllvm", "-enable-fs-discriminator=true")
+		flags.Local.LdFlags = flags.Local.LdFlags.PrependNoDeps("-Wl,-mllvm,-enable-fs-discriminator=true")
 		// TODO(b/266595187): Remove the following feature once it is enabled in LLVM by default.
-		flags.Local.CFlags = append([]string{"-mllvm", "-improved-fs-discriminator=true"}, flags.Local.CFlags...)
-		flags.Local.LdFlags = append([]string{"-Wl,-mllvm,-improved-fs-discriminator=true"}, flags.Local.LdFlags...)
+		flags.Local.CFlags = flags.Local.CFlags.PrependNoDeps("-mllvm", "-improved-fs-discriminator=true")
+		flags.Local.LdFlags = flags.Local.LdFlags.PrependNoDeps("-Wl,-mllvm,-improved-fs-discriminator=true")
 	}
 	if fdoProfileInfo, ok := getFdoProfileInfoFromDep(ctx); ok && fdoProfileInfo.Path != nil {
-		fdoProfilePath := fdoProfileInfo.Path.String()
+		fdoProfilePath := fdoProfileInfo.Path
 		// The flags are prepended to allow overriding.
-		profileUseFlag := fmt.Sprintf(afdoFlagsFormat, fdoProfilePath)
-		if !fdoProfileInfo.IncompleteCoverage {
-			profileUseFlag += " -fprofile-sample-accurate"
-		} else {
-			profileUseFlag += " -fno-profile-sample-accurate"
+		profileUseFlag := config.FlagsWithDeps{
+			Flags: []string{fmt.Sprintf(afdoFlagsFormat, fdoProfilePath)},
+			Deps:  []android.Path{fdoProfilePath},
 		}
-		flags.Local.CFlags = append([]string{profileUseFlag}, flags.Local.CFlags...)
+		if !fdoProfileInfo.IncompleteCoverage {
+			profileUseFlag = profileUseFlag.AppendNoDeps(" -fprofile-sample-accurate")
+		} else {
+			profileUseFlag = profileUseFlag.AppendNoDeps(" -fno-profile-sample-accurate")
+		}
+		flags.Local.CFlags = flags.Local.CFlags.Prepend(profileUseFlag)
 		// Salvage stale profile by fuzzy matching and use the remapped location for sample profile query.
-		flags.Local.CFlags = append([]string{"-mllvm", "--salvage-stale-profile=true"}, flags.Local.CFlags...)
-		flags.Local.CFlags = append([]string{"-mllvm", "--salvage-stale-profile-max-callsites=2000"}, flags.Local.CFlags...)
+		flags.Local.CFlags = flags.Local.CFlags.PrependNoDeps("-mllvm", "--salvage-stale-profile=true")
+		flags.Local.CFlags = flags.Local.CFlags.PrependNoDeps("-mllvm", "--salvage-stale-profile-max-callsites=2000")
 		// Salvage stale profile by fuzzy matching renamed functions.
 		// FIXME(yikong): Disabled due to producing non-deterministic output when used along with
 		// --salvage-stale-profile.
 		// flags.Local.CFlags = append([]string{"-mllvm", "--salvage-unused-profile=true"}, flags.Local.CFlags...)
-		flags.Local.LdFlags = append([]string{profileUseFlag, "-Wl,-mllvm,-no-warn-sample-unused=true"}, flags.Local.LdFlags...)
+		flags.Local.LdFlags = flags.Local.LdFlags.PrependNoDeps("-Wl,-mllvm,-no-warn-sample-unused=true")
+		flags.Local.LdFlags = flags.Local.LdFlags.Prepend(profileUseFlag)
 		// Enable Machine Function Splitting on ARM64.
 		if ctx.Config().GetBuildFlagBool("RELEASE_BUILD_AFDO_ENABLE_MFS") {
 			if ctx.Arch().ArchType == android.Arm64 {
-				flags.Local.CFlags = append([]string{"-fsplit-machine-functions"}, flags.Local.CFlags...)
-				flags.Local.LdFlags = append([]string{"-Wl,-mllvm,-enable-split-machine-functions"}, flags.Local.LdFlags...)
+				flags.Local.CFlags = flags.Local.CFlags.PrependNoDeps("-fsplit-machine-functions")
+				flags.Local.LdFlags = flags.Local.LdFlags.PrependNoDeps("-Wl,-mllvm,-enable-split-machine-functions")
 			}
 		}
 		// Use extended TSP for basic block placement.
 		if ctx.Config().GetBuildFlagBool("RELEASE_BUILD_AFDO_ENABLE_EXT_TSP") {
 			if ctx.Arch().ArchType == android.Arm64 {
-				flags.Local.CFlags = append([]string{"-mllvm", "-enable-ext-tsp-block-placement=1"}, flags.Local.CFlags...)
-				flags.Local.LdFlags = append([]string{"-Wl,-mllvm,-enable-ext-tsp-block-placement=1"}, flags.Local.LdFlags...)
+				flags.Local.CFlags = flags.Local.CFlags.PrependNoDeps("-mllvm", "-enable-ext-tsp-block-placement=1")
+				flags.Local.LdFlags = flags.Local.LdFlags.PrependNoDeps("-Wl,-mllvm,-enable-ext-tsp-block-placement=1")
 			}
 		}
-
-		// Update CFlagsDeps and LdFlagsDeps so the module is rebuilt
-		// if profileFile gets updated
-		pathForSrc := android.PathForSource(ctx, fdoProfilePath)
-		flags.CFlagsDeps = append(flags.CFlagsDeps, pathForSrc)
-		flags.LdFlagsDeps = append(flags.LdFlagsDeps, pathForSrc)
 	}
 
 	return flags
@@ -162,7 +161,7 @@ func afdoPropagateViaDepTag(tag blueprint.DependencyTag) bool {
 	if isLibTag {
 		return libTag.static()
 	} else {
-		return tag == objDepTag || tag == reuseObjTag || tag == staticVariantTag
+		return tag == objDepTag || tag == reuseObjTag || tag == staticVariantTag || tag == bundleDepTag
 	}
 }
 
@@ -201,6 +200,10 @@ func (a *afdoTransitionMutator) OutgoingTransition(ctx android.OutgoingTransitio
 			return ""
 		}
 
+		if m.bundleStatic() {
+			return ""
+		}
+
 		return encodeTarget(ctx.Module().Name())
 	}
 	return ""
@@ -221,7 +224,7 @@ func (a *afdoTransitionMutator) Mutate(ctx android.BottomUpMutatorContext, varia
 		if variation == "" {
 			// The empty variation is either a module that has enabled AFDO for itself, or the non-AFDO
 			// variant of a dependency.
-			if m.afdo.afdoEnabled() && !m.staticLibrary() && !m.Host() {
+			if m.afdo.afdoEnabled() && !m.staticLibrary() && !m.bundleStatic() && !m.Host() {
 				m.afdo.addDep(ctx, ctx.ModuleName())
 			}
 		} else {

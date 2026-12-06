@@ -15,9 +15,16 @@
 package build
 
 import (
+	"bytes"
 	"context"
+	"fmt"
 	"io"
 	"os"
+	"runtime"
+	"strconv"
+	"sync/atomic"
+
+	"github.com/google/blueprint/syncmap"
 
 	"android/soong/ui/execution_metrics"
 	"android/soong/ui/logger"
@@ -25,6 +32,8 @@ import (
 	soong_metrics_proto "android/soong/ui/metrics/metrics_proto"
 	"android/soong/ui/status"
 	"android/soong/ui/tracer"
+
+	"google.golang.org/protobuf/proto"
 )
 
 // Context combines a context.Context, logger.Logger, and terminal.Writer.
@@ -41,14 +50,11 @@ type ContextImpl struct {
 	Writer io.Writer
 	Status *status.Status
 
-	Thread tracer.Thread
 	Tracer tracer.Tracer
 
 	CriticalPath *status.CriticalPath
 
 	SigNumFunc func() os.Signal
-
-	RBEProxyCmd *Cmd
 
 	FinalStdout []string
 }
@@ -57,14 +63,38 @@ func (c *ContextImpl) PrintFinal(s string) {
 	c.FinalStdout = append(c.FinalStdout, s)
 }
 
+var (
+	routineIDMap  syncmap.SyncMap[uint64, tracer.Thread]
+	nextRoutineID atomic.Uint64
+)
+
+func getThreadID() tracer.Thread {
+	var buf [64]byte
+	n := runtime.Stack(buf[:], false)
+	// Header format: "goroutine 1 [running]:..."
+	idStr := bytes.TrimPrefix(buf[:n], []byte("goroutine "))
+	idStr = idStr[:bytes.IndexByte(idStr, ' ')]
+	goroutineID, err := strconv.ParseUint(string(idStr), 10, 64)
+	if err != nil {
+		panic(fmt.Sprintf("failed to parse goroutine ID from %q: %v", idStr, err))
+	}
+
+	thread, _ := routineIDMap.LoadOrCompute(goroutineID, func() tracer.Thread {
+		return tracer.Thread(nextRoutineID.Add(1))
+	})
+	return thread
+}
+
 // BeginTrace starts a new Duration Event.  Call End on the returned TraceEvent
 // to end the Event.
 func (c *ContextImpl) BeginTrace(name, desc string) *TraceEvent {
+	thread := getThreadID()
 	e := &TraceEvent{
-		c: c,
+		c:      c,
+		Thread: thread,
 	}
 	if c.Tracer != nil {
-		c.Tracer.Begin(desc, c.Thread)
+		c.Tracer.Begin(desc, thread)
 	}
 	if c.Metrics != nil {
 		e.Event = c.Metrics.Begin(name, desc)
@@ -73,13 +103,14 @@ func (c *ContextImpl) BeginTrace(name, desc string) *TraceEvent {
 }
 
 type TraceEvent struct {
-	c *ContextImpl
+	c      *ContextImpl
+	Thread tracer.Thread
 	*metrics.Event
 }
 
 func (e *TraceEvent) End() {
 	if e.c.Tracer != nil {
-		e.c.Tracer.End(e.c.Thread)
+		e.c.Tracer.End(e.Thread)
 	}
 	if e.c.Metrics != nil {
 		e.Event.End()
@@ -89,7 +120,7 @@ func (e *TraceEvent) End() {
 // CompleteTrace writes a trace with a beginning and end times.
 func (c *ContextImpl) CompleteTrace(name, desc string, begin, end uint64) {
 	if c.Tracer != nil {
-		c.Tracer.Complete(desc, c.Thread, begin, end)
+		c.Tracer.Complete(desc, getThreadID(), begin, end)
 	}
 	if c.Metrics != nil {
 		realTime := end - begin
@@ -123,4 +154,16 @@ type ExecutionMetricsEventAdaptor struct {
 // End adapts the TraceEvent.End method to match the execution_metrics.Event interface.
 func (e ExecutionMetricsEventAdaptor) End() {
 	e.TraceEvent.End()
+}
+
+func (c *ContextImpl) RecordBuildActionMetrics() {
+	if c.Status == nil || c.Metrics == nil {
+		return
+	}
+	counts := c.Status.Counts()
+	c.Metrics.SetBuildActionMetrics(&soong_metrics_proto.BuildActionMetrics{
+		Total:    proto.Uint64(uint64(counts.TotalActions)),
+		Finished: proto.Uint64(uint64(counts.FinishedActions)),
+		Failed:   proto.Uint64(uint64(counts.FailedActions)),
+	})
 }

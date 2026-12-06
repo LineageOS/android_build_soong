@@ -97,3 +97,44 @@ func TestJavaFuzz(t *testing.T) {
 			expected, fooJniFilePaths.Strings())
 	}
 }
+
+func TestJavaFuzzWithCorpusZip(t *testing.T) {
+	t.Parallel()
+	result := prepForJavaFuzzTest.RunTestWithBp(t, `
+		java_fuzz {
+			name: "foo",
+			srcs: ["a.java"],
+			host_supported: true,
+			device_supported: false,
+			corpus: ["standalone_corpus1.txt", "standalone_corpus2.txt"],
+			corpus_zip: ["my_corpus1.zip", "my_corpus2.zip"],
+		}
+	`)
+
+	osCommonTarget := result.Config.BuildOSCommonTarget.String()
+	module := result.ModuleForTests(t, "foo", osCommonTarget)
+
+	expectedZips := []string{"my_corpus1.zip", "my_corpus2.zip"}
+	for _, zipName := range expectedZips {
+		installRule := module.Description("install corpus_zip_unpacked_" + zipName)
+		extraCmds := installRule.Args["extraCmds"]
+		android.AssertStringDoesContain(t, "Command should use zipsync to unpack zip", extraCmds, "zipsync")
+	}
+
+	ctx := result.TestContext
+	foo := ctx.ModuleForTests(t, "foo", osCommonTarget).Module().(*JavaFuzzTest)
+
+	expectedFiles := []string{"standalone_corpus1.txt", "standalone_corpus2.txt"}
+	for _, file := range expectedFiles {
+		found := false
+		for _, c := range foo.fuzzPackagedModule.Corpus {
+			if c.Base() == file {
+				found = true
+				break
+			}
+		}
+		if !found {
+			t.Errorf("expected corpus file %s not found in fuzzPackagedModule.Corpus", file)
+		}
+	}
+}

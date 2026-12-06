@@ -26,6 +26,7 @@ import (
 	"text/template"
 
 	"android/soong/elf"
+	"android/soong/ui/bonsai"
 	"android/soong/ui/metrics"
 )
 
@@ -43,10 +44,7 @@ func SetupOutDir(ctx Context, config Config) {
 	ensureEmptyFileExists(ctx, filepath.Join(config.OutDir(), ".out-dir"))
 
 	if buildDateTimeFile, ok := config.environ.Get("BUILD_DATETIME_FILE"); ok {
-		err := os.WriteFile(buildDateTimeFile, []byte(config.buildDateTime), 0666) // a+rw
-		if err != nil {
-			ctx.Fatalln("Failed to write BUILD_DATETIME to file:", err)
-		}
+		writeValueIfChanged(ctx, buildDateTimeFile, config.buildDateTime)
 	} else {
 		ctx.Fatalln("Missing BUILD_DATETIME_FILE")
 	}
@@ -104,6 +102,8 @@ builddir = {{.OutDir}}
 {{end -}}
 pool highmem_pool
  depth = {{.HighmemParallel}}
+pool midmem_pool
+ depth = {{.MidmemParallel}}
 {{if and (not .SkipKatiNinja) .HasKatiSuffix}}
 subninja {{.KatiBuildNinjaFile}}
 subninja {{.KatiPackageNinjaFile}}
@@ -307,38 +307,11 @@ func Build(ctx Context, config Config) {
 
 	what := evaluateWhatToRun(config, ctx.Verboseln)
 
-	rbeCh := make(chan bool)
-	var rbePanic any
-	if config.StartReproxy() {
-		cleanupRBELogsDir(ctx, config)
-		checkRBERequirements(ctx, config)
-		go func() {
-			defer func() {
-				rbePanic = recover()
-				close(rbeCh)
-			}()
-			startReproxy(ctx, config)
-		}()
-		defer DumpRBEMetrics(ctx, config, filepath.Join(config.LogsDir(), "rbe_metrics.pb"))
-	} else if config.StartRBEproxy() {
-		cleanupRBELogsDir(ctx, config)
-		checkRBERequirements(ctx, config)
-		go func() {
-			defer func() {
-				rbePanic = recover()
-				close(rbeCh)
-			}()
-			startRBEproxy(ctx, config)
-		}()
-		defer DumpRBEMetrics(ctx, config, filepath.Join(config.LogsDir(), "rbe_metrics.pb"))
-	} else {
-		close(rbeCh)
-	}
+	daemons := make(daemonSlice, 0, 3)
+	startDaemons(ctx, config, &daemons)
 
-	if config.RunCIPDProxyServer() && shouldRunCIPDProxy(ctx, config) {
-		cipdProxy := startCIPDProxyServer(ctx, config)
-		defer cipdProxy.Stop(ctx)
-	}
+	// Make sure we stop/collect them all on the way out.
+	defer daemons.stopAll(ctx)
 
 	CollectEarlyReleaseConfig(ctx, config, mapsCh)
 	if what&RunProductConfig != 0 {
@@ -350,6 +323,7 @@ func Build(ctx Context, config Config) {
 	}
 
 	// Everything below here depends on product config.
+	ConfigJavaEnvironment(ctx, config.configImpl)
 
 	// Write SOONG_USE_PARTIAL_COMPILE so it can be sourced by rules that use it.
 	shFile := config.DeviceUsePartialCompile()
@@ -377,7 +351,16 @@ func Build(ctx Context, config Config) {
 	// the packaging step. Also, the kati suffix is used for the combined ninja file.
 	genKatiSuffix(ctx, config)
 
+	// When USE_RBEPROXY=false and SOONG_BOOTSTRAP_WITH_RBE, "creshelper" needs to have finished
+	// its initialization before we run soong_build.
+	daemons.ensureRunning(ctx, config)
+
 	if what&RunSoong != 0 {
+		func() {
+			e := ctx.BeginTrace(metrics.Total, "bonsai_generator")
+			defer e.End()
+			bonsai.RunGenerator(ctx, config)
+		}()
 		runSoong(ctx, config, what&RunBuildTests != 0)
 	}
 
@@ -405,29 +388,68 @@ func Build(ctx Context, config Config) {
 		testForDanglingRules(ctx, config)
 	}
 
-	<-rbeCh
-	if rbePanic != nil {
-		// If there was a ctx.Fatal in startReproxy, rethrow it.
-		panic(rbePanic)
-	}
-
 	if what&RunNinja != 0 {
 		if what&RunKati != 0 {
 			installCleanIfNecessary(ctx, config)
 		}
 		partialCompileCleanIfNecessary(ctx, config)
+		cleanCheckApiDir(ctx, config)
 		runNinjaForBuild(ctx, config)
 		updateBuildIdDir(ctx, config)
 
 		runUpdateApi(ctx, config)
 		runUpdateAidlApi(ctx, config)
+		runCheckApi(ctx, config)
 		createCompDbSymlink(ctx, config)
+		createRustProjectSymlink(ctx, config)
 	}
 
 	if what&RunDistActions != 0 {
 		runDistActions(ctx, config)
 	}
 	done = true
+}
+
+func startDaemons(ctx Context, config Config, daemons *daemonSlice) {
+	if config.UseRBE() {
+		// These have some common prerequisites. For now, do them on the main
+		// thread, rather than using a blocker func, because thread scheduling
+		// needs more work.
+		prereqsFunc := func(createHelper bool) {
+			e := ctx.BeginTrace(metrics.RunSetupTool, "rbePrerequisites")
+			defer e.End()
+			err := cleanupRBELogsDir(ctx, config)
+			if createHelper && err == nil {
+				err = setSisoCredentialHelper(ctx, config)
+			}
+			if err == nil {
+				err = checkRBERequirements(ctx, config)
+			}
+			if err != nil {
+				ctx.Fatalf("Failed to handle RBE prereqs: %q", err)
+			}
+		}
+
+		prereqsFunc(!config.StartReproxy())
+		if config.StartReproxy() {
+			daemons.add(startReproxy(ctx, config))
+		} else if config.StartRBEproxy() {
+			// Get the proxy socketaddr now. If we need to talk to the proxy while bootstrapping
+			// soong_build, Siso will block on the unix socket if it hasn't quite started yet.
+			addr, err := getRBEproxySocket(config)
+			if err != nil {
+				ctx.Fatalf("Failed to get RBE proxy socket: %v", err)
+			}
+			daemons.add(startRBEproxy(ctx, config, addr))
+			daemons.add(startSisoCollector(ctx, config))
+		} else if config.UseCredentialsHelper() {
+			daemons.add(startSisoCredsHelperDaemon(ctx, config))
+		}
+	}
+
+	if shouldRunCIPDProxy(ctx, config) {
+		daemons.add(startCIPDProxyServer(ctx, config))
+	}
 }
 
 func createCompDbSymlink(ctx Context, config Config) {
@@ -437,6 +459,17 @@ func createCompDbSymlink(ctx Context, config Config) {
 		compDBFilePath := filepath.Join(config.SoongOutDir(), "development/ide/compdb/compile_commands.json")
 		if err := os.Symlink(compDBFilePath, finalLinkPath); err != nil {
 			ctx.Printf("Unable to symlink %s to %s: %s", compDBFilePath, finalLinkPath, err)
+		}
+	}
+}
+
+func createRustProjectSymlink(ctx Context, config Config) {
+	if finalLinkDir, ok := config.environ.Get("SOONG_LINK_RUST_PROJECT_TO"); ok && finalLinkDir != "" {
+		finalLinkPath := filepath.Join(finalLinkDir, "rust-project.json")
+		os.Remove(finalLinkPath)
+		rustProjectPath := filepath.Join(config.SoongOutDir(), "rust-project.json")
+		if err := os.Symlink(rustProjectPath, finalLinkPath); err != nil {
+			ctx.Printf("Unable to symlink %s to %s: %s", rustProjectPath, finalLinkPath, err)
 		}
 	}
 }
@@ -527,13 +560,11 @@ func distGzipFile(ctx Context, config Config, src string, subDirs ...string) {
 		ctx.Printf("failed to mkdir %s: %s", destDir, err.Error())
 	}
 
-	distWaitGroup.Add(1)
-	go func() {
-		defer distWaitGroup.Done()
+	distWaitGroup.Go(func() {
 		if err := gzipFileToDir(src, destDir); err != nil {
 			ctx.Printf("failed to dist %s: %s", filepath.Base(src), err.Error())
 		}
-	}()
+	})
 }
 
 // distFile writes a copy of src to the distDir if dist is enabled.  Failures are printed but
@@ -561,13 +592,11 @@ func distFileToFile(ctx Context, config Config, src string, destParts ...string)
 		ctx.Printf("failed to mkdir %s: %s", destDir, err.Error())
 	}
 
-	distWaitGroup.Add(1)
-	go func() {
-		defer distWaitGroup.Done()
+	distWaitGroup.Go(func() {
 		if _, err := copyFile(src, dest); err != nil {
 			ctx.Printf("failed to dist %s: %s", filepath.Base(src), err.Error())
 		}
-	}()
+	})
 }
 
 // Actions to run on every build where 'dist' is in the actions.
@@ -587,5 +616,20 @@ func runDistActions(ctx Context, config Config) {
 		os.WriteFile(distFlagsFile, flagsData, 0666)
 	}
 
-	runStagingSnapshot(ctx, config)
+	// dist soong_build_metrics.pb to the logs directory. This is done as part of soong_ui because the
+	// path to the logs directory changes every CI build, so soong_build shouldn't know about it.
+	srcMetricsFile, err := filepath.Abs(filepath.Join(config.OutDir(), "soong_build_metrics.pb"))
+	if err != nil {
+		ctx.Fatalf("Failed to get absolute path for source soong_build_metrics.pb: %v", err)
+	}
+	destMetricsFile, err := filepath.Abs(filepath.Join(config.LogsDir(), "soong_build_metrics.pb"))
+	if err != nil {
+		ctx.Fatalf("Failed to get absolute path for destination soong_build_metrics.pb: %v", err)
+	}
+	// They are the same on builds that don't set DIST_DIR
+	if srcMetricsFile != destMetricsFile {
+		if _, err := copyFile(srcMetricsFile, destMetricsFile); err != nil {
+			ctx.Printf("failed to dist soong_build_metrics.pb: %v", err)
+		}
+	}
 }

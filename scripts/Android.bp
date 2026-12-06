@@ -335,3 +335,50 @@ python_binary_host {
     main: "extra_install_zips_file_list.py",
     srcs: ["extra_install_zips_file_list.py"],
 }
+
+python_binary_host {
+    name: "soong_help",
+    main: "soong_help.py",
+    srcs: [
+        "soong_help.py",
+    ],
+    libs: [
+        "soong_docs_pb2",
+    ],
+}
+
+python_binary_host {
+    name: "soong_text_file_processor",
+    main: "text_file_processor.py",
+    srcs: [
+        "text_file_processor.py",
+    ],
+}
+
+python_binary_host {
+    name: "merge_sysconfig",
+    main: "merge_sysconfig.py",
+    srcs: [
+        "merge_sysconfig.py",
+    ],
+}
+
+python_test_host {
+    name: "merge_sysconfig_test",
+    main: "merge_sysconfig_test.py",
+    srcs: [
+        "merge_sysconfig_test.py",
+        "merge_sysconfig.py",
+    ],
+    test_options: {
+        unit_test: true,
+    },
+}
+
+python_binary_host {
+    name: "check_profile",
+    main: "check_profile.py",
+    srcs: [
+        "check_profile.py",
+    ],
+}

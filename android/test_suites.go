@@ -63,6 +63,9 @@ type TestSuiteInfo struct {
 	IsUnitTest bool
 
 	TestSuiteInstalls *TestSuiteInstallsInfo
+
+	// The base module name if this is a test_module_config derived test.
+	TestModuleConfigBase string
 }
 
 var TestSuiteInfoProvider = blueprint.NewProvider[TestSuiteInfo]()

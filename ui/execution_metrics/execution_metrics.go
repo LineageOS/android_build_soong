@@ -117,11 +117,9 @@ func (c *ExecutionMetrics) Start() {
 		c.logger.Fatalf("Failed to create %s: %v", c.MetricsAggregationDir)
 	}
 
-	c.waitGroup.Add(1)
-	go func(d string) {
-		defer c.waitGroup.Done()
-		os.RemoveAll(d)
-	}(tmpDir)
+	c.waitGroup.Go(func() {
+		os.RemoveAll(tmpDir)
+	})
 
 	c.logger.Verbosef("ExecutionMetrics running\n")
 }

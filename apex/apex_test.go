@@ -1778,7 +1778,10 @@ var prepareForTestOfRuntimeApexWithHwasan = android.GroupFixturePreparers(
 
 func TestRuntimeApexShouldInstallHwasanIfLibcDependsOnIt(t *testing.T) {
 	t.Parallel()
-	result := android.GroupFixturePreparers(prepareForTestOfRuntimeApexWithHwasan).RunTestWithBp(t, `
+	result := android.GroupFixturePreparers(
+		prepareForTestOfRuntimeApexWithHwasan,
+		android.PrepareForTestWithHostTools("sbox", "dep_fixer", "aidl-cpp", "ndk_api_coverage_parser"),
+	).RunTestWithBp(t, `
 		cc_library {
 			name: "libc",
 			no_libcrt: true,
@@ -1834,6 +1837,7 @@ func TestRuntimeApexShouldInstallHwasanIfHwaddressSanitized(t *testing.T) {
 	t.Parallel()
 	result := android.GroupFixturePreparers(
 		prepareForTestOfRuntimeApexWithHwasan,
+		android.PrepareForTestWithHostTools("sbox", "dep_fixer", "aidl-cpp", "ndk_api_coverage_parser"),
 		android.FixtureModifyProductVariables(func(variables android.FixtureProductVariables) {
 			variables.SanitizeDevice = []string{"hwaddress"}
 		}),
@@ -2422,6 +2426,82 @@ func TestApexMinSdkVersion_InVendorApex(t *testing.T) {
 	// Ensure that the crtbegin_so used by the APEX is targeting 29
 	cflags := ctx.ModuleForTests(t, "crtbegin_so", vendorVariant+"_apex29").Rule("cc").Args["cFlags"]
 	android.AssertStringDoesContain(t, "cflags", cflags, "-target aarch64-linux-android29")
+}
+
+func TestVendorApex_MinSdkVersionUsesVendorApiLevel(t *testing.T) {
+	t.Parallel()
+	ctx := testApex(t, `
+		apex {
+			name: "myapex",
+			key: "myapex.key",
+			updatable: false,
+			vendor: true,
+			min_sdk_version: "36",
+		}
+		apex_key {
+			name: "myapex.key",
+			public_key: "testkey.avbpubkey",
+			private_key: "testkey.pem",
+		}
+	`,
+		android.FixtureModifyProductVariables(func(variables android.FixtureProductVariables) {
+			variables.VendorApiLevel = proptools.StringPtr("202604")
+			variables.Platform_sdk_final = proptools.BoolPtr(true)
+		}))
+
+	apexRule := ctx.ModuleForTests(t, "myapex", "android_common_myapex").Rule("apexRule")
+	android.AssertStringDoesContain(t, "sdkVersion", apexRule.Args["opt_flags"], "--min_sdk_version 36")
+	android.AssertStringDoesContain(t, "sdkVersion", apexRule.Args["opt_flags"], "--target_sdk_version 37")
+}
+
+func TestVendorApex_MinSdkVersionUsesVendorApiLevel_IfMissing(t *testing.T) {
+	t.Parallel()
+	ctx := testApex(t, `
+		apex {
+			name: "myapex",
+			key: "myapex.key",
+			updatable: false,
+			vendor: true,
+		}
+		apex_key {
+			name: "myapex.key",
+			public_key: "testkey.avbpubkey",
+			private_key: "testkey.pem",
+		}
+	`,
+		android.FixtureModifyProductVariables(func(variables android.FixtureProductVariables) {
+			variables.VendorApiLevel = proptools.StringPtr("202604")
+			variables.Platform_sdk_final = proptools.BoolPtr(true)
+		}))
+
+	apexRule := ctx.ModuleForTests(t, "myapex", "android_common_myapex").Rule("apexRule")
+	android.AssertStringDoesContain(t, "sdkVersion", apexRule.Args["opt_flags"], "--min_sdk_version 37")
+	android.AssertStringDoesContain(t, "sdkVersion", apexRule.Args["opt_flags"], "--target_sdk_version 37")
+}
+
+func TestVendorApex_MinSdkVersionUsesPlatformSdk_IfPreview(t *testing.T) {
+	t.Parallel()
+	ctx := testApex(t, `
+		apex {
+			name: "myapex",
+			key: "myapex.key",
+			updatable: false,
+			vendor: true,
+		}
+		apex_key {
+			name: "myapex.key",
+			public_key: "testkey.avbpubkey",
+			private_key: "testkey.pem",
+		}
+	`,
+		android.FixtureModifyProductVariables(func(variables android.FixtureProductVariables) {
+			variables.VendorApiLevel = proptools.StringPtr("202604")
+			variables.Platform_sdk_final = proptools.BoolPtr(false)
+		}))
+
+	apexRule := ctx.ModuleForTests(t, "myapex", "android_common_myapex").Rule("apexRule")
+	android.AssertStringDoesContain(t, "sdkVersion", apexRule.Args["opt_flags"], "--min_sdk_version Q")
+	android.AssertStringDoesContain(t, "sdkVersion", apexRule.Args["opt_flags"], "--target_sdk_version 10000")
 }
 
 func TestPlatformUsesLatestStubsFromApexes(t *testing.T) {
@@ -4666,7 +4746,10 @@ func TestLibzVendorIsntStable(t *testing.T) {
 		vendor_available: true,
 		system_shared_libs: [],
 		stl: "none",
-		shared_libs: ["libz"],
+		shared_libs: [
+			"libz",
+			"libz_rs",
+		],
 		apex_available: ["//apex_available:anyapex"],
 	}
 	cc_library {
@@ -4683,26 +4766,44 @@ func TestLibzVendorIsntStable(t *testing.T) {
 			},
 		},
 	}
+	rust_ffi_shared {
+		name: "libz_rs",
+		crate_root: "foo.rs",
+		crate_name: "z_rs",
+		vendor_available: true,
+		prefer_rlib: true,
+		stubs: {
+			versions: ["28", "30"],
+		},
+		target: {
+			vendor: {
+				no_stubs: true,
+			},
+		},
+	}
+
 	`, withFiles(map[string][]byte{
 		"myvendorapex_file_contexts": nil,
 	}))
 
-	// libz provides stubs for core variant.
+	// libz and libz_rs provides stubs for core variant.
 	{
 		ensureExactContents(t, ctx, "myapex", "android_common_myapex", []string{
 			"bin/mybin",
 		})
 		apexManifestRule := ctx.ModuleForTests(t, "myapex", "android_common_myapex").Rule("apexManifestRule")
-		android.AssertStringEquals(t, "should require libz", apexManifestRule.Args["requireNativeLibs"], "libz.so")
+		android.AssertStringEquals(t, "should require libz.so", apexManifestRule.Args["requireNativeLibs"], "libz.so libz_rs.so")
 	}
-	// libz doesn't provide stubs for vendor variant.
+	// libz and libz_rs  doesn't provide stubs for vendor variant.
 	{
 		ensureExactContents(t, ctx, "myvendorapex", "android_common_myvendorapex", []string{
 			"bin/mybin",
 			"lib64/libz.so",
+			"lib64/libz_rs.so",
 		})
 		apexManifestRule := ctx.ModuleForTests(t, "myvendorapex", "android_common_myvendorapex").Rule("apexManifestRule")
-		android.AssertStringEquals(t, "should not require libz", apexManifestRule.Args["requireNativeLibs"], "")
+		android.AssertStringEquals(t, "should not require libz or libz_rs.so", apexManifestRule.Args["requireNativeLibs"],
+			"libc.so libdl.so liblog.so libm.so")
 	}
 }
 
@@ -7345,6 +7446,9 @@ func TestApexValidation_UsesProperPartitionTag(t *testing.T) {
 	android.AssertStringEquals(t, "partition tag for apex_sepolicy_tests",
 		"vendor",
 		module.Output("apex_sepolicy_tests.timestamp").Args["partition_tag"])
+	android.AssertStringEquals(t, "apex name for apex_sepolicy_tests",
+		"myapex",
+		module.Output("apex_sepolicy_tests.timestamp").Args["apex_name"])
 }
 
 func TestApexValidation_TestApexCanSkipInitRcCheck(t *testing.T) {
@@ -7401,6 +7505,7 @@ func TestOverrideApex(t *testing.T) {
 			apps: ["app"],
 			bpfs: ["bpf"],
 			prebuilts: ["myetc"],
+			rros: ["rro"],
 			overrides: ["oldapex"],
 			updatable: false,
 		}
@@ -7411,6 +7516,7 @@ func TestOverrideApex(t *testing.T) {
 			apps: ["override_app"],
 			bpfs: ["overrideBpf"],
 			prebuilts: ["override_myetc"],
+			rros: ["override_rro"],
 			overrides: ["unknownapex"],
 			compile_multilib: "first",
 			multilib: {
@@ -7479,6 +7585,16 @@ func TestOverrideApex(t *testing.T) {
 			src: "override_myprebuilt",
 		}
 
+		runtime_resource_overlay {
+			name: "rro",
+			theme: "blue",
+		}
+
+		runtime_resource_overlay {
+			name: "override_rro",
+			theme: "red",
+		}
+
 		cc_library {
 			name: "mylib32",
 			apex_available: [ "myapex" ],
@@ -7512,6 +7628,9 @@ func TestOverrideApex(t *testing.T) {
 	ensureNotContains(t, copyCmds, "image.apex/etc/myetc")
 	ensureContains(t, copyCmds, "image.apex/etc/override_myetc")
 
+	ensureNotContains(t, copyCmds, "image.apex/overlay/blue/rro.apk")
+	ensureContains(t, copyCmds, "image.apex/overlay/red/override_rro.apk")
+
 	apexBundle := module.Module().(*apexBundle)
 	name := apexBundle.Name()
 	if name != "override_myapex" {
@@ -7535,10 +7654,12 @@ func TestOverrideApex(t *testing.T) {
 	androidMk := builder.String()
 	ensureContains(t, androidMk, "LOCAL_MODULE := override_app.override_myapex")
 	ensureContains(t, androidMk, "LOCAL_MODULE := overrideBpf.o.override_myapex")
+	ensureContains(t, androidMk, "LOCAL_MODULE := override_rro.override_myapex")
 	ensureContains(t, androidMk, "LOCAL_MODULE_STEM := override_myapex.apex")
 	ensureContains(t, androidMk, "LOCAL_OVERRIDES_MODULES := unknownapex myapex")
 	ensureNotContains(t, androidMk, "LOCAL_MODULE := app.myapex")
 	ensureNotContains(t, androidMk, "LOCAL_MODULE := bpf.myapex")
+	ensureNotContains(t, androidMk, "LOCAL_MODULE := rro.myapex")
 	ensureNotContains(t, androidMk, "LOCAL_MODULE := override_app.myapex")
 	ensureNotContains(t, androidMk, "LOCAL_MODULE_STEM := myapex.apex")
 }
@@ -8514,6 +8635,38 @@ func TestAppBundle(t *testing.T) {
 	ensureContains(t, content, `"apex_config":{"apex_embedded_apk_config":[{"package_name":"com.android.foo","path":"app/AppFoo@TEST.BUILD_ID/AppFoo.apk"}]}`)
 }
 
+func TestAppImportBundle(t *testing.T) {
+	t.Parallel()
+	ctx := testApex(t, `
+		apex {
+			name: "myapex",
+			key: "myapex.key",
+			apps: ["AppFooPrebuilt"],
+			updatable: false,
+		}
+
+		apex_key {
+			name: "myapex.key",
+			public_key: "testkey.avbpubkey",
+			private_key: "testkey.pem",
+		}
+
+		android_app_import {
+			name: "AppFooPrebuilt",
+			apk: "PrebuiltAppFoo.apk",
+			presigned: true,
+			package_name: "com.android.foo",
+			apex_available: [ "myapex" ],
+		}
+		`)
+
+	bundleConfigRule := ctx.ModuleForTests(t, "myapex", "android_common_myapex").Output("bundle_config.json")
+	content := android.ContentFromFileRuleForTests(t, ctx, bundleConfigRule)
+
+	ensureContains(t, content, `"compression":{"uncompressed_glob":["apex_payload.img","apex_manifest.*"]}`)
+	ensureContains(t, content, `"apex_config":{"apex_embedded_apk_config":[{"package_name":"com.android.foo","path":"app/AppFooPrebuilt@TEST.BUILD_ID/AppFooPrebuilt.apk"}]}`)
+}
+
 func TestAppSetBundle(t *testing.T) {
 	t.Parallel()
 	ctx := testApex(t, `
@@ -9135,63 +9288,6 @@ func TestApexKeysTxtOverrides(t *testing.T) {
 	content = android.ContentFromFileRuleForTests(t, ctx,
 		ctx.ModuleForTests(t, "myapex_set", "android_common_prebuilt_myapex_set").Output("apexkeys.txt"))
 	ensureContains(t, content, `name="myapex_set.apex" public_key="PRESIGNED" private_key="PRESIGNED" container_certificate="PRESIGNED" container_private_key="PRESIGNED" partition="system"`)
-}
-
-func TestAllowedFiles(t *testing.T) {
-	t.Parallel()
-	ctx := testApex(t, `
-		apex {
-			name: "myapex",
-			key: "myapex.key",
-			apps: ["app"],
-			allowed_files: "allowed.txt",
-			updatable: false,
-		}
-
-		apex_key {
-			name: "myapex.key",
-			public_key: "testkey.avbpubkey",
-			private_key: "testkey.pem",
-		}
-
-		android_app {
-			name: "app",
-			srcs: ["foo/bar/MyClass.java"],
-			package_name: "foo",
-			sdk_version: "none",
-			system_modules: "none",
-			apex_available: [ "myapex" ],
-		}
-	`, withFiles(map[string][]byte{
-		"sub/Android.bp": []byte(`
-			override_apex {
-				name: "override_myapex",
-				base: "myapex",
-				apps: ["override_app"],
-				allowed_files: ":allowed",
-			}
-			// Overridable "path" property should be referenced indirectly
-			filegroup {
-				name: "allowed",
-				srcs: ["allowed.txt"],
-			}
-			override_android_app {
-				name: "override_app",
-				base: "app",
-				package_name: "bar",
-			}
-			`),
-	}))
-
-	rule := ctx.ModuleForTests(t, "myapex", "android_common_myapex").Rule("diffApexContentRule")
-	if expected, actual := "allowed.txt", rule.Args["allowed_files_file"]; expected != actual {
-		t.Errorf("allowed_files_file: expected %q but got %q", expected, actual)
-	}
-
-	rule2 := ctx.ModuleForTests(t, "myapex", "android_common_override_myapex_override_myapex").Rule("diffApexContentRule")
-	if expected, actual := "sub/allowed.txt", rule2.Args["allowed_files_file"]; expected != actual {
-		t.Errorf("allowed_files_file: expected %q but got %q", expected, actual)
-	}
 }
 
 func TestNonPreferredPrebuiltDependency(t *testing.T) {
@@ -10626,8 +10722,8 @@ func TestAconfigFilesJavaDeps(t *testing.T) {
 	ensureListContainsMatch(t, copyCmds, "cp -f .*/flag.info.*/image.apex/etc/flag.info")
 
 	inputs := []string{
-		"my_aconfig_declarations_foo/aconfig-cache.pb",
-		"my_aconfig_declarations_bar/aconfig-cache.pb",
+		"my_aconfig_declarations_foo/my_aconfig_declarations_foo.aconfig.pb",
+		"my_aconfig_declarations_bar/my_aconfig_declarations_bar.aconfig.pb",
 	}
 	VerifyAconfigRule(t, &mod, "combine_aconfig_declarations", inputs, "android_common_myapex/aconfig_flags.pb", "", "")
 	VerifyAconfigRule(t, &mod, "create_aconfig_package_map_file", inputs, "android_common_myapex/package.map", "myapex", "package_map")
@@ -10765,9 +10861,9 @@ func TestAconfigFilesJavaAndCcDeps(t *testing.T) {
 	ensureListContainsMatch(t, copyCmds, "cp -f .*/flag.info .*/image.apex/etc/flag.info")
 
 	inputs := []string{
-		"my_aconfig_declarations_foo/aconfig-cache.pb",
+		"my_aconfig_declarations_foo/my_aconfig_declarations_foo.aconfig.pb",
 		"my_cc_library_bar/android_arm64_armv8-a_shared_apex10000/merged_aconfig_files/myapex/aconfig_merged.pb",
-		"my_aconfig_declarations_baz/aconfig-cache.pb",
+		"my_aconfig_declarations_baz/my_aconfig_declarations_baz.aconfig.pb",
 	}
 	VerifyAconfigRule(t, &mod, "combine_aconfig_declarations", inputs, "android_common_myapex/aconfig_flags.pb", "", "")
 	VerifyAconfigRule(t, &mod, "create_aconfig_package_map_file", inputs, "android_common_myapex/package.map", "myapex", "package_map")
@@ -10927,9 +11023,9 @@ func TestAconfigFilesRustDeps(t *testing.T) {
 	ensureListContainsMatch(t, copyCmds, "cp -f .*/flag.info .*/image.apex/etc/flag.info")
 
 	inputs := []string{
-		"my_aconfig_declarations_foo/aconfig-cache.pb",
-		"my_aconfig_declarations_bar/aconfig-cache.pb",
-		"my_aconfig_declarations_baz/aconfig-cache.pb",
+		"my_aconfig_declarations_foo/my_aconfig_declarations_foo.aconfig.pb",
+		"my_aconfig_declarations_bar/my_aconfig_declarations_bar.aconfig.pb",
+		"my_aconfig_declarations_baz/my_aconfig_declarations_baz.aconfig.pb",
 		"my_rust_binary/android_arm64_armv8-a_apex10000/merged_aconfig_files/myapex/aconfig_merged.pb",
 	}
 	VerifyAconfigRule(t, &mod, "combine_aconfig_declarations", inputs, "android_common_myapex/aconfig_flags.pb", "", "")
@@ -11036,13 +11132,13 @@ func TestAconfigFilesOnlyMatchCurrentApex(t *testing.T) {
 	if len(aconfigArgs) != 1 {
 		t.Fatalf("Expected 1 commands, got %d in:\n%s", len(aconfigArgs), s)
 	}
-	android.EnsureListContainsSuffix(t, aconfigArgs, "my_aconfig_declarations_foo/aconfig-cache.pb")
+	android.EnsureListContainsSuffix(t, aconfigArgs, "my_aconfig_declarations_foo/my_aconfig_declarations_foo.aconfig.pb")
 
 	buildParams := combineAconfigRule.BuildParams
 	if len(buildParams.Inputs) != 1 {
 		t.Fatalf("Expected 1 input, got %d", len(buildParams.Inputs))
 	}
-	android.EnsureListContainsSuffix(t, buildParams.Inputs.Strings(), "my_aconfig_declarations_foo/aconfig-cache.pb")
+	android.EnsureListContainsSuffix(t, buildParams.Inputs.Strings(), "my_aconfig_declarations_foo/my_aconfig_declarations_foo.aconfig.pb")
 	ensureContains(t, buildParams.Output.String(), "android_common_myapex/aconfig_flags.pb")
 }
 
@@ -11116,13 +11212,13 @@ func TestAconfigFilesRemoveDuplicates(t *testing.T) {
 	if len(aconfigArgs) != 1 {
 		t.Fatalf("Expected 1 commands, got %d in:\n%s", len(aconfigArgs), s)
 	}
-	android.EnsureListContainsSuffix(t, aconfigArgs, "my_aconfig_declarations_foo/aconfig-cache.pb")
+	android.EnsureListContainsSuffix(t, aconfigArgs, "my_aconfig_declarations_foo/my_aconfig_declarations_foo.aconfig.pb")
 
 	buildParams := combineAconfigRule.BuildParams
 	if len(buildParams.Inputs) != 1 {
 		t.Fatalf("Expected 1 input, got %d", len(buildParams.Inputs))
 	}
-	android.EnsureListContainsSuffix(t, buildParams.Inputs.Strings(), "my_aconfig_declarations_foo/aconfig-cache.pb")
+	android.EnsureListContainsSuffix(t, buildParams.Inputs.Strings(), "my_aconfig_declarations_foo/my_aconfig_declarations_foo.aconfig.pb")
 	ensureContains(t, buildParams.Output.String(), "android_common_myapex/aconfig_flags.pb")
 }
 
@@ -11581,6 +11677,150 @@ func TestInstallationRulesForMultipleApexPrebuiltsWithoutSource(t *testing.T) {
 	}
 }
 
+func TestPrebuiltApexAndApexSetWithMissingDependencies(t *testing.T) {
+	t.Parallel()
+
+	prepareForApexTestCommon := android.GroupFixturePreparers(
+		android.PrepareForTestWithAndroidBuildComponents,
+		cc.PrepareForTestWithCcBuildComponents,
+		java.PrepareForTestWithDexpreopt,
+		PrepareForTestWithApexBuildComponents,
+		android.FixtureMergeMockFs(map[string][]byte{
+			"apex_manifest.json":                                       nil,
+			"com.android.test_apex.avbpubkey":                          nil,
+			"com.android.test_apex.pem":                                nil,
+			"system/sepolicy/apex/com.android.test_apex-file_contexts": nil,
+		}),
+	)
+
+	bpSourceApex := `
+		apex_key {
+			name: "com.android.test_apex.key",
+			public_key: "com.android.test_apex.avbpubkey",
+			private_key: "com.android.test_apex.pem",
+		}
+		apex {
+			name: "com.android.test_apex",
+			key: "com.android.test_apex.key",
+			updatable: false,
+		}
+		apex_contributions {
+			name: "test_apex.source.contributions",
+			api_domain: "com.android.test_apex",
+			contents: ["com.android.test_apex"],
+		}
+	`
+
+	bpPrebuiltContributions := `
+		apex_contributions {
+			name: "test_apex.prebuilt.contributions",
+			api_domain: "com.android.test_apex",
+			contents: ["prebuilt_com.google.android.test_apex"],
+		}
+	`
+
+	testCases := []struct {
+		moduleType string
+		fileProp   string
+	}{
+		{
+			moduleType: "apex_set",
+			fileProp:   "set",
+		},
+		{
+			moduleType: "prebuilt_apex",
+			fileProp:   "src",
+		},
+	}
+
+	for _, tc := range testCases {
+		t.Run(tc.moduleType, func(t *testing.T) {
+			t.Run("build from source ignores missing prebuilts", func(t *testing.T) {
+				bpPrebuiltApex := fmt.Sprintf(`
+					%s {
+						name: "com.google.android.test_apex",
+						apex_name: "com.android.test_apex",
+						%s: "missing-file",
+						exported_bootclasspath_fragments: ["missing-fragment"],
+					}
+				`, tc.moduleType, tc.fileProp)
+
+				android.GroupFixturePreparers(
+					prepareForApexTestCommon,
+					android.PrepareForTestWithBuildFlag("RELEASE_APEX_CONTRIBUTIONS_TEST", "test_apex.source.contributions"),
+					android.PrepareForTestDisallowNonExistentPaths,
+					android.FixtureWithRootAndroidBp(bpSourceApex+bpPrebuiltApex+bpPrebuiltContributions),
+				).RunTest(t)
+			})
+
+			t.Run("build from prebuilts fails on missing file", func(t *testing.T) {
+				bpPrebuiltApex := fmt.Sprintf(`
+					%s {
+						name: "com.google.android.test_apex",
+						apex_name: "com.android.test_apex",
+						%s: "missing-file",
+					}
+				`, tc.moduleType, tc.fileProp)
+
+				android.GroupFixturePreparers(
+					prepareForApexTestCommon,
+					android.PrepareForTestWithBuildFlag("RELEASE_APEX_CONTRIBUTIONS_TEST", "test_apex.prebuilt.contributions"),
+					android.PrepareForTestDisallowNonExistentPaths,
+					android.FixtureWithRootAndroidBp(bpSourceApex+bpPrebuiltApex+bpPrebuiltContributions),
+				).
+					ExtendWithErrorHandler(android.FixtureExpectsAtLeastOneErrorMatchingPattern(`module source path .*\"missing-file\" does not exist`)).
+					RunTest(t)
+			})
+
+			t.Run("build from prebuilts fails on missing SDK module dependency", func(t *testing.T) {
+				bpPrebuiltApex := fmt.Sprintf(`
+					%s {
+						name: "com.google.android.test_apex",
+						apex_name: "com.android.test_apex",
+						%s: "existing-file",
+						exported_bootclasspath_fragments: ["missing-fragment"],
+					}
+				`, tc.moduleType, tc.fileProp)
+
+				android.GroupFixturePreparers(
+					prepareForApexTestCommon,
+					android.FixtureMergeMockFs(map[string][]byte{
+						"existing-file": nil,
+					}),
+					android.PrepareForTestWithBuildFlag("RELEASE_APEX_CONTRIBUTIONS_TEST", "test_apex.prebuilt.contributions"),
+					android.FixtureWithRootAndroidBp(bpSourceApex+bpPrebuiltApex+bpPrebuiltContributions),
+				).
+					ExtendWithErrorHandler(android.FixtureExpectsAtLeastOneErrorMatchingPattern(`Missing dependency \"missing-fragment\" of \"prebuilt_com.google.android.test_apex\".*`)).
+					RunTest(t)
+			})
+
+			t.Run("build from prebuilts allows missing SDK module dependency if AllowMissingDependencies is true", func(t *testing.T) {
+				bpPrebuiltApex := fmt.Sprintf(`
+					%s {
+						name: "com.google.android.test_apex",
+						apex_name: "com.android.test_apex",
+						%s: "existing-file",
+						exported_bootclasspath_fragments: ["missing-fragment"],
+					}
+				`, tc.moduleType, tc.fileProp)
+
+				result := android.GroupFixturePreparers(
+					prepareForApexTestCommon,
+					android.FixtureMergeMockFs(map[string][]byte{
+						"existing-file": nil,
+					}),
+					android.PrepareForTestWithAllowMissingDependencies,
+					android.PrepareForTestWithBuildFlag("RELEASE_APEX_CONTRIBUTIONS_TEST", "test_apex.prebuilt.contributions"),
+					android.FixtureWithRootAndroidBp(bpSourceApex+bpPrebuiltApex+bpPrebuiltContributions),
+				).RunTest(t)
+
+				missingDeps := result.ModuleForTests(t, "com.google.android.test_apex", "android_common_prebuilt_com.android.test_apex").MissingDeps()
+				android.AssertDeepEquals(t, "missing deps", []string{"prebuilt_missing-fragment"}, missingDeps)
+			})
+		})
+	}
+}
+
 func TestAconfifDeclarationsValidation(t *testing.T) {
 	t.Parallel()
 	aconfigDeclarationLibraryString := func(moduleNames []string) (ret string) {
@@ -11675,27 +11915,27 @@ func TestAconfifDeclarationsValidation(t *testing.T) {
 	// to aconfig.
 	android.AssertStringDoesContain(t, "cache file of a java_aconfig_library static_lib "+
 		"passed as an input",
-		aconfigFlagArgs, fmt.Sprintf("%s/%s/aconfig-cache.pb", outDir, "bar"))
+		aconfigFlagArgs, fmt.Sprintf("%s/%s/%s.aconfig.pb", outDir, "bar", "bar"))
 
 	// "baz-java-lib", which statically depends on "baz-lib", is a lib of "foo" and is passed
 	// to metalava as classpath. Thus the cache file provided by the associated
 	// aconfig_declarations module "baz" should be passed to aconfig.
 	android.AssertStringDoesContain(t, "cache file of a lib that statically depends on "+
 		"java_aconfig_library passed as an input",
-		aconfigFlagArgs, fmt.Sprintf("%s/%s/aconfig-cache.pb", outDir, "baz"))
+		aconfigFlagArgs, fmt.Sprintf("%s/%s/%s.aconfig.pb", outDir, "baz", "baz"))
 
 	// "qux-lib" is passed to metalava as src via the filegroup, thus the cache file provided by
 	// the associated aconfig_declarations module "qux" should be passed to aconfig.
 	android.AssertStringDoesContain(t, "cache file of srcs java_aconfig_library passed as an "+
 		"input",
-		aconfigFlagArgs, fmt.Sprintf("%s/%s/aconfig-cache.pb", outDir, "qux"))
+		aconfigFlagArgs, fmt.Sprintf("%s/%s/%s.aconfig.pb", outDir, "qux", "qux"))
 
 	// "quux-java-lib" is a lib of "foo" and is passed to metalava as classpath, but does not
 	// statically depend on "quux-lib". Therefore, the cache file provided by the associated
 	// aconfig_declarations module "quux" should not be passed to aconfig.
 	android.AssertStringDoesNotContain(t, "cache file of a lib that does not statically "+
 		"depend on java_aconfig_library not passed as an input",
-		aconfigFlagArgs, fmt.Sprintf("%s/%s/aconfig-cache.pb", outDir, "quux"))
+		aconfigFlagArgs, fmt.Sprintf("%s/%s/%s.aconfig.pb", outDir, "quux", "quux"))
 }
 
 func TestMultiplePrebuiltsWithSameBase(t *testing.T) {
@@ -11880,6 +12120,99 @@ func TestErofsApexGlobalDefaults(t *testing.T) {
 	android.AssertStringDoesContain(t, "--erofs_compressor", optFlags, "--erofs_compressor lz")
 	android.AssertStringDoesContain(t, "--erofs_compress_hints", optFlags, "--erofs_compress_hints sub/hints.txt")
 	android.AssertStringDoesContain(t, "--erofs_pcluster_size", optFlags, "--erofs_pcluster_size 4096")
+}
+
+func TestForceApexPayloadType(t *testing.T) {
+	t.Parallel()
+	ctx := testApex(t, `
+		apex {
+			name: "myapex",
+			key: "myapex.key",
+			updatable: false,
+			payload_fs_type: "ext4",
+		}
+
+		apex_key {
+			name: "myapex.key",
+			public_key: "testkey.avbpubkey",
+			private_key: "testkey.pem",
+		}
+	`, android.FixtureModifyProductVariables(func(variables android.FixtureProductVariables) {
+		variables.ForceApexPayloadType = proptools.StringPtr("erofs")
+	}))
+	apexRule := ctx.ModuleForTests(t, "myapex", "android_common_myapex").Rule("apexRule")
+	optFlags := apexRule.Args["opt_flags"]
+	android.AssertStringDoesContain(t, "--payload_fs_type", optFlags, "--payload_fs_type erofs")
+}
+
+func TestForceApexPayloadTypeOverridesDefault(t *testing.T) {
+	t.Parallel()
+	ctx := testApex(t, `
+		apex {
+			name: "myapex",
+			key: "myapex.key",
+			updatable: false,
+		}
+
+		apex_key {
+			name: "myapex.key",
+			public_key: "testkey.avbpubkey",
+			private_key: "testkey.pem",
+		}
+	`, android.FixtureModifyProductVariables(func(variables android.FixtureProductVariables) {
+		variables.DefaultApexPayloadType = proptools.StringPtr("erofs")
+		variables.ForceApexPayloadType = proptools.StringPtr("ext4")
+	}))
+	apexRule := ctx.ModuleForTests(t, "myapex", "android_common_myapex").Rule("apexRule")
+	optFlags := apexRule.Args["opt_flags"]
+	android.AssertStringDoesContain(t, "--payload_fs_type", optFlags, "--payload_fs_type ext4")
+}
+
+func TestPayloadFsTypeOverridesDefault(t *testing.T) {
+	t.Parallel()
+	ctx := testApex(t, `
+		apex {
+			name: "myapex",
+			key: "myapex.key",
+			updatable: false,
+			payload_fs_type: "erofs",
+		}
+
+		apex_key {
+			name: "myapex.key",
+			public_key: "testkey.avbpubkey",
+			private_key: "testkey.pem",
+		}
+	`, android.FixtureModifyProductVariables(func(variables android.FixtureProductVariables) {
+		variables.DefaultApexPayloadType = proptools.StringPtr("ext4")
+	}))
+	apexRule := ctx.ModuleForTests(t, "myapex", "android_common_myapex").Rule("apexRule")
+	optFlags := apexRule.Args["opt_flags"]
+	android.AssertStringDoesContain(t, "--payload_fs_type", optFlags, "--payload_fs_type erofs")
+}
+
+func TestForceApexPayloadTypeOverridesTypeAndDefault(t *testing.T) {
+	t.Parallel()
+	ctx := testApex(t, `
+		apex {
+			name: "myapex",
+			key: "myapex.key",
+			updatable: false,
+			payload_fs_type: "erofs",
+		}
+
+		apex_key {
+			name: "myapex.key",
+			public_key: "testkey.avbpubkey",
+			private_key: "testkey.pem",
+		}
+	`, android.FixtureModifyProductVariables(func(variables android.FixtureProductVariables) {
+		variables.DefaultApexPayloadType = proptools.StringPtr("ext4")
+		variables.ForceApexPayloadType = proptools.StringPtr("f2fs")
+	}))
+	apexRule := ctx.ModuleForTests(t, "myapex", "android_common_myapex").Rule("apexRule")
+	optFlags := apexRule.Args["opt_flags"]
+	android.AssertStringDoesContain(t, "--payload_fs_type", optFlags, "--payload_fs_type f2fs")
 }
 
 func TestExt4ApexDoesntGetGlobalDefaults(t *testing.T) {
@@ -12346,4 +12679,161 @@ func TestNoPanicWithNilApexfile(t *testing.T) {
 			installable: false, // Removing this line makes the build successful
 		}
 	`)
+}
+
+func TestApexDependencyToBundledLib(t *testing.T) {
+	t.Parallel()
+	ctx := testApex(t, `
+		apex {
+			name: "myapex",
+			key: "myapex.key",
+			native_shared_libs: ["libfoo"],
+			updatable: true,
+			min_sdk_version: "29",
+		}
+
+		apex_key {
+			name: "myapex.key",
+			public_key: "testkey.avbpubkey",
+			private_key: "testkey.pem",
+		}
+
+		cc_library {
+			name: "libfoo",
+			srcs: ["foo.c"],
+			shared_libs: ["libbar"],
+			stl: "none",
+			apex_available: ["myapex"],
+			min_sdk_version: "29",
+		}
+
+		cc_library {
+			name: "libbar",
+			srcs: ["bar.c"],
+			stl: "none",
+			apex_available: ["//apex_available:platform", "myapex"],
+			min_sdk_version: "29",
+		}
+
+		cc_library_bundle {
+			name: "libbundle",
+			bundled_libs: ["libbar"],
+			stl: "none",
+		}
+	`)
+
+	// Let's check if libbundle has the apex variant.
+	ensureExactContents(t, ctx, "myapex", "android_common_myapex", []string{
+		"lib64/libfoo.so",
+		"lib64/libbar.so",
+	})
+}
+
+func TestRustApexAvailable_LibraryVariant(t *testing.T) {
+	t.Parallel()
+	ctx := testApex(t, `
+		apex {
+				name: "myapex",
+				key: "myapex.key",
+				native_shared_libs: ["libfoo"],
+				updatable: false,
+		}
+
+		apex_key {
+				name: "myapex.key",
+				public_key: "testkey.avbpubkey",
+				private_key: "testkey.pem",
+		}
+
+		rust_ffi {
+				name: "libfoo",
+				crate_name: "foo",
+				srcs: ["foo.rs"],
+				apex_available: ["myapex"],
+				static: {
+						apex_available: ["//apex_available:platform"],
+				},
+		}
+
+		cc_binary {
+				name: "not_in_apex",
+				srcs: ["foo.cpp"],
+				static_libs: ["libfoo"],
+				system_shared_libs: [],
+				stl: "none",
+		}
+		`)
+
+	// The shared variant should only be available to 'myapex'.
+	libfooShared := ctx.ModuleForTests(t, "libfoo", "android_arm64_armv8-a_shared").Module().(*rust.Module)
+	if !android.InList("myapex", libfooShared.ApexAvailableFor()) || android.InList("//apex_available:platform", libfooShared.ApexAvailableFor()) {
+		t.Errorf("shared variant %q has wrong apex_available: %v", libfooShared.String(), libfooShared.ApexAvailableFor())
+	}
+
+	// The static variant (rlib) should be available to the platform because of the 'static' block override.
+	libfooStatic := ctx.ModuleForTests(t, "libfoo", "android_arm64_armv8-a_rlib_rlib-std").Module().(*rust.Module)
+	if !android.InList("//apex_available:platform", libfooStatic.ApexAvailableFor()) {
+		t.Errorf("static variant %q should be available to platform, but got %v", libfooStatic.String(), libfooStatic.ApexAvailableFor())
+	}
+}
+
+func TestAllApexCerts(t *testing.T) {
+	ctx := testApex(t, `
+		soong_config_module_type {
+			name: "custom_apex",
+			module_type: "apex",
+			config_namespace: "my_namespace",
+			bool_variables: ["feature"],
+			properties: ["key", "certificate"],
+		}
+
+		apex_key {
+			name: "myapex.key",
+			public_key: "testkey.avbpubkey",
+			private_key: "testkey.pem",
+		}
+
+		apex_key {
+			name: "custom_apex.key",
+			public_key: "customkey.avbpubkey",
+			private_key: "customkey.pem",
+		}
+
+		apex {
+			name: "myapex",
+			key: "myapex.key",
+			updatable: false,
+		}
+
+		custom_apex {
+			name: "custom_apex_mod",
+			key: "custom_apex.key",
+			certificate: "testkey.override",
+			file_contexts: ":myapex-file_contexts",
+			updatable: false,
+		}
+
+		apex {
+			name: "disabled_apex",
+			key: "myapex.key",
+			enabled: false,
+			updatable: false,
+		}
+	`)
+
+	allApexCerts := ctx.ModuleForTests(t, "all_apex_certs", "android_common")
+	pemOutputs := allApexCerts.OutputFiles(ctx, t, ".pem")
+	if len(pemOutputs) != 2 {
+		t.Errorf("expected 2 pem outputs, got %v", pemOutputs)
+	}
+
+	derOutputs := allApexCerts.OutputFiles(ctx, t, ".der")
+	if len(derOutputs) != 2 {
+		t.Errorf("expected 2 der outputs, got %v", derOutputs)
+	}
+
+	avbOutputs := allApexCerts.OutputFiles(ctx, t, ".avbpubkey")
+	if len(avbOutputs) != 2 {
+		t.Errorf("expected 2 avbpubkey outputs, got %v", avbOutputs)
+	}
 }

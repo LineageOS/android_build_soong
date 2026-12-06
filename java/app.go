@@ -44,17 +44,25 @@ func init() {
 var (
 	modifyAllowlist = pctx.AndroidStaticRule("modifyAllowlist",
 		blueprint.RuleParams{
-			Command:         "${ModifyAllowlistCmd} $in $packageName $out",
-			CommandDeps:     []string{"${ModifyAllowlistCmd}"},
-			SandboxDisabled: true,
+			Command:     "${ModifyAllowlistCmd} $in $packageName $out",
+			CommandDeps: []string{"${ModifyAllowlistCmd}"},
 		}, "packageName")
 
 	modifyPreinstallAllowlist = pctx.AndroidStaticRule("modifyPreinstallAllowlist",
 		blueprint.RuleParams{
-			Command:         "${ModifyPreinstallAllowlistCmd} $in $packageName $out",
-			CommandDeps:     []string{"${ModifyPreinstallAllowlistCmd}"},
-			SandboxDisabled: true,
+			Command:     "${ModifyPreinstallAllowlistCmd} $in $packageName $out",
+			CommandDeps: []string{"${ModifyPreinstallAllowlistCmd}"},
 		}, "packageName")
+
+	microdroidProvidedNativeLibs = []string{
+		"libc",
+		"libm",
+		"libdl",
+		"liblog",
+		"libstdc++",
+		"libbinder_ndk",
+		"libvm_payload",
+	}
 )
 
 // @auto-generate: gob
@@ -180,6 +188,10 @@ type appProperties struct {
 	// flag for anything but neverallow rules (unless the behaviour change is invisible to owners).
 	Updatable *bool
 
+	// Whether this app runs in microdroid or not. When set to true, this will enforce
+	// additional rules to make sure the jni_libs are provided by microdroid or bundled in the APK.
+	Runs_in_microdroid *bool
+
 	// Specifies the file that contains the allowlist for this app.
 	Privapp_allowlist *string `android:"path"`
 
@@ -195,6 +207,9 @@ type appProperties struct {
 
 	ProductCharacteristicsRROPackageName        *string `blueprint:"mutated"`
 	ProductCharacteristicsRROManifestModuleName *string `blueprint:"mutated"`
+
+	// If set, package a PCC version of the app alongside the standard one.
+	Create_pcc_variant *bool
 }
 
 // android_app properties that can be overridden by override_android_app
@@ -246,6 +261,8 @@ type AndroidApp struct {
 
 	// the install APK name is normally the same as the module name, but can be overridden with PRODUCT_PACKAGE_NAME_OVERRIDES.
 	installApkName string
+
+	pccOutputFile android.Path
 
 	installDir android.InstallPath
 
@@ -366,7 +383,14 @@ func (a *AndroidApp) DepsMutator(ctx android.BottomUpMutatorContext) {
 		} else {
 			tag = jniInstallTag
 		}
-		ctx.AddFarVariationDependencies(variation, tag, a.appProperties.Jni_libs.GetOrDefault(ctx, nil)...)
+		for _, jni := range a.appProperties.Jni_libs.GetOrDefault(ctx, nil) {
+			if ctx.OtherModuleDependencyVariantExists(variation, jni) {
+				// Prefer near variant over far variant.
+				ctx.AddVariationDependencies(variation, tag, jni)
+			} else {
+				ctx.AddFarVariationDependencies(variation, tag, jni)
+			}
+		}
 	}
 	for _, aconfig_declaration := range a.aaptProperties.Flags_packages {
 		ctx.AddDependency(ctx.Module(), aconfigDeclarationTag, aconfig_declaration)
@@ -374,8 +398,12 @@ func (a *AndroidApp) DepsMutator(ctx android.BottomUpMutatorContext) {
 
 	// Only require APEX symbol tools if we are doing a full tree build,
 	// or if this app is explicitly requested in an unbundled build.
-	if !ctx.Config().UnbundledBuild() || slices.Contains(ctx.Config().UnbundledBuildApps(), a.Name()) {
+	if !ctx.Config().UnbundledBuild() || slices.Contains(ctx.Config().UnbundledBuildApps(), ctx.ModuleName()) {
 		ctx.AddHostToolDependencies("gen_apex_symbols", "dexdeps")
+	}
+
+	if Bool(a.appProperties.Embed_notices) || ctx.Config().IsEnvTrue("ALWAYS_EMBED_NOTICES") {
+		ctx.AddHostToolDependencies("htmlnotice", "xmlnotice", "textnotice")
 	}
 }
 
@@ -486,12 +514,17 @@ func (a *AndroidTestHelperApp) GenerateAndroidBuildActions(ctx android.ModuleCon
 	for _, d := range a.extraOutputFiles {
 		data = append(data, android.DataPath{SrcPath: d})
 	}
+	var archTestData []android.DataPath
+	if a.pccOutputFile != nil {
+		archTestData = append(archTestData, android.DataPath{SrcPath: a.pccOutputFile})
+	}
 	ctx.SetTestSuiteInfo(android.TestSuiteInfo{
 		TestSuites:           a.appTestHelperAppProperties.Test_suites,
 		MainFile:             a.outputFile,
 		MainFileStem:         a.installApkName,
 		MainFileExt:          ".apk",
 		NeedsArchFolder:      true,
+		Data:                 archTestData,
 		NonArchData:          data,
 		PerTestcaseDirectory: proptools.Bool(a.appTestHelperAppProperties.Per_testcase_directory),
 		DisableTestConfig:    true,
@@ -792,6 +825,8 @@ func (a *AndroidApp) aaptBuildActions(ctx android.ModuleContext) {
 
 	aconfigTextFilePaths := getAconfigFilePaths(ctx)
 
+	createPccVariant := proptools.Bool(a.appProperties.Create_pcc_variant)
+
 	a.aapt.buildActions(ctx,
 		aaptBuildActionOptions{
 			sdkContext:                     android.SdkContext(a),
@@ -803,6 +838,7 @@ func (a *AndroidApp) aaptBuildActions(ctx android.ModuleContext) {
 			extraLinkFlags:                 aaptLinkFlags,
 			aconfigTextFiles:               aconfigTextFilePaths,
 			usesLibrary:                    &a.usesLibrary,
+			createPccVariant:               createPccVariant,
 		},
 	)
 
@@ -886,6 +922,9 @@ func (a *AndroidApp) dexBuildActions(ctx android.ModuleContext) (android.Path, a
 			// classpath when compiling everything else, and add it to the final classes jar.
 			a.Module.extraClasspathJars = append(a.Module.extraClasspathJars, a.aapt.rJar)
 			a.Module.extraCombinedJars = append(a.Module.extraCombinedJars, a.aapt.rJar)
+
+			// Set localRJar so that it is included in the direct dependencies list for StrictDeps verification.
+			a.Module.localRJar = a.aapt.rJar
 		} else {
 			// When building an app without ResourceProcessorBusyBox the aapt2 rule creates R.srcjar containing
 			// R.java files for the app's package and the packages from all transitive static android_library
@@ -908,7 +947,13 @@ func (a *AndroidApp) jniBuildActions(jniLibs []jniLib, prebuiltJniPackages andro
 	var jniJarFile android.WritablePath
 	if len(jniLibs) > 0 || len(prebuiltJniPackages) > 0 {
 		a.jniLibs = jniLibs
-		if a.shouldEmbedJnis(ctx) {
+		shouldEmbed := a.shouldEmbedJnis(ctx)
+
+		if proptools.Bool(a.appProperties.Runs_in_microdroid) {
+			checkMicrodroidDependencies(ctx, jniLibs, shouldEmbed)
+		}
+
+		if shouldEmbed {
 			jniJarFile = android.PathForModuleOut(ctx, "jnilibs.zip")
 			a.installPathForJNISymbols = a.installPath(ctx)
 			TransformJniLibsToJar(ctx, jniJarFile, jniLibs, prebuiltJniPackages, a.useEmbeddedNativeLibs(ctx))
@@ -1000,6 +1045,22 @@ func processMainCert(m android.ModuleBase, certPropValue string, certificates []
 	return mainCertificate, certificates
 }
 
+func checkMicrodroidDependencies(ctx android.ModuleContext, jniLibs []jniLib, shouldEmbed bool) {
+	for _, jni := range jniLibs {
+		isProvided := false
+		for _, provided := range microdroidProvidedNativeLibs {
+			if jni.name == provided {
+				isProvided = true
+				break
+			}
+		}
+		if !isProvided && !shouldEmbed {
+			ctx.ModuleErrorf("JNI library %q is not provided by microdroid and is not embedded in the APK. "+
+				"To run in microdroid, all non-provided JNI libraries must be embedded in the APK.", jni.name)
+		}
+	}
+}
+
 func (a *AndroidApp) InstallApkName() string {
 	return a.installApkName
 }
@@ -1079,7 +1140,7 @@ func (a *AndroidApp) generateAndroidBuildActions(ctx android.ModuleContext) {
 
 	// Unlike installApkName, a.stem should respect base module name for override_android_app.
 	// Therefore, use ctx.ModuleName() instead of a.Name().
-	a.stem = proptools.StringDefault(a.overridableProperties.Stem, ctx.ModuleName())
+	a.stem = a.overridableProperties.Stem.GetOrDefault(ctx, ctx.ModuleName())
 
 	// Check if the install APK name needs to be overridden.
 	// Both android_app and override_android_app module are expected to possess
@@ -1087,7 +1148,7 @@ func (a *AndroidApp) generateAndroidBuildActions(ctx android.ModuleContext) {
 	// from the base module. Therefore, use a.Name() which represents
 	// the module name for both android_app and override_android_app.
 	a.installApkName = ctx.DeviceConfig().OverridePackageNameFor(
-		proptools.StringDefault(a.overridableProperties.Stem, a.Name()))
+		a.overridableProperties.Stem.GetOrDefault(ctx, a.Name()))
 
 	if ctx.ModuleName() == "framework-res" {
 		// framework-res.apk is installed as system/framework/framework-res.apk
@@ -1176,6 +1237,20 @@ func (a *AndroidApp) generateAndroidBuildActions(ctx android.ModuleContext) {
 		a.extraOutputFiles = append(a.extraOutputFiles, v4SignatureFile)
 	}
 
+	if a.aapt.pccExportPackage != nil {
+		pccPackageFile := android.PathForModuleOut(ctx, a.installApkName+"-pcc.apk")
+		var pccV4SignatureFile android.WritablePath = nil
+		if v4SigningRequested {
+			pccV4SignatureFile = android.PathForModuleOut(ctx, a.installApkName+"-pcc.apk.idsig")
+		}
+		CreateAndSignAppPackage(ctx, pccPackageFile, a.aapt.pccExportPackage, jniJarFile, dexJarFile, certificates, apkDeps,
+			pccV4SignatureFile, lineageFile, rotationMinSdkVersion, a.MinSdkVersion(ctx))
+		a.pccOutputFile = pccPackageFile
+		if pccV4SignatureFile != nil {
+			a.extraOutputFiles = append(a.extraOutputFiles, pccV4SignatureFile)
+		}
+	}
+
 	if a.aapt.noticeFile.Valid() {
 		// Generating the notice file rule has to be here after a.outputFile is known.
 		noticeFile := android.PathForModuleOut(ctx, "NOTICE.html.gz")
@@ -1240,7 +1315,7 @@ func (a *AndroidApp) generateAndroidBuildActions(ctx android.ModuleContext) {
 		}
 		if a.preinstallAllowlist.Valid() {
 			allowlistInstallPath := android.PathForModuleInstall(ctx, "etc", "sysconfig")
-			allowlistInstallFilename := a.installApkName + "_preinstall_allowlist.xml"
+			allowlistInstallFilename := "preinstalled-packages-" + a.installApkName + ".xml"
 			ctx.InstallFile(allowlistInstallPath, allowlistInstallFilename, a.preinstallAllowlist.Path())
 		}
 
@@ -1281,8 +1356,28 @@ func (a *AndroidApp) generateAndroidBuildActions(ctx android.ModuleContext) {
 
 	if javaInfo != nil {
 		javaInfo.OutputFile = a.outputFile
+		// Export the local R.jar for dependencies (e.g. android_ravenwood_test) importing resources.
+		javaInfo.LocalRJars = android.PathsIfNonNil(a.aapt.rJar)
+		if a.pccOutputFile != nil {
+			javaInfo.TransitivePccApks = depset.New(depset.POSTORDER, android.Paths{a.pccOutputFile}, []depset.DepSet[android.Path]{javaInfo.TransitivePccApks})
+		}
 		setExtraJavaInfo(ctx, a, javaInfo)
 		android.SetProvider(ctx, JavaInfoProvider, javaInfo)
+	}
+
+	if a.dexJarFile.IsSet() {
+		android.SetProvider(ctx, DexOptimizationInfoProvider, a.dexer.DexOptimizationInfo(ctx))
+	}
+
+	a.dexpreopter.isDexpreoptDisabled = a.dexpreopter.dexpreoptDisabled(ctx, android.RemoveOptionalPrebuiltPrefix(ctx.ModuleName()))
+
+	android.SetProvider(ctx, DexpreoptInfoProvider, DexpreoptInfo{
+		DexpreoptDisabled: a.dexpreopter.isDexpreoptDisabled,
+		OdexOnSystemOther: a.dexpreopter.odexOnSystemOther(ctx, android.RemoveOptionalPrebuiltPrefix(ctx.ModuleName())),
+		InstallFileName:   a.outputFile.Base(),
+	})
+	if !a.dexpreopter.isDexpreoptDisabled {
+		android.SetProvider(ctx, dexpreopt.DexpreoptModuleConfigProvider, dexpreopt.GetGlobalSoongConfig(ctx))
 	}
 
 	moduleInfoJSON := ctx.ModuleInfoJSON()
@@ -1304,7 +1399,7 @@ func (a *AndroidApp) generateAndroidBuildActions(ctx android.ModuleContext) {
 
 	if !a.IsHideFromMake() {
 		if a.embeddedJniLibs {
-			cc.CopySymbolsAndSetSymbolsInfoProvider(ctx, &cc.SymbolInfos{
+			cc.CopySymbolsAndAppendSymbolicOutputInfo(ctx, &cc.SymbolInfos{
 				Symbols: a.GetJniSymbolInfos(ctx, a.installPathForJNISymbols),
 			})
 		}
@@ -1321,6 +1416,9 @@ func (a *AndroidApp) setOutputFiles(ctx android.ModuleContext) {
 	}
 	if a.aapt.resIdsFile.Valid() {
 		ctx.SetOutputFiles([]android.Path{a.aapt.resIdsFile.Path()}, ".res-ids.txt")
+	}
+	if a.pccOutputFile != nil {
+		ctx.SetOutputFiles([]android.Path{a.pccOutputFile}, ".pcc.apk")
 	}
 	ctx.SetOutputFiles([]android.Path{a.outputFile}, ".apk")
 	ctx.SetOutputFiles([]android.Path{a.exportPackage}, ".export-package.apk")
@@ -1455,6 +1553,8 @@ func collectJniDeps(ctx android.ModuleContext,
 		return false
 	})
 
+	prebuiltJniPackages = android.FirstUniquePaths(prebuiltJniPackages)
+
 	return jniLibs, prebuiltJniPackages
 }
 
@@ -1560,6 +1660,7 @@ var _ cc.UseCoverage = &AndroidApp{}
 func (a *AndroidApp) IDEInfo(ctx android.BaseModuleContext, dpInfo *android.IdeInfo) {
 	a.Library.IDEInfo(ctx, dpInfo)
 	a.aapt.IDEInfo(ctx, dpInfo)
+	dpInfo.Jni_libs = append(dpInfo.Jni_libs, a.appProperties.Jni_libs.GetOrDefault(ctx, nil)...)
 }
 
 func (a *AndroidApp) productCharacteristicsRROPackageName() string {
@@ -1840,8 +1941,18 @@ func (a *AndroidTest) GenerateAndroidBuildActions(ctx android.ModuleContext) {
 		a.testProperties.Test_config_template, a.manifestPath, a.testProperties.Test_suites,
 		a.testProperties.Auto_gen_config, configs, a.testProperties.Test_options.Test_runner_options)
 	a.testConfig = a.FixTestConfig(ctx, testConfig)
+
 	a.extraTestConfigs = android.PathsForModuleSrc(ctx, a.testProperties.Test_options.Extra_test_configs)
 	a.data = android.PathsForModuleSrc(ctx, a.testProperties.Data.GetOrDefault(ctx, nil))
+	if a.pccOutputFile != nil {
+		ctx.VisitDirectDepsProxy(func(dep android.ModuleProxy) {
+			if android.IsSourceDepTag(ctx.OtherModuleDependencyTag(dep)) {
+				if depInfo, ok := android.OtherModuleProvider(ctx, dep, JavaInfoProvider); ok {
+					a.data = append(a.data, depInfo.TransitivePccApks.ToList()...)
+				}
+			}
+		})
+	}
 	a.data = append(a.data, android.PathsForModuleSrc(ctx, a.testProperties.Device_common_data)...)
 	a.data = append(a.data, android.PathsForModuleSrc(ctx, a.testProperties.Device_first_data)...)
 	a.data = append(a.data, android.PathsForModuleSrc(ctx, a.testProperties.Device_first_prefer32_data)...)
@@ -1859,6 +1970,10 @@ func (a *AndroidTest) GenerateAndroidBuildActions(ctx android.ModuleContext) {
 	for _, d := range a.extraOutputFiles {
 		testData = append(testData, android.DataPath{SrcPath: d})
 	}
+	var archTestData []android.DataPath
+	if a.pccOutputFile != nil {
+		archTestData = append(archTestData, android.DataPath{SrcPath: a.pccOutputFile})
+	}
 	ctx.SetTestSuiteInfo(android.TestSuiteInfo{
 		TestSuites:                a.testProperties.Test_suites,
 		MainFile:                  a.outputFile,
@@ -1866,6 +1981,7 @@ func (a *AndroidTest) GenerateAndroidBuildActions(ctx android.ModuleContext) {
 		MainFileExt:               ".apk",
 		ConfigFile:                a.testConfig,
 		ExtraConfigs:              a.extraTestConfigs,
+		Data:                      archTestData,
 		NonArchData:               testData,
 		CompatibilitySupportFiles: a.data,
 		NeedsArchFolder:           true,
@@ -1922,7 +2038,7 @@ func (a *AndroidTest) FixTestConfig(ctx android.ModuleContext, testConfig androi
 	}
 
 	fixedConfig := android.PathForModuleOut(ctx, "test_config_fixer", "AndroidTest.xml")
-	rule := android.NewRuleBuilder(pctx, ctx).SandboxDisabled()
+	rule := android.NewRuleBuilder(pctx, ctx)
 	command := rule.Command().BuiltTool("test_config_fixer").Input(testConfig).Output(fixedConfig)
 	fixNeeded := false
 
@@ -1959,6 +2075,7 @@ func (a *AndroidTestHelperApp) DepsMutator(ctx android.BottomUpMutatorContext) {
 		a.setApiMapper(true)
 	}
 	a.AndroidApp.DepsMutator(ctx)
+	ctx.AddHostToolDependencies("aconfig")
 }
 
 func (a *AndroidTest) DepsMutator(ctx android.BottomUpMutatorContext) {
@@ -1969,6 +2086,10 @@ func (a *AndroidTest) DepsMutator(ctx android.BottomUpMutatorContext) {
 		a.setApiMapper(true)
 	}
 	a.AndroidApp.DepsMutator(ctx)
+	ctx.AddHostToolDependencies(
+		"aconfig",
+		"test_config_fixer",
+	)
 }
 
 func (a *AndroidTest) OverridablePropertiesDepsMutator(ctx android.BottomUpMutatorContext) {
@@ -2237,6 +2358,7 @@ func (u *usesLibrary) deps(ctx android.BottomUpMutatorContext, addCompatDeps boo
 		ctx.AddVariationDependencies(nil, r8LibraryJarTag, u.usesLibraryProperties.Uses_libs.GetOrDefault(ctx, nil)...)
 		ctx.AddVariationDependencies(nil, r8LibraryJarTag, u.presentOptionalUsesLibs(ctx)...)
 	}
+	ctx.AddHostToolDependencies("manifest_check")
 }
 
 func (u *usesLibrary) depsFromLibs(ctx android.BottomUpMutatorContext, libDeps []android.ModuleProxy) {
@@ -2277,6 +2399,11 @@ func (u *usesLibrary) classLoaderContextForUsesLibDeps(ctx android.ModuleContext
 	// UnbundledBuildImage() it is necessary to generate dexpreopt.config for post-dexpreopting.
 	if ctx.Config().UnbundledBuild() && !ctx.Config().UnbundledBuildImage() {
 		return clcMap
+	}
+
+	globalConfig := dexpreopt.GetGlobalConfig(ctx)
+	if android.InList(android.RemoveOptionalPrebuiltPrefix(ctx.ModuleName()), globalConfig.SystemServerApps) {
+		ensureSystemServerModulePartitions(ctx, "app")
 	}
 
 	ctx.VisitDirectDepsProxy(func(m android.ModuleProxy) {
@@ -2358,7 +2485,7 @@ func (u *usesLibrary) verifyUsesLibraries(ctx android.ModuleContext, inputFile a
 		return inputFile
 	}
 
-	rule := android.NewRuleBuilder(pctx, ctx).SandboxDisabled()
+	rule := android.NewRuleBuilder(pctx, ctx)
 	cmd := rule.Command().BuiltTool("manifest_check").
 		Flag("--enforce-uses-libraries").
 		Input(inputFile).

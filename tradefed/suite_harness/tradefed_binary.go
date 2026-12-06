@@ -125,7 +125,7 @@ var tradefedBinaryGenRule = pctx.StaticRule("tradefedBinaryGenRule", blueprint.R
 		`echo "name = ${name}" >> $out && ` +
 		`echo "fullname = ${fullname}" >> $out && ` +
 		`echo "version = ${version}" >> $out`,
-	SandboxDisabled: true,
+	CommandDepsTools: []blueprint.HostTool{android.Rm, android.Touch, android.Echo, android.Cat},
 }, "buildNumberFile", "arch", "name", "fullname", "version")
 
 func (tfg *tradefedBinaryGen) GenerateAndroidBuildActions(ctx android.ModuleContext) {

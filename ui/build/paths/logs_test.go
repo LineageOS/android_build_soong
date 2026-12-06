@@ -17,11 +17,13 @@ package paths
 import (
 	"context"
 	"io/ioutil"
+	"net"
 	"os"
 	"path/filepath"
 	"reflect"
 	"runtime"
 	"strings"
+	"syscall"
 	"testing"
 )
 
@@ -153,5 +155,102 @@ func TestSendLogError(t *testing.T) {
 		}()
 
 		<-done
+	})
+}
+
+func TestSocketAddrFactory(t *testing.T) {
+	t.Run("Short name", func(t *testing.T) {
+		d, err := ioutil.TempDir("", "short")
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer os.RemoveAll(d)
+		f := filepath.Join(d, "sock")
+
+		addr, err := SocketAddrFactory(f, DefaultFallback)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer addr.Cleanup()
+
+		if addr.OriginalName != f {
+			t.Errorf("Expected OriginalName %q, got %q", f, addr.OriginalName)
+		}
+		// If the test is being run in a directory whose path is too
+		// long, we will always shorten it.
+		if addr.Name != f && len(f) <= len(syscall.RawSockaddrUnix{}.Path) {
+			t.Errorf("Expected Name %q, got %q", f, addr.Name)
+		}
+	})
+
+	t.Run("Long name", func(t *testing.T) {
+		// Create a long directory path
+		d, err := ioutil.TempDir("", strings.Repeat("l", 150))
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer os.RemoveAll(d)
+		f := filepath.Join(d, "sock")
+
+		addr, err := SocketAddrFactory(f, DefaultFallback)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer addr.Cleanup()
+
+		if addr.OriginalName != f {
+			t.Errorf("Expected OriginalName %q, got %q", f, addr.OriginalName)
+		}
+		if len(addr.Name) >= len(f) {
+			t.Errorf("Expected Name %q to be shorter than %q", addr.Name, f)
+		}
+
+		// Check that Name is actually usable (it should be shorter than max name len)
+		maxNameLen := len(syscall.RawSockaddrUnix{}.Path)
+		if len(addr.Name) >= maxNameLen {
+			t.Errorf("Expected Name %q to be shorter than %d", addr.Name, maxNameLen)
+		}
+
+		// Verify that we can listen on it
+		ln, err := net.Listen("unix", addr.Name)
+		if err != nil {
+			t.Fatalf("Failed to listen on %q: %v", addr.Name, err)
+		}
+		ln.Close()
+	})
+
+	t.Run("UsedInNsjail", func(t *testing.T) {
+		if runtime.GOOS != "linux" {
+			t.Skip("procFallback is only supported on linux")
+		}
+		// Create a long directory path to trigger fallback
+		d, err := ioutil.TempDir("", strings.Repeat("l", 150))
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer os.RemoveAll(d)
+		f := filepath.Join(d, "sock")
+
+		// With DefaultFallback, it should use procFallback on Linux
+		addrDefault, err := SocketAddrFactory(f, DefaultFallback)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer addrDefault.Cleanup()
+
+		if !strings.HasPrefix(addrDefault.Name, "/proc/self/fd/") {
+			t.Errorf("Expected DefaultFallback to use procFallback, got %q", addrDefault.Name)
+		}
+
+		// With UsedInNsjail, it should NOT use procFallback
+		addrNsjail, err := SocketAddrFactory(f, UsedInNsjail)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer addrNsjail.Cleanup()
+
+		if strings.HasPrefix(addrNsjail.Name, "/proc/self/fd/") {
+			t.Errorf("Expected UsedInNsjail to NOT use procFallback, got %q", addrNsjail.Name)
+		}
 	})
 }

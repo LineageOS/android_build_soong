@@ -26,7 +26,7 @@ import (
 func TestKernelModulesFilelist(t *testing.T) {
 	ctx := android.GroupFixturePreparers(
 		cc.PrepareForTestWithCcDefaultModules,
-		android.PrepareForTestWithHostTools("kernel_modules_builder", "zipsync", "soong_zip", "merge_zips", "depmod"),
+		android.PrepareForTestWithHostTools("kernel_modules_builder", "zipsync", "soong_zip", "merge_zips", "depmod", "sbox"),
 		android.FixtureRegisterWithContext(registerKernelBuildComponents),
 		android.MockFS{
 			"depmod.cpp": nil,

@@ -17,6 +17,7 @@ package config
 import (
 	"fmt"
 	"regexp"
+	"runtime"
 	"strings"
 
 	"android/soong/android"
@@ -27,9 +28,9 @@ import (
 var (
 	pctx = android.NewPackageContext("android/soong/rust/config")
 
-	RustDefaultVersion = "1.93.1"
+	RustDefaultVersion = "1.96.0"
 	RustDefaultBase    = "prebuilts/rust-toolchain/"
-	DefaultEdition     = "2021"
+	DefaultEdition     = "2024"
 	Stdlibs            = []string{
 		"libstd",
 	}
@@ -39,8 +40,8 @@ var (
 		"liballoc.rust_sysroot",
 	}
 
-	// Rust versions usually look like "1.93.1", but might also get a
-	// letter or non-numeric suffix when testing (i.e. "1.93.1.test")
+	// Rust versions usually look like "1.96.0", but might also get a
+	// letter or non-numeric suffix when testing (i.e. "1.96.0.test")
 	RustVersionRe = regexp.MustCompile(`^(\d+\.\d+\.\d+).*$`)
 
 	// Mapping between Soong internal arch types and std::env constants.
@@ -81,8 +82,8 @@ var (
 		"-ldl",
 		"-lpthread",
 		"-lm",
-		"-lgcc_s",
 		"-Wl,--compress-debug-sections=zstd",
+		"-nostdlib++",
 	}
 
 	deviceGlobalRustFlags = []string{
@@ -141,6 +142,7 @@ func init() {
 	pctx.ImportAs("cc_config", "android/soong/cc/config")
 	pctx.StaticVariable("ClangCmd", "${cc_config.ClangBin}/clang++")
 	pctx.StaticVariable("LlvmDlltool", "${cc_config.ClangBin}/llvm-dlltool")
+	pctx.StaticVariable("LlvmAr", "${cc_config.ClangBin}/llvm-ar")
 
 	pctx.StaticVariable("DeviceGlobalLinkFlags", strings.Join(deviceGlobalLinkFlags, " "))
 
@@ -177,7 +179,7 @@ func init() {
 }
 
 func HostPrebuiltTag(config android.Config) string {
-	if config.UseHostMusl() {
+	if config.UseHostMusl() && runtime.GOARCH == "amd64" {
 		return "linux-musl-x86"
 	} else if config.PrebuiltOS() == "darwin-x86" {
 		return "darwin"
@@ -206,14 +208,6 @@ func GetRustVersion(ctx android.PathContext) string {
 	panic("Invalid GetRustPrebuiltsVersion: " + ver)
 }
 
-func LinuxGccRoot() string {
-	return cc_config.LinuxGccRoot()
-}
-
-func LinuxGccVersion() string {
-	return cc_config.LinuxGccVersion()
-}
-
-func LinuxGccTriple() string {
-	return cc_config.LinuxGccTriple()
+func LinuxGlibcRoot() string {
+	return cc_config.LinuxGlibcRoot()
 }

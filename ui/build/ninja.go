@@ -18,19 +18,17 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"runtime"
 	"sort"
 	"strconv"
 	"strings"
 	"time"
 
-	"android/soong/shared"
 	"android/soong/ui/metrics"
 	"android/soong/ui/status"
 )
 
 const (
-	// File containing the environment state when ninja is executed
-	ninjaEnvFileName        = "ninja.environment"
 	ninjaLogFileName        = ".ninja_log"
 	ninjaWeightListFileName = ".ninja_weight_list"
 )
@@ -53,6 +51,7 @@ func runNinja(ctx Context, config Config, ninjaArgs []string) {
 	// progress of the build.
 	fifo := filepath.Join(config.OutDir(), ".ninja_fifo")
 	nr := status.NewNinjaReader(ctx, ctx.Status.StartTool(), fifo, ctx.SigNumFunc)
+	defer ctx.RecordBuildActionMetrics()
 	defer nr.Close()
 
 	var executable string
@@ -81,19 +80,40 @@ func runNinja(ctx Context, config Config, ninjaArgs []string) {
 		executable = config.SisoBin()
 		args = []string{
 			"--log_dir", config.LogsDir(), // for glog, e.g. siso.*INFO*
+			// Produce memory profile for debugging. Since much of
+			// the build is spent waiting for actions to complete,
+			// this should have minimal impact on performance.
+			"--memprofile", filepath.Join(config.LogsDir(), "siso_mem.pprof"),
 			"ninja",
 			// TODO: implement these features, or remove them.
 			//"-d", "trace",
 			"-d", "keepdepfile",
 			"-d", "keeprsp",
+			"--reapi_max_retries", "2",
 			//"-d", "stats",
 			"--frontend_file", fifo,
 			"--local_jobs", strconv.Itoa(config.Parallel()),
 			"--log_dir", config.LogsDir(),
 		}
+		if !config.TraceSiso() {
+			args = append(args,
+				// Disable Siso's tracing activity for now.
+				"--trace_json=",
+				"--build_pprof=",
+			)
+		}
+		if config.Environment().IsEnvTrue("SOONG_SISO_NETWORK") {
+			args = append(args, "--block_action_network_access")
+		}
 		if value := config.SisoConfigDir(); value != "" {
 			value = createSisoConfigDir(ctx, config, value)
 			args = append(args, fmt.Sprintf("--config_repo_dir=%s", value))
+		}
+		if value := config.CartFSEndpoint(); value != "" {
+			args = append(args, fmt.Sprintf("--cartfs_endpoint=%s", value))
+		}
+		if value := config.ABFSEndpoint(); value != "" {
+			args = append(args, fmt.Sprintf("--abfs_endpoint=%s", value))
 		}
 		// b/374179435
 		if config.BuildBrokenMissingOutputs() {
@@ -118,9 +138,14 @@ func runNinja(ctx Context, config Config, ninjaArgs []string) {
 			}
 			// Explicitly turn off reapi in Siso.
 			args = append(args, "--project=", "--reapi_address=", "--reapi_instance=")
-		case config.UseRBEproxy():
-			ctx.Verbosef("with rbeproxy\n")
+		case config.UseRBE():
 			args = append(args, "--write_reclient_metrics_logs")
+			if config.UseRBEproxy() {
+				ctx.Verbosef("with rbeproxy\n")
+			} else {
+				ctx.Verbosef("with reapi\n")
+			}
+
 			if config.RemoteParallel() != 0 {
 				args = append(args, "--remote_jobs", strconv.Itoa(config.RemoteParallel()))
 			}
@@ -130,25 +155,72 @@ func runNinja(ctx Context, config Config, ninjaArgs []string) {
 			if instance, ok := config.environ.Get("RBE_instance"); ok {
 				args = append(args, "--reapi_instance", instance)
 			}
-			if service, ok := config.environ.Get("RBE_service"); ok {
-				service = getRBEproxySocket(ctx, config)
-				args = append(args, "--reapi_address", service)
+
+			if config.UseRBEproxy() {
+				if _, ok := config.environ.Get("RBE_service"); ok {
+					if addr, ok := config.Environment().Get("RBE_PROXY_ADDR"); ok {
+						args = append(args, "--reapi_address", addr)
+					}
+				}
+				args = append(args, "--reapi_insecure")
+			} else {
+				if service, ok := config.environ.Get("RBE_service"); ok {
+					args = append(args, "--reapi_address", service)
+				}
 			}
-			args = append(args, "--reapi_insecure")
+
+			if addr, ok := config.Environment().Get("SISO_COLLECTOR_ADDR"); ok {
+				args = append(args, "--collector_address", addr)
+				metricsLabels, ok := config.Environment().Get("SISO_METRICS_LABELS")
+				if !ok || metricsLabels == "" {
+					labels := []string{
+						"type=developer",
+						"tool=siso",
+						"host_os=" + runtime.GOOS,
+					}
+					metricsLabels = strings.Join(labels, ",")
+				}
+				args = append(args, "--metrics_labels", metricsLabels)
+				args = append(args,
+					"--enable_cloud_monitoring",
+					"--enable_cloud_profiler",
+					"--enable_cloud_trace",
+				)
+			}
+
+			if config.FallbackOnExecError() {
+				sisoExperiments = append(sisoExperiments,
+					// allow local fallback by exec error.
+					"fallback-on-exec-error",
+				)
+			}
+			if config.EnableSisoRacing() {
+				sisoExperiments = append(sisoExperiments, "racing")
+			}
+			if config.EnableTwoPhaseCaching() {
+				sisoExperiments = append(sisoExperiments, "two-phase-caching")
+			}
+			if config.EnableGenerateTwoPhaseCaching() {
+				args = append(args, "--re_cache_enable_write=true")
+			}
+			if salt := config.SisoActionSalt(); salt != "" {
+				args = append(args, "--action_salt", salt)
+			}
+
 		default:
 			ctx.Verbosef("local only\n")
 		}
-		// when action sandboxing enabled, sisoConfigVars
+		// when njail action sandboxing enabled, sisoConfigVars
 		// has nsjail_path, which passed as template vars
 		// for main.star and add "sandbox" config in step_config.
-		// we share siso config between bootstrap and ninja,
-		// but enable sandbox only for ninja by
-		// `--config action_sandbox`.
-		if config.IsActionSandboxedBuild() {
-			sisoConfigs = append(sisoConfigs, "action_sandbox")
+		if ty := config.ActionSandboxingType(); ty != "" {
+			sisoConfigs = append(sisoConfigs, "action_sandbox="+ty)
 		}
 		if len(sisoConfigs) > 0 {
 			args = append(args, "--config", strings.Join(sisoConfigs, ","))
+		}
+		if label := config.SisoBuildLabel(); label != "" {
+			args = append(args, "--build_label", label)
 		}
 	default:
 		// NINJA_NINJA or NINJA_NINJAGO.
@@ -171,7 +243,7 @@ func runNinja(ctx Context, config Config, ninjaArgs []string) {
 			)
 		}
 
-		if config.IsActionSandboxedBuild() {
+		if config.ActionSandboxingType() == "nsjail" {
 			ninjaArgs = append(ninjaArgs, []string{
 				"-o", fmt.Sprintf("nsjail=%s", config.PrebuiltBuildTool("nsjail")),
 				"-o", fmt.Sprintf("nsjail_workdir=%s", filepath.Join(config.SoongOutDir(), "action_sandboxing_workdir")),
@@ -180,13 +252,19 @@ func runNinja(ctx Context, config Config, ninjaArgs []string) {
 	}
 	args = append(args, ninjaArgs...)
 
-	// TODO(jihoonkang): Remove this check once non-ninja executors start supporting action sandboxing
-	if config.IsActionSandboxedBuild() {
-		switch config.ninjaCommand {
-		case NINJA_NINJA, NINJA_SISO:
-		default:
-			ctx.Fatalf("Action sandboxing is not supported for %s, set SOONG_NINJA=ninja or SOONG_NINJA=siso", config.ninjaCommand)
+	switch config.ActionSandboxingType() {
+	case "nsjail":
+		if config.ninjaCommand != NINJA_NINJA && config.ninjaCommand != NINJA_SISO {
+			ctx.Fatalf("Nsjail action sandboxing is not supported for %s, set SOONG_NINJA=ninja or SOONG_NINJA=siso", config.ninjaCommand)
 		}
+	case "landlock":
+		if config.ninjaCommand != NINJA_SISO {
+			ctx.Fatalf("Landlock action sandboxing is not supported for %s, set SOONG_NINJA=siso", config.ninjaCommand)
+		}
+	case "":
+		// no action sandboxing
+	default:
+		ctx.Fatalf("Unknown action sandboxing type: %s", config.ActionSandboxingType())
 	}
 
 	if config.keepGoing != 1 {
@@ -226,6 +304,13 @@ func runNinja(ctx Context, config Config, ninjaArgs []string) {
 			sisoExperiments = append(sisoExperiments, expsValue)
 		}
 		cmd.Environment.Set("SISO_EXPERIMENTS", strings.Join(sisoExperiments, ","))
+		if config.EnableGenerateTwoPhaseCaching() {
+			tapCommand, ok := config.environ.Get("SISO_TAP_COMMAND")
+			if !ok {
+				tapCommand = config.SisoTapBin()
+			}
+			cmd.Environment.Set("SISO_TAP_COMMAND", tapCommand)
+		}
 	}
 
 	// Allow both NINJA_ARGS and NINJA_EXTRA_ARGS, since both have been
@@ -283,10 +368,6 @@ func runNinja(ctx Context, config Config, ninjaArgs []string) {
 			"TARGET_BUILD_APPS",
 			// The variant of the product being built. e.g. eng, userdebug, debug.
 			"TARGET_BUILD_VARIANT",
-			// The product name of the product being built, e.g. aosp_arm, aosp_flame.
-			"TARGET_PRODUCT",
-			// b/147197813 - used by art-check-debug-apex-gen
-			"EMMA_INSTRUMENT_FRAMEWORK",
 
 			// RBE client
 			"RBE_compare",
@@ -301,6 +382,7 @@ func runNinja(ctx Context, config Config, ninjaArgs []string) {
 			"RBE_remote_accept_cache",
 			"RBE_remote_update_cache",
 			"RBE_server_address",
+			"RBE_metrics_project",
 			// TODO: remove old FLAG_ variables.
 			"FLAG_compare",
 			"FLAG_exec_root",
@@ -335,6 +417,7 @@ func runNinja(ctx Context, config Config, ninjaArgs []string) {
 
 			// SISO experiments for bringup
 			"SISO_EXPERIMENTS",
+			"SISO_TAP_COMMAND",
 
 			// CIPD proxy
 			"CIPD_PROXY_URL",
@@ -370,21 +453,6 @@ func runNinja(ctx Context, config Config, ninjaArgs []string) {
 	sort.Strings(envVars)
 	for _, envVar := range envVars {
 		ctx.Verbosef("  %s", envVar)
-	}
-
-	// Write the env vars available during ninja execution to a file
-	ninjaEnvVars := cmd.Environment.AsMap()
-	data, err := shared.EnvFileContents(ninjaEnvVars)
-	if err != nil {
-		ctx.Panicf("Could not parse environment variables for ninja run %s", err)
-	}
-	// Write the file in every single run. This is fine because
-	// 1. It is not a dep of Soong analysis, so will not retrigger Soong analysis.
-	// 2. Is is fairly lightweight (~1Kb)
-	ninjaEnvVarsFile := shared.JoinPath(config.SoongOutDir(), ninjaEnvFileName)
-	err = os.WriteFile(ninjaEnvVarsFile, data, 0666)
-	if err != nil {
-		ctx.Panicf("Could not write ninja environment file %s", err)
 	}
 
 	// Poll the Ninja log for updates regularly based on the heartbeat

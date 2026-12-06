@@ -66,7 +66,12 @@ const commonBp = `
 
 	java_library {
 		name: "androidx.annotation_annotation",
-		// srcs: ["dummy.java"], // Not strictly necessary for dependency resolution
+		srcs: ["dummy.java"],
+	}
+
+	java_library {
+		name: "hide-annotation-lib",
+		srcs: ["dummy.java"],
 	}
 
 	java_library {
@@ -89,4 +94,5 @@ var prepareForTestWithAtomslogBuildComponents = android.GroupFixturePreparers(
 		ctx.RegisterModuleType("cc_atomslog_library_shared", CcAtomslogLibrarySharedFactory)
 		ctx.RegisterModuleType("java_atomslog_library", JavaAtomslogLibraryFactory)
 	}),
+	android.PrepareForTestWithHostTools("stats-log-api-gen", "sbox"),
 )

@@ -127,25 +127,25 @@ func (cov *coverage) flags(ctx ModuleContext, flags Flags, deps PathDeps) (Flags
 
 		if gcovCoverage {
 			flags.GcovCoverage = true
-			flags.Local.CommonFlags = append(flags.Local.CommonFlags, "--coverage", "-O0")
+			flags.Local.CommonFlags = flags.Local.CommonFlags.AppendNoDeps("--coverage", "-O0")
 
 			// Override -Wframe-larger-than and non-default optimization
 			// flags that the module may use.
-			flags.Local.CFlags = append(flags.Local.CFlags, "-Wno-frame-larger-than=", "-O0")
+			flags.Local.CFlags = flags.Local.CFlags.AppendNoDeps("-Wno-frame-larger-than=", "-O0")
 		} else if clangCoverage {
-			flags.Local.CommonFlags = append(flags.Local.CommonFlags, profileInstrFlag)
-			flags.Local.CommonFlags = append(flags.Local.CommonFlags, clangCoverageCommonFlags...)
+			flags.Local.CommonFlags = flags.Local.CommonFlags.AppendNoDeps(profileInstrFlag)
+			flags.Local.CommonFlags = flags.Local.CommonFlags.AppendNoDeps(clangCoverageCommonFlags...)
 			// Override -Wframe-larger-than.  We can expect frame size increase after
 			// coverage instrumentation.
-			flags.Local.CFlags = append(flags.Local.CFlags, clangCoverageCFlags...)
+			flags.Local.CFlags = flags.Local.CFlags.AppendNoDeps(clangCoverageCFlags...)
 			if EnableContinuousCoverage(ctx) {
-				flags.Local.CommonFlags = append(flags.Local.CommonFlags, clangContinuousCoverageFlags...)
+				flags.Local.CommonFlags = flags.Local.CommonFlags.AppendNoDeps(clangContinuousCoverageFlags...)
 			}
 
 			// http://b/248022906, http://b/247941801  enabling coverage and hwasan-globals
 			// instrumentation together causes duplicate-symbol errors for __llvm_profile_filename.
 			if c, ok := ctx.Module().(*Module); ok && c.sanitize.isSanitizerEnabled(Hwasan) {
-				flags.Local.CommonFlags = append(flags.Local.CommonFlags, clangCoverageHWASanFlags...)
+				flags.Local.CommonFlags = flags.Local.CommonFlags.AppendNoDeps(clangCoverageHWASanFlags...)
 			}
 		}
 	}
@@ -185,23 +185,23 @@ func (cov *coverage) flags(ctx ModuleContext, flags Flags, deps PathDeps) (Flags
 
 	if cov.linkCoverage {
 		if gcovCoverage {
-			flags.Local.LdFlags = append(flags.Local.LdFlags, "--coverage")
+			flags.Local.LdFlags = flags.Local.LdFlags.AppendNoDeps("--coverage")
 
 			if ctx.Device() {
 				coverage := ctx.GetDirectDepProxyWithTag(getGcovProfileLibraryName(ctx), CoverageDepTag)
 				deps.WholeStaticLibs = append(deps.WholeStaticLibs, android.OutputFileForModule(ctx, coverage, ""))
-				flags.Local.LdFlags = append(flags.Local.LdFlags, "-Wl,--wrap,getenv")
+				flags.Local.LdFlags = flags.Local.LdFlags.AppendNoDeps("-Wl,--wrap,getenv")
 			}
 		} else if clangCoverage {
-			flags.Local.LdFlags = append(flags.Local.LdFlags, profileInstrFlag)
+			flags.Local.LdFlags = flags.Local.LdFlags.AppendNoDeps(profileInstrFlag)
 			if EnableContinuousCoverage(ctx) {
-				flags.Local.LdFlags = append(flags.Local.LdFlags, "-Wl,-mllvm=-runtime-counter-relocation")
+				flags.Local.LdFlags = flags.Local.LdFlags.AppendNoDeps("-Wl,-mllvm=-runtime-counter-relocation")
 			}
 
 			if ctx.Device() {
 				coverage := ctx.GetDirectDepProxyWithTag(getClangProfileLibraryName(ctx), CoverageDepTag)
 				deps.WholeStaticLibs = append(deps.WholeStaticLibs, android.OutputFileForModule(ctx, coverage, ""))
-				flags.Local.LdFlags = append(flags.Local.LdFlags, "-Wl,--wrap,open")
+				flags.Local.LdFlags = flags.Local.LdFlags.AppendNoDeps("-Wl,--wrap,open")
 			}
 		}
 	}
@@ -410,7 +410,7 @@ func ParseSymbolFileForAPICoverage(ctx android.ModuleContext, symbolFile string)
 	symbolFilePath := android.PathForModuleSrc(ctx, symbolFile)
 	outputFile := ctx.Module().(LinkableInterface).BaseModuleName() + ".xml"
 	parsedApiCoveragePath := android.PathForModuleOut(ctx, outputFile)
-	rule := android.NewRuleBuilder(pctx, ctx).SandboxDisabled()
+	rule := android.NewRuleBuilder(pctx, ctx)
 	rule.Command().
 		BuiltTool("ndk_api_coverage_parser").
 		Input(symbolFilePath).

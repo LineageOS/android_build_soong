@@ -74,10 +74,16 @@ func deapex(ctx android.ModuleContext, apexFile android.Path, deapexerProps Deap
 
 		// The apex needs to export some files so create a ninja rule to unpack the apex and check that
 		// the required files are present.
-		builder := android.NewRuleBuilder(pctx, ctx).SandboxDisabled()
+		builder := android.NewRuleBuilder(pctx, ctx)
 		command := builder.Command()
 		command.
 			Tool(android.PathForSource(ctx, "build/soong/scripts/unpack-prebuilt-apex.sh")).
+			// Add unpack-prebuilt-apex.sh tools as implicit dependencies.
+			ImplicitBuiltTool("rm").
+			ImplicitBuiltTool("mkdir").
+			ImplicitBuiltTool("echo").
+			ImplicitBuiltTool("touch").
+			ImplicitBuiltTool("find").
 			BuiltTool("deapexer").
 			BuiltTool("debugfs").
 			BuiltTool("fsck.erofs").

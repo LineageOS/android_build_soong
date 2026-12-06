@@ -86,7 +86,7 @@ func createTestModuleConfig(name, dexLocation string, buildPath, dexPath, enforc
 		EnforceUsesLibraries:            false,
 		ClassLoaderContexts:             nil,
 		Archs:                           []android.ArchType{android.Arm},
-		DexPreoptImagesDeps:             []android.OutputPaths{android.OutputPaths{}},
+		DexPreoptImagesDeps:             []android.Paths{android.Paths{}},
 		DexPreoptImageLocationsOnHost:   []string{},
 		PreoptBootClassPathDexFiles:     nil,
 		PreoptBootClassPathDexLocations: nil,
@@ -104,7 +104,7 @@ func TestDexPreopt(t *testing.T) {
 	module := testSystemModuleConfig(ctx, "test")
 	productPackages := android.PathForTesting("product_packages.txt")
 
-	rule, err := GenerateDexpreoptRule(ctx, globalSoong, global, module, productPackages)
+	rule, symbols, err := GenerateDexpreoptRule(ctx, globalSoong, global, module, productPackages)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -112,10 +112,12 @@ func TestDexPreopt(t *testing.T) {
 	wantInstalls := android.RuleBuilderInstalls{
 		{android.PathForOutput(ctx, "test/oat/arm/package.odex"), "/system/app/test/oat/arm/test.odex"},
 		{android.PathForOutput(ctx, "test/oat/arm/package.vdex"), "/system/app/test/oat/arm/test.vdex"},
+		{android.PathForOutput(ctx, "test/oat/arm/package.symbols.odex"), "/symbols/dexopt/system/app/test/oat/arm/test.symbols.odex"},
 	}
 
-	if rule.Installs().String() != wantInstalls.String() {
-		t.Errorf("\nwant installs:\n   %v\ngot:\n   %v", wantInstalls, rule.Installs())
+	installs := append(rule.Installs(), symbols...)
+	if installs.String() != wantInstalls.String() {
+		t.Errorf("\nwant installs:\n   %v\ngot:\n   %v", wantInstalls, installs)
 	}
 
 	android.AssertStringListContains(t, "", rule.Inputs().RelativeToTop().Strings(),
@@ -168,7 +170,7 @@ func TestDexPreoptSystemOther(t *testing.T) {
 	for _, test := range tests {
 		global.PatternsOnSystemOther = test.patterns
 		for _, mt := range test.moduleTests {
-			rule, err := GenerateDexpreoptRule(ctx, globalSoong, global, mt.module, productPackages)
+			rule, symbols, err := GenerateDexpreoptRule(ctx, globalSoong, global, mt.module, productPackages)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -177,10 +179,12 @@ func TestDexPreoptSystemOther(t *testing.T) {
 			wantInstalls := android.RuleBuilderInstalls{
 				{android.PathForOutput(ctx, name+"/oat/arm/package.odex"), fmt.Sprintf("/%s/app/test/oat/arm/%s.odex", mt.expectedPartition, name)},
 				{android.PathForOutput(ctx, name+"/oat/arm/package.vdex"), fmt.Sprintf("/%s/app/test/oat/arm/%s.vdex", mt.expectedPartition, name)},
+				{android.PathForOutput(ctx, name+"/oat/arm/package.symbols.odex"), fmt.Sprintf("/symbols/dexopt/%s/app/test/oat/arm/%s.symbols.odex", mt.expectedPartition, name)},
 			}
 
-			if rule.Installs().String() != wantInstalls.String() {
-				t.Errorf("\nwant installs:\n   %v\ngot:\n   %v", wantInstalls, rule.Installs())
+			installs := append(rule.Installs(), symbols...)
+			if installs.String() != wantInstalls.String() {
+				t.Errorf("\nwant installs:\n   %v\ngot:\n   %v", wantInstalls, installs)
 			}
 		}
 	}
@@ -203,7 +207,7 @@ func TestDexPreoptApexSystemServerJars(t *testing.T) {
 	global.ApexSystemServerJars = android.CreateTestConfiguredJarList(
 		[]string{"com.android.apex1:service-A"})
 
-	rule, err := GenerateDexpreoptRule(ctx, globalSoong, global, module, productPackages)
+	rule, symbols, err := GenerateDexpreoptRule(ctx, globalSoong, global, module, productPackages)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -211,9 +215,11 @@ func TestDexPreoptApexSystemServerJars(t *testing.T) {
 	wantInstalls := android.RuleBuilderInstalls{
 		{android.PathForOutput(ctx, "service-A/dexpreopt/oat/arm/javalib.odex"), "/system/framework/oat/arm/apex@com.android.apex1@javalib@service-A.jar@classes.odex"},
 		{android.PathForOutput(ctx, "service-A/dexpreopt/oat/arm/javalib.vdex"), "/system/framework/oat/arm/apex@com.android.apex1@javalib@service-A.jar@classes.vdex"},
+		{android.PathForOutput(ctx, "service-A/dexpreopt/oat/arm/javalib.symbols.odex"), "/symbols/dexopt/system/framework/oat/arm/apex@com.android.apex1@javalib@service-A.jar@classes.symbols.odex"},
 	}
 
-	android.AssertStringEquals(t, "installs", wantInstalls.String(), rule.Installs().String())
+	installs := append(rule.Installs(), symbols...)
+	android.AssertStringEquals(t, "installs", wantInstalls.String(), installs.String())
 
 	// cleanup the global variable for test
 	DexpreoptRunningInSoong = oldDexpreoptRunningInSoong
@@ -237,7 +243,7 @@ func TestDexPreoptApexSystemServerJarsSystemExt(t *testing.T) {
 	global.ApexSystemServerJars = android.CreateTestConfiguredJarList(
 		[]string{"com.android.apex1:service-A"})
 
-	rule, err := GenerateDexpreoptRule(ctx, globalSoong, global, module, productPackages)
+	rule, symbols, err := GenerateDexpreoptRule(ctx, globalSoong, global, module, productPackages)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -245,9 +251,11 @@ func TestDexPreoptApexSystemServerJarsSystemExt(t *testing.T) {
 	wantInstalls := android.RuleBuilderInstalls{
 		{android.PathForOutput(ctx, "service-A/dexpreopt/oat/arm/javalib.odex"), "/system_ext/framework/oat/arm/apex@com.android.apex1@javalib@service-A.jar@classes.odex"},
 		{android.PathForOutput(ctx, "service-A/dexpreopt/oat/arm/javalib.vdex"), "/system_ext/framework/oat/arm/apex@com.android.apex1@javalib@service-A.jar@classes.vdex"},
+		{android.PathForOutput(ctx, "service-A/dexpreopt/oat/arm/javalib.symbols.odex"), "/symbols/dexopt/system_ext/framework/oat/arm/apex@com.android.apex1@javalib@service-A.jar@classes.symbols.odex"},
 	}
 
-	android.AssertStringEquals(t, "installs", wantInstalls.String(), rule.Installs().String())
+	installs := append(rule.Installs(), symbols...)
+	android.AssertStringEquals(t, "installs", wantInstalls.String(), installs.String())
 
 	// cleanup the global variable for test
 	DexpreoptRunningInSoong = oldDexpreoptRunningInSoong
@@ -264,7 +272,7 @@ func TestDexPreoptStandaloneSystemServerJars(t *testing.T) {
 	global.StandaloneSystemServerJars = android.CreateTestConfiguredJarList(
 		[]string{"platform:service-A"})
 
-	rule, err := GenerateDexpreoptRule(ctx, globalSoong, global, module, productPackages)
+	rule, symbols, err := GenerateDexpreoptRule(ctx, globalSoong, global, module, productPackages)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -272,9 +280,11 @@ func TestDexPreoptStandaloneSystemServerJars(t *testing.T) {
 	wantInstalls := android.RuleBuilderInstalls{
 		{android.PathForOutput(ctx, "service-A/dexpreopt/oat/arm/javalib.odex"), "/system/framework/oat/arm/service-A.odex"},
 		{android.PathForOutput(ctx, "service-A/dexpreopt/oat/arm/javalib.vdex"), "/system/framework/oat/arm/service-A.vdex"},
+		{android.PathForOutput(ctx, "service-A/dexpreopt/oat/arm/javalib.symbols.odex"), "/symbols/dexopt/system/framework/oat/arm/service-A.symbols.odex"},
 	}
 
-	android.AssertStringEquals(t, "installs", wantInstalls.String(), rule.Installs().String())
+	installs := append(rule.Installs(), symbols...)
+	android.AssertStringEquals(t, "installs", wantInstalls.String(), installs.String())
 }
 
 func TestDexPreoptSystemExtSystemServerJars(t *testing.T) {
@@ -288,7 +298,7 @@ func TestDexPreoptSystemExtSystemServerJars(t *testing.T) {
 	global.StandaloneSystemServerJars = android.CreateTestConfiguredJarList(
 		[]string{"system_ext:service-A"})
 
-	rule, err := GenerateDexpreoptRule(ctx, globalSoong, global, module, productPackages)
+	rule, symbols, err := GenerateDexpreoptRule(ctx, globalSoong, global, module, productPackages)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -296,9 +306,11 @@ func TestDexPreoptSystemExtSystemServerJars(t *testing.T) {
 	wantInstalls := android.RuleBuilderInstalls{
 		{android.PathForOutput(ctx, "service-A/dexpreopt/oat/arm/javalib.odex"), "/system_ext/framework/oat/arm/service-A.odex"},
 		{android.PathForOutput(ctx, "service-A/dexpreopt/oat/arm/javalib.vdex"), "/system_ext/framework/oat/arm/service-A.vdex"},
+		{android.PathForOutput(ctx, "service-A/dexpreopt/oat/arm/javalib.symbols.odex"), "/symbols/dexopt/system_ext/framework/oat/arm/service-A.symbols.odex"},
 	}
 
-	android.AssertStringEquals(t, "installs", wantInstalls.String(), rule.Installs().String())
+	installs := append(rule.Installs(), symbols...)
+	android.AssertStringEquals(t, "installs", wantInstalls.String(), installs.String())
 }
 
 func TestDexPreoptApexStandaloneSystemServerJars(t *testing.T) {
@@ -312,7 +324,7 @@ func TestDexPreoptApexStandaloneSystemServerJars(t *testing.T) {
 	global.ApexStandaloneSystemServerJars = android.CreateTestConfiguredJarList(
 		[]string{"com.android.apex1:service-A"})
 
-	rule, err := GenerateDexpreoptRule(ctx, globalSoong, global, module, productPackages)
+	rule, symbols, err := GenerateDexpreoptRule(ctx, globalSoong, global, module, productPackages)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -320,9 +332,11 @@ func TestDexPreoptApexStandaloneSystemServerJars(t *testing.T) {
 	wantInstalls := android.RuleBuilderInstalls{
 		{android.PathForOutput(ctx, "service-A/dexpreopt/oat/arm/javalib.odex"), "/system/framework/oat/arm/apex@com.android.apex1@javalib@service-A.jar@classes.odex"},
 		{android.PathForOutput(ctx, "service-A/dexpreopt/oat/arm/javalib.vdex"), "/system/framework/oat/arm/apex@com.android.apex1@javalib@service-A.jar@classes.vdex"},
+		{android.PathForOutput(ctx, "service-A/dexpreopt/oat/arm/javalib.symbols.odex"), "/symbols/dexopt/system/framework/oat/arm/apex@com.android.apex1@javalib@service-A.jar@classes.symbols.odex"},
 	}
 
-	android.AssertStringEquals(t, "installs", wantInstalls.String(), rule.Installs().String())
+	installs := append(rule.Installs(), symbols...)
+	android.AssertStringEquals(t, "installs", wantInstalls.String(), installs.String())
 }
 
 func TestDexPreoptProfile(t *testing.T) {
@@ -335,7 +349,7 @@ func TestDexPreoptProfile(t *testing.T) {
 
 	module.ProfileClassListing = android.OptionalPathForPath(android.PathForTesting("profile"))
 
-	rule, err := GenerateDexpreoptRule(ctx, globalSoong, global, module, productPackages)
+	rule, symbols, err := GenerateDexpreoptRule(ctx, globalSoong, global, module, productPackages)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -345,10 +359,12 @@ func TestDexPreoptProfile(t *testing.T) {
 		{android.PathForOutput(ctx, "test/oat/arm/package.art"), "/system/app/test/oat/arm/test.art"},
 		{android.PathForOutput(ctx, "test/oat/arm/package.odex"), "/system/app/test/oat/arm/test.odex"},
 		{android.PathForOutput(ctx, "test/oat/arm/package.vdex"), "/system/app/test/oat/arm/test.vdex"},
+		{android.PathForOutput(ctx, "test/oat/arm/package.symbols.odex"), "/symbols/dexopt/system/app/test/oat/arm/test.symbols.odex"},
 	}
 
-	if rule.Installs().String() != wantInstalls.String() {
-		t.Errorf("\nwant installs:\n   %v\ngot:\n   %v", wantInstalls, rule.Installs())
+	installs := append(rule.Installs(), symbols...)
+	if installs.String() != wantInstalls.String() {
+		t.Errorf("\nwant installs:\n   %v\ngot:\n   %v", wantInstalls, installs)
 	}
 }
 
@@ -390,6 +406,7 @@ func TestUffdGcFlagDefault(t *testing.T) {
 	preparers := android.GroupFixturePreparers(
 		PrepareForTestWithFakeDex2oatd,
 		PrepareForTestWithDexpreoptConfig,
+		android.PrepareForTestWithHostTools("construct_uffd_gc_flag"),
 		android.FixtureModifyConfig(android.SetKatiEnabledForTests),
 		FixtureSetEnableUffdGc("default"),
 	)

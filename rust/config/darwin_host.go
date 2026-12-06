@@ -106,26 +106,40 @@ func (t *toolchainDarwin) ProcMacroSuffix() string {
 func (t *toolchainDarwinArm64) ToolchainLinkFlags(ctx ToolchainFlagsContext) cc_config.FlagsWithDeps {
 	// Prepend the lld flags from cc_config so we stay in sync with cc
 	return cc_config.FlagsWithDeps{
-		Flags: "${cc_config.DarwinLdflags} ${config.DarwinToolchainLinkFlags} ${config.DarwinToolchainArm64LinkFlags}",
+		Flags: []string{
+			"${cc_config.DarwinLdflags}",
+			"${config.DarwinToolchainLinkFlags}",
+			"${config.DarwinToolchainArm64LinkFlags}",
+		},
 	}
 }
 
 func (t *toolchainDarwinArm64) ToolchainRustFlags(ctx ToolchainFlagsContext) cc_config.FlagsWithDeps {
 	return cc_config.FlagsWithDeps{
-		Flags: "${config.DarwinToolchainRustFlags} ${config.DarwinToolchainArm64RustFlags}",
+		Flags: []string{
+			"${config.DarwinToolchainRustFlags}",
+			"${config.DarwinToolchainArm64RustFlags}",
+		},
 	}
 }
 
 func (t *toolchainDarwinX8664) ToolchainLinkFlags(ctx ToolchainFlagsContext) cc_config.FlagsWithDeps {
 	// Prepend the lld flags from cc_config so we stay in sync with cc
 	return cc_config.FlagsWithDeps{
-		Flags: "${cc_config.DarwinLdflags} ${config.DarwinToolchainLinkFlags} ${config.DarwinToolchainX8664LinkFlags}",
+		Flags: []string{
+			"${cc_config.DarwinLdflags}",
+			"${config.DarwinToolchainLinkFlags}",
+			"${config.DarwinToolchainX8664LinkFlags}",
+		},
 	}
 }
 
 func (t *toolchainDarwinX8664) ToolchainRustFlags(ctx ToolchainFlagsContext) cc_config.FlagsWithDeps {
 	return cc_config.FlagsWithDeps{
-		Flags: "${config.DarwinToolchainRustFlags} ${config.DarwinToolchainX8664RustFlags}",
+		Flags: []string{
+			"${config.DarwinToolchainRustFlags}",
+			"${config.DarwinToolchainX8664RustFlags}",
+		},
 	}
 }
 

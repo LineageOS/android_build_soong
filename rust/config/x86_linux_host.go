@@ -48,30 +48,32 @@ var (
 )
 
 func LinuxToolchainRustFlags(ctx ToolchainFlagsContext) cc_config.FlagsWithDeps {
-	depsPhony := ctx.CreateNinjaPhonyOnce("linuxToolchainRustDeps", []string{
-		filepath.Join(LinuxGccRoot(), LinuxGccTriple(), "lib32", "*"),
-		filepath.Join(LinuxGccRoot(), LinuxGccTriple(), "lib64", "*"),
-		filepath.Join(LinuxGccRoot(), "lib/gcc", LinuxGccTriple(), LinuxGccVersion(), "*"),
-		filepath.Join(LinuxGccRoot(), "sysroot/usr/lib/**/*"),
+	depsPhony := ctx.CreateNinjaPhonyOnce(android.CNPOArgs{
+		Name: "linuxToolchainRustDeps",
+		Globs: []string{
+			filepath.Join(LinuxGlibcRoot(), "sysroot/usr/lib/**/*"),
+		},
 	})
 	return cc_config.FlagsWithDeps{
-		Flags: strings.Join([]string{
+		Flags: []string{
 			// These flags are no strictly necessary but included so RBE can discover dependencies.
-			"-L${cc_config.LinuxGccRoot}/${cc_config.LinuxGccTriple}/lib32",
-			"-L${cc_config.LinuxGccRoot}/${cc_config.LinuxGccTriple}/lib64",
-			"-L${cc_config.LinuxGccRoot}/lib/gcc/${cc_config.LinuxGccTriple}/${cc_config.LinuxGccVersion}",
-			"-L${cc_config.LinuxGccRoot}/sysroot/usr/lib",
-		}, " "),
+			"-L${cc_config.LinuxGlibcRoot}/sysroot/usr/lib",
+		},
 		Deps: android.Paths{depsPhony},
 	}
 }
 
 func LinuxRustGlibcLinkFlags(ctx ToolchainFlagsContext) cc_config.FlagsWithDeps {
-	depsPhony := ctx.CreateNinjaPhonyOnce("linuxRustGlibcLinkDeps",
-		[]string{filepath.Join(LinuxGccRoot(), "sysroot/**/*")})
+	// We don't track deps of this folder as a whole because it's too large.
+	// In LinuxX8664Ldflags, -L flags are added for just the subfolders of the
+	// sysroot that are necessary, and deps are tracked there.
 	return cc_config.FlagsWithDeps{
-		Flags: "--sysroot ${cc_config.LinuxGccRoot}/sysroot",
-		Deps:  android.Paths{depsPhony},
+		Flags: []string{
+			"--sysroot ${cc_config.LinuxGlibcRoot}/sysroot",
+			"--rtlib=compiler-rt",
+			"-l:libunwind.a",
+			"-Wl,--exclude-libs=libunwind.a",
+		},
 	}
 }
 
@@ -113,13 +115,15 @@ func (t *toolchainLinuxX8664) Name() string {
 func (t *toolchainLinuxX8664) ToolchainLinkFlags(ctx ToolchainFlagsContext) cc_config.FlagsWithDeps {
 	// Prepend the lld flags from cc_config so we stay in sync with cc
 	preFlags := cc_config.FlagsWithDeps{
-		Flags: "${cc_config.LinuxLdflags}",
+		Flags: []string{"${cc_config.LinuxLdflags}"},
 	}
 	postFlags := cc_config.FlagsWithDeps{
-		Flags: "${config.LinuxToolchainLinkFlags} ${config.LinuxToolchainX8664LinkFlags}",
+		Flags: []string{"${config.LinuxToolchainLinkFlags}", "${config.LinuxToolchainX8664LinkFlags}"},
 	}
 	ccFlags := cc_config.LinuxX8664Ldflags(ctx)
-	ccFlags.Flags = strings.ReplaceAll(ccFlags.Flags, "${config.", "${cc_config.")
+	for i, flag := range ccFlags.Flags {
+		ccFlags.Flags[i] = strings.ReplaceAll(flag, "${config.", "${cc_config.")
+	}
 	return preFlags.Append(ccFlags).Append(postFlags)
 }
 
@@ -165,7 +169,7 @@ func (t *toolchainLinuxMuslX8664) RustTriple() string {
 
 func (t *toolchainLinuxMuslX8664) ToolchainLinkFlags(ctx ToolchainFlagsContext) cc_config.FlagsWithDeps {
 	extraFlags := cc_config.FlagsWithDeps{
-		Flags: "${config.LinuxMuslToolchainLinkFlags}",
+		Flags: []string{"${config.LinuxMuslToolchainLinkFlags}"},
 	}
 	return t.toolchainLinuxX8664.ToolchainLinkFlags(ctx).Append(extraFlags)
 }
@@ -215,13 +219,15 @@ func (toolchainLinuxX8664) LibclangRuntimeLibraryArch() string {
 func (t *toolchainLinuxX86) ToolchainLinkFlags(ctx ToolchainFlagsContext) cc_config.FlagsWithDeps {
 	// Prepend the lld flags from cc_config so we stay in sync with cc
 	preFlags := cc_config.FlagsWithDeps{
-		Flags: "${cc_config.LinuxLdflags}",
+		Flags: []string{"${cc_config.LinuxLdflags}"},
 	}
 	postFlags := cc_config.FlagsWithDeps{
-		Flags: "${config.LinuxToolchainLinkFlags} ${config.LinuxToolchainX86LinkFlags}",
+		Flags: []string{"${config.LinuxToolchainLinkFlags}", "${config.LinuxToolchainX86LinkFlags}"},
 	}
 	ccFlags := cc_config.LinuxX86Ldflags(ctx)
-	ccFlags.Flags = strings.ReplaceAll(ccFlags.Flags, "${config.", "${cc_config.")
+	for i, flag := range ccFlags.Flags {
+		ccFlags.Flags[i] = strings.ReplaceAll(flag, "${config.", "${cc_config.")
+	}
 	return preFlags.Append(ccFlags).Append(postFlags)
 }
 
@@ -267,7 +273,7 @@ func (t *toolchainLinuxMuslX86) RustTriple() string {
 
 func (t *toolchainLinuxMuslX86) ToolchainLinkFlags(ctx ToolchainFlagsContext) cc_config.FlagsWithDeps {
 	extraFlags := cc_config.FlagsWithDeps{
-		Flags: "${config.LinuxMuslToolchainLinkFlags}",
+		Flags: []string{"${config.LinuxMuslToolchainLinkFlags}"},
 	}
 	return t.toolchainLinuxX86.ToolchainLinkFlags(ctx).Append(extraFlags)
 }

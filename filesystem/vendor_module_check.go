@@ -94,6 +94,8 @@ func checkVendorModuleInstallPaths(ctx android.ModuleContext, modulesToCheck []a
 		android.PathForModuleInPartitionInstall(ctx, ctx.DeviceConfig().OdmPath(), "").String() + string(filepath.Separator),
 		android.PathForModuleInPartitionInstall(ctx, ctx.DeviceConfig().VendorDlkmPath(), "").String() + string(filepath.Separator),
 		android.PathForModuleInPartitionInstall(ctx, ctx.DeviceConfig().OdmDlkmPath(), "").String() + string(filepath.Separator),
+		android.PathForModuleInPartitionInstall(ctx, ctx.DeviceConfig().OtaRecoveryDlkmPath(), "").String() + string(filepath.Separator),
+		android.PathForModuleInPartitionInstall(ctx, ctx.DeviceConfig().OtaRecoveryRamdiskPath(), "").String() + string(filepath.Separator),
 		android.PathForHostInstall(ctx, "").String() + string(filepath.Separator),
 	}
 
@@ -104,7 +106,7 @@ func checkVendorModuleInstallPaths(ctx android.ModuleContext, modulesToCheck []a
 			for _, installFile := range info.InstallFiles {
 				if !allowPath(installFile.String(), allowedPrefixes) {
 					ctx.ModuleErrorf(
-						"vendor module %q in %s in product %q being installed to %s, which is not in the vendor, odm, vendor_dlkm, or odm_dlkm tree",
+						"vendor module %q in %s in product %q being installed to %s, which is not in the vendor, odm, vendor_dlkm, odm_dlkm, ota_recovery_dlkm, or ota_recovery_ramdisk tree",
 						mod.Name(),
 						srcDir,
 						ctx.Config().DeviceProduct(),

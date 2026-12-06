@@ -392,7 +392,10 @@ cc_prebuilt_binary {
 	name: "bintest",
 	srcs: ["foo", "bar"],
 }`
-	testCcError(t, `Android.bp:4:6: module "bintest" variant "android_arm64_armv8-a": srcs: multiple prebuilt source files`, bp)
+	prepareForCcTest.
+		ExtendWithErrorHandler(android.FixtureExpectsOneErrorPattern(
+			`Android.bp:4:6: module "bintest" variant "android_arm64_armv8-a": srcs: multiple prebuilt source files`,
+		)).RunTestWithBp(t, bp)
 }
 
 func TestMultiplePrebuilts(t *testing.T) {

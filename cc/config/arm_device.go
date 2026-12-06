@@ -247,16 +247,16 @@ var (
 type toolchainArm struct {
 	toolchainBionic
 	toolchain32Bit
-	ldflags         string
-	toolchainCflags string
+	ldflags         []string
+	toolchainCflags []string
 }
 
 func (t *toolchainArm) Name() string {
 	return name
 }
 
-func (t *toolchainArm) IncludeFlags() string {
-	return ""
+func (t *toolchainArm) IncludeFlags(ctx ToolchainFlagsContext) FlagsWithDeps {
+	return FlagsWithDeps{}
 }
 
 func (t *toolchainArm) ClangTriple() string {
@@ -269,16 +269,22 @@ func (t *toolchainArm) ndkTriple() string {
 	return ndkTriple
 }
 
-func (t *toolchainArm) ToolchainCflags() string {
-	return t.toolchainCflags
+func (t *toolchainArm) ToolchainCflags() FlagsWithDeps {
+	return FlagsWithDeps{
+		Flags: t.toolchainCflags,
+	}
 }
 
-func (t *toolchainArm) Cflags() string {
-	return "${config.ArmCflags}"
+func (t *toolchainArm) Cflags(ctx ToolchainFlagsContext) FlagsWithDeps {
+	return FlagsWithDeps{
+		Flags: []string{"${config.ArmCflags}"},
+	}
 }
 
-func (t *toolchainArm) Cppflags() string {
-	return "${config.ArmCppflags}"
+func (t *toolchainArm) Cppflags(ctx ToolchainFlagsContext) FlagsWithDeps {
+	return FlagsWithDeps{
+		Flags: []string{"${config.ArmCppflags}"},
+	}
 }
 
 func (t *toolchainArm) Ldflags(ctx ToolchainFlagsContext) FlagsWithDeps {
@@ -312,8 +318,8 @@ func armToolchainFactory(arch android.Arch) Toolchain {
 		variantOrDefault(armCpuVariantCflagsVar, arch.CpuVariant))
 
 	return &toolchainArm{
-		ldflags:         "${config.ArmLdflags}",
-		toolchainCflags: strings.Join(toolchainCflags, " "),
+		ldflags:         []string{"${config.ArmLdflags}"},
+		toolchainCflags: toolchainCflags,
 	}
 }
 

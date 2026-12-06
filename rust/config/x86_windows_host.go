@@ -81,20 +81,28 @@ func (t *toolchainWindowsX86) Name() string {
 func (t *toolchainWindowsX86) ToolchainLinkFlags(ctx ToolchainFlagsContext) cc_config.FlagsWithDeps {
 	// Prepend the lld flags from cc_config so we stay in sync with cc
 	preflags := cc_config.FlagsWithDeps{
-		Flags: "${cc_config.WindowsLdflags}",
+		Flags: []string{"${cc_config.WindowsLdflags}"},
 	}
 	windowsX86LdFlags := cc_config.WindowsX86Ldflags(ctx)
-	windowsX86LdFlags.Flags = strings.ReplaceAll(windowsX86LdFlags.Flags, "${config.", "${cc_config.")
+	for i, flag := range windowsX86LdFlags.Flags {
+		windowsX86LdFlags.Flags[i] = strings.ReplaceAll(flag, "${config.", "${cc_config.")
+	}
 	postflags := cc_config.FlagsWithDeps{
-		Flags: "${cc_config.WindowsAvailableLibraries} ${config.WindowsToolchainRustLinkFlags} " +
+		Flags: []string{
+			"${cc_config.WindowsAvailableLibraries}",
+			"${config.WindowsToolchainRustLinkFlags}",
 			"${config.WindowsX86ToolchainRustLinkFlags}",
+		},
 	}
 	return preflags.Append(windowsX86LdFlags).Append(postflags)
 }
 
 func (t *toolchainWindowsX86) ToolchainRustFlags(ctx ToolchainFlagsContext) cc_config.FlagsWithDeps {
 	return cc_config.FlagsWithDeps{
-		Flags: "${config.WindowsToolchainRustFlags} ${config.WindowsX86ToolchainRustFlags}",
+		Flags: []string{
+			"${config.WindowsToolchainRustFlags}",
+			"${config.WindowsX86ToolchainRustFlags}",
+		},
 	}
 }
 
@@ -158,20 +166,28 @@ func (t *toolchainWindowsX8664) Name() string {
 func (t *toolchainWindowsX8664) ToolchainLinkFlags(ctx ToolchainFlagsContext) cc_config.FlagsWithDeps {
 	// Prepend the lld flags from cc_config so we stay in sync with cc
 	preflags := cc_config.FlagsWithDeps{
-		Flags: "${cc_config.WindowsLdflags}",
+		Flags: []string{"${cc_config.WindowsLdflags}"},
 	}
 	windowsX8664LdFlags := cc_config.WindowsX8664Ldflags(ctx)
-	windowsX8664LdFlags.Flags = strings.ReplaceAll(windowsX8664LdFlags.Flags, "${config.", "${cc_config.")
+	for i, flag := range windowsX8664LdFlags.Flags {
+		windowsX8664LdFlags.Flags[i] = strings.ReplaceAll(flag, "${config.", "${cc_config.")
+	}
 	postflags := cc_config.FlagsWithDeps{
-		Flags: "${cc_config.WindowsAvailableLibraries} ${config.WindowsToolchainRustLinkFlags} " +
+		Flags: []string{
+			"${cc_config.WindowsAvailableLibraries}",
+			"${config.WindowsToolchainRustLinkFlags}",
 			"${config.WindowsX8664ToolchainRustLinkFlags}",
+		},
 	}
 	return preflags.Append(windowsX8664LdFlags).Append(postflags)
 }
 
 func (t *toolchainWindowsX8664) ToolchainRustFlags(ctx ToolchainFlagsContext) cc_config.FlagsWithDeps {
 	return cc_config.FlagsWithDeps{
-		Flags: "${config.WindowsToolchainRustFlags} ${config.WindowsX8664ToolchainRustFlags}",
+		Flags: []string{
+			"${config.WindowsToolchainRustFlags}",
+			"${config.WindowsX8664ToolchainRustFlags}",
+		},
 	}
 }
 

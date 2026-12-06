@@ -43,11 +43,10 @@ var (
 	// into a single protobuf.
 	bloatyMerger = pctx.AndroidStaticRule("bloatyMerger",
 		blueprint.RuleParams{
-			Command:         "${bloatyMerger} ${out}.lst ${out}",
-			CommandDeps:     []string{"${bloatyMerger}"},
-			Rspfile:         "${out}.lst",
-			RspfileContent:  "${in}",
-			SandboxDisabled: true,
+			Command:        "${bloatyMerger} ${out}.lst ${out}",
+			CommandDeps:    []string{"${bloatyMerger}"},
+			Rspfile:        "${out}.lst",
+			RspfileContent: "${in}",
 		})
 )
 

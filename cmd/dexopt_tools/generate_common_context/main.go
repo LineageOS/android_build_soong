@@ -1,0 +1,163 @@
+// Copyright 2026 Google Inc. All rights reserved.
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+// Generates the common context (boot image artifacts) for build-time dexopt.
+// It extracts the boot classpath jars and related configuration from the filesystem
+// images, runs dex2oat to generate the shared boot image artifacts, and packages
+// them into a zip file. This common context is then used by individual compilation
+// buckets to ensure consistency and improve performance.
+package main
+
+import (
+	"flag"
+	"fmt"
+	"log"
+	"os"
+	"path/filepath"
+	"runtime"
+	"sort"
+
+	"android/soong/cmd/dexopt_tools/dexopt_tools_lib"
+	"android/soong/zip"
+)
+
+func main() {
+	var (
+		systemImg             = flag.String("system-img", "", "Path to system image.")
+		systemExtImg          = flag.String("system-ext-img", "", "Path to system_ext image.")
+		productImg            = flag.String("product-img", "", "Path to product image.")
+		vendorImg             = flag.String("vendor-img", "", "Path to vendor image.")
+		odmImg                = flag.String("odm-img", "", "Path to odm image.")
+		outZip                = flag.String("out-zip", "", "Path to the output zip file.")
+		fsckErofsPath         = flag.String("fsck-erofs-path", "", "Path to fsck.erofs tool.")
+		dex2oatPath           = flag.String("dex2oat-path", "", "Path to dex2oat tool.")
+		deriveClasspathPath   = flag.String("derive-classpath-path", "", "Path to derive_classpath tool.")
+		aprotocPath           = flag.String("aprotoc-path", "", "Path to aprotoc tool.")
+		profmanPath           = flag.String("profman-path", "", "Path to profman tool.")
+		debugfsPath           = flag.String("debugfs-path", "", "Path to debugfs tool.")
+		apexManifestProtoPath = flag.String("apex-manifest-proto-path", "", "Path to apex_manifest.proto.")
+		bootconfig            = flag.String("bootconfig", "", "Space-separated bootconfig parameters.")
+		bootconfigFile        = flag.String("bootconfig-file", "", "Path to bootconfig file.")
+	)
+	flag.Parse()
+
+	if *systemImg == "" || *outZip == "" || *fsckErofsPath == "" ||
+		*dex2oatPath == "" || *deriveClasspathPath == "" || *aprotocPath == "" ||
+		*profmanPath == "" || *debugfsPath == "" {
+		flag.Usage()
+		log.Fatal("missing required arguments")
+	}
+
+	tempDir, err := os.MkdirTemp("", "generate_common_context_*")
+	if err != nil {
+		log.Fatal(err)
+	}
+	defer os.RemoveAll(tempDir)
+
+	partitionImgs := map[string]dexopt_tools_lib.HostPath{
+		"/system": dexopt_tools_lib.HostPath(*systemImg),
+	}
+	if *systemExtImg != "" {
+		partitionImgs["/system_ext"] = dexopt_tools_lib.HostPath(*systemExtImg)
+	}
+	if *productImg != "" {
+		partitionImgs["/product"] = dexopt_tools_lib.HostPath(*productImg)
+	}
+	if *vendorImg != "" {
+		partitionImgs["/vendor"] = dexopt_tools_lib.HostPath(*vendorImg)
+	}
+	if *odmImg != "" {
+		partitionImgs["/odm"] = dexopt_tools_lib.HostPath(*odmImg)
+	}
+
+	toolPaths := map[string]dexopt_tools_lib.ToolPath{
+		"fsck.erofs":       dexopt_tools_lib.ToolPath(*fsckErofsPath),
+		"dex2oat":          dexopt_tools_lib.ToolPath(*dex2oatPath),
+		"derive_classpath": dexopt_tools_lib.ToolPath(*deriveClasspathPath),
+		"aprotoc":          dexopt_tools_lib.ToolPath(*aprotocPath),
+		"profman":          dexopt_tools_lib.ToolPath(*profmanPath),
+		"debugfs":          dexopt_tools_lib.ToolPath(*debugfsPath),
+	}
+
+	fs := dexopt_tools_lib.NewZipFilesystem(dexopt_tools_lib.HostPath(tempDir), partitionImgs, toolPaths, dexopt_tools_lib.HostPath(*apexManifestProtoPath))
+	if err := run(fs, toolPaths, dexopt_tools_lib.HostPath(filepath.Join(tempDir, "boot_images")), tempDir, *outZip, *bootconfig, *bootconfigFile); err != nil {
+		log.Fatal(err)
+	}
+}
+
+func run(fs dexopt_tools_lib.Filesystem, toolPaths map[string]dexopt_tools_lib.ToolPath, bootImageDir dexopt_tools_lib.HostPath, tempDir string, outZipPath string, bootconfig string, bootconfigFile string) error {
+	mergedBootconfig := bootconfig
+	if bootconfigFile != "" {
+		if content, err := os.ReadFile(bootconfigFile); err == nil {
+			mergedBootconfig = mergedBootconfig + " " + string(content)
+		} else {
+			return fmt.Errorf("failed to read bootconfig file %s: %w", bootconfigFile, err)
+		}
+	}
+
+	ctx, err := dexopt_tools_lib.NewContext(bootImageDir, toolPaths, fs, mergedBootconfig)
+	if err != nil {
+		return fmt.Errorf("failed to initialize context: %v", err)
+	}
+
+	var filesToZip []string
+
+	// 1. Collect boot images.
+	// We include the full tree of .art/.oat/.vdex files generated by the context.
+	bootImageDirStr := ctx.GetBootImageDir(false).String()
+	err = filepath.Walk(bootImageDirStr, func(path string, info os.FileInfo, err error) error {
+		if err != nil {
+			return err
+		}
+		if !info.IsDir() {
+			filesToZip = append(filesToZip, path)
+		}
+		return nil
+	})
+	if err != nil && !os.IsNotExist(err) {
+		return fmt.Errorf("failed to walk boot image dir: %v", err)
+	}
+
+	// 2. Collect BOOTCLASSPATH jars.
+	// These are extracted to host paths by the context.
+	bcp := ctx.GetClasspath("BOOTCLASSPATH")
+	for _, jar := range bcp {
+		hostPath := ctx.GetFileOnHost(jar).String()
+		if _, err := os.Stat(hostPath); err == nil {
+			filesToZip = append(filesToZip, hostPath)
+		} else {
+			return fmt.Errorf("BCP jar not found on host: %s (device path: %s)\n", hostPath, jar)
+		}
+	}
+
+	sort.Strings(filesToZip)
+
+	builder := zip.NewFileArgsBuilder().SourcePrefixToStrip(tempDir)
+	for _, path := range filesToZip {
+		builder.File(path)
+	}
+
+	err = zip.Zip(zip.ZipArgs{
+		FileArgs:         builder.FileArgs(),
+		OutputFilePath:   outZipPath,
+		WriteIfChanged:   true,
+		NumParallelJobs:  runtime.NumCPU(),
+		CompressionLevel: 5, // 5 uses less space and (surprisingly) takes less time.
+		StoreSymlinks:    true,
+	})
+	if err != nil {
+		return fmt.Errorf("failed to write zip %s: %v", outZipPath, err)
+	}
+	return nil
+}

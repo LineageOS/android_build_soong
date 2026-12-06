@@ -77,7 +77,7 @@ func apexContributionsFactory() Module {
 }
 
 // This module type does not have any build actions.
-// It provides metadata that is used in post-deps mutator phase for source vs
+// It provides metadata that is used in deps mutator phase for source vs
 // prebuilts selection.
 func (m *apexContributions) GenerateAndroidBuildActions(ctx ModuleContext) {
 }
@@ -115,17 +115,19 @@ var (
 	AcDepTag = apexContributionsDepTag{}
 )
 
-// Set PrebuiltSelectionInfoProvider in post deps phase
+// Set PrebuiltSelectionInfoProvider in pre-deps phase
 func (a *allApexContributions) SetPrebuiltSelectionInfoProvider(ctx BottomUpMutatorContext) {
 	addContentsToProvider := func(p *PrebuiltSelectionInfoMap, m apexContributionsInfo) {
 		for _, content := range m.Contents {
-			// Verify that the module listed in contents exists in the tree
-			// Remove the prebuilt_ prefix to account for partner worksapces where the source module does not
-			// exist, and PrebuiltRenameMutator renames `prebuilt_foo` to `foo`
+			// A best-effort verification that the module listed in contents exists in the tree: Check
+			// both with and without the "prebuilt_" prefix to account for partner workspaces where the
+			// source module does not exist, and PrebuiltRenameMutator renames "prebuilt_foo" to "foo".
+			// This will also let through a "prebuilt_foo" reference when there's only a source module
+			// "foo", but AddDependenciesOnSelectedModulesForApiDomain will catch that later.
 			if !ctx.OtherModuleExists(content) && !ctx.OtherModuleExists(RemoveOptionalPrebuiltPrefix(content)) && !ctx.Config().AllowMissingDependencies() {
 				ctx.ModuleErrorf("%s listed in apex_contributions %s does not exist\n", content, m.Name)
 			}
-			pi := &PrebuiltSelectionInfo{
+			pi := &prebuiltSelectionInfo{
 				selectedModuleName: content,
 				metadataModuleName: m.Name,
 				apiDomain:          m.ApiDomain,
@@ -162,10 +164,10 @@ var PrebuiltSelectionInfoProvider = blueprint.NewMutatorProvider[PrebuiltSelecti
 // Map of selected module names to a metadata object
 // The metadata contains information about the api_domain of the selected module
 // @auto-generate: gob
-type PrebuiltSelectionInfoMap map[string]PrebuiltSelectionInfo
+type PrebuiltSelectionInfoMap map[string]prebuiltSelectionInfo
 
 // Add a new entry to the map with some validations
-func (pm *PrebuiltSelectionInfoMap) Add(ctx BaseModuleContext, p *PrebuiltSelectionInfo) {
+func (pm *PrebuiltSelectionInfoMap) Add(ctx BaseModuleContext, p *prebuiltSelectionInfo) {
 	if p == nil {
 		return
 	}
@@ -173,7 +175,7 @@ func (pm *PrebuiltSelectionInfoMap) Add(ctx BaseModuleContext, p *PrebuiltSelect
 }
 
 // @auto-generate: gob
-type PrebuiltSelectionInfo struct {
+type prebuiltSelectionInfo struct {
 	// e.g. (libc|prebuilt_libc)
 	selectedModuleName string
 	// Name of the apex_contributions module
@@ -199,6 +201,35 @@ func (p *PrebuiltSelectionInfoMap) GetSelectedModulesForApiDomain(apiDomain stri
 		}
 	}
 	return selected
+}
+
+// AddDependenciesOnSelectedModulesForApiDomain adds far variation dependencies for all selected
+// modules for the given api domain, and verifies that the dependencies are correct wrt to source vs
+// prebuilt.
+func (p *PrebuiltSelectionInfoMap) AddDependenciesOnSelectedModulesForApiDomain(ctx BottomUpMutatorContext, apiDomain string, tag blueprint.DependencyTag) {
+	variations := ctx.Target().Variations()
+
+	for _, entry := range *p {
+		if entry.apiDomain == apiDomain {
+			selected := entry.selectedModuleName
+			unprefixed := RemoveOptionalPrebuiltPrefix(selected)
+			if ctx.OtherModuleDependencyVariantExists(variations, unprefixed) {
+				added := ctx.AddFarVariationDependencies(variations, tag, unprefixed)
+				// If a prebuilt module was selected (indicated by the "prebuilt_" prefix), verify that a
+				// prebuilt module actually exists (either under its original "prebuilt_" name or renamed to
+				// source). We can assume it'll be selected by the unprefixed name then, but if only a
+				// source module exists then it would get selected too, so report an error rather than
+				// silently falling back to that.
+				//
+				// Skip the AllowMissingDependencies check, because by now we've registered an incorrect
+				// dependency, not just a missing one. If that's a problem then this approach needs to be
+				// revisited.
+				if HasPrebuiltPrefix(selected) && !ctx.OtherModuleExists(selected) && !IsModulePrebuilt(ctx, added[0]) {
+					ctx.ModuleErrorf("%s listed in apex_contributions %s does not exist\n", selected, entry.metadataModuleName)
+				}
+			}
+		}
+	}
 }
 
 // This module type does not have any build actions.

@@ -363,10 +363,6 @@ func TestSharedLib(t *testing.T) {
 		android.PrepareForTestWithDefaults,
 		android.PrepareForTestWithArchMutator,
 		android.PrepareForTestWithAllowMissingDependencies,
-		android.FixtureModifyContext(func(ctx *android.TestContext) {
-			// TODO(b/477627661): on-demand variants is not supported with allow missing deps.
-			ctx.SetSplitAllVariants(true)
-		}),
 		cc.PrepareForTestWithCcDefaultModules,
 		PrepareForTestWithPythonBuildComponents,
 	).RunTestWithBp(
@@ -424,6 +420,73 @@ func TestSharedLib(t *testing.T) {
 
 }
 
+func TestDarwinSharedLibTranslation(t *testing.T) {
+	t.Parallel()
+	ctx := android.GroupFixturePreparers(
+		android.PrepareForTestWithDefaults,
+		android.PrepareForTestWithArchMutator,
+		android.PrepareForTestWithAllowMissingDependencies,
+		PrepareForTestWithPythonBuildComponents,
+		PrepareForTestWithPythonMocks,
+		android.FixtureModifyConfig(func(config android.Config) {
+			// Mock the build target OS to Darwin
+			config.Targets[android.Darwin] = []android.Target{
+				{Os: android.Darwin, Arch: android.Arch{ArchType: android.X86_64}},
+			}
+			config.BuildOS = android.Darwin
+			config.BuildOSTarget = config.Targets[android.Darwin][0]
+		}),
+	).RunTestWithBp(
+		t,
+		`python_library_host {
+			name: "py-lib-host",
+			pkg_path: "my/pkg",
+			srcs: ["py-lib-host.py"],
+			shared_libs: ["clib-host"],
+		}
+
+		mock_shared_library {
+			name: "clib-host",
+			host_supported: true,
+		}`,
+	)
+
+	mod := ctx.ModuleForTests(t, "py-lib-host", "darwin_x86_64").Module().(*PythonLibraryModule)
+
+	// 1. Ensure the C-extension is mapped with .so extension and pkg_path prefix in data path mapping.
+	dataPathMappings := mod.dataPathMappings
+	if len(dataPathMappings) != 1 {
+		t.Fatalf("expected 1 data file, got: %d", len(dataPathMappings))
+	}
+	android.AssertStringEquals(
+		t,
+		"renamed C-extension in data path mapping",
+		"my/pkg/clib-host.so",
+		dataPathMappings[0].dest,
+	)
+
+	// 2. Verify the actual soong_zip command arguments to ensure that:
+	//    - all files (source and renamed C-extensions) use explicit destination paths via -e.
+	//    - no -P package prefix is used (since the full paths are resolved in -e).
+	//    - the original .dylib file is passed as -f.
+	zipRule := ctx.ModuleForTests(t, "py-lib-host", "darwin_x86_64").Output("py-lib-host.py.srcszip")
+	zipArgs := zipRule.Args["args"]
+
+	// Assert that the global -P prefix is NOT used
+	if strings.Contains(zipArgs, "-P ") {
+		t.Errorf("expected zip args to not contain any -P prefix, got: %q", zipArgs)
+	}
+
+	// Assert -e maps python source to its full package path
+	android.AssertStringDoesContain(t, "zip args contains -e my/pkg/py-lib-host.py", zipArgs, "-e my/pkg/py-lib-host.py")
+
+	// Assert -e maps extension to its full package path with .so extension
+	android.AssertStringDoesContain(t, "zip args contains -e my/pkg/clib-host.so", zipArgs, "-e my/pkg/clib-host.so")
+
+	// Assert -f has original dylib path
+	android.AssertStringMatches(t, "zip args contains -f clib-host.dylib", zipArgs, `-f .*/clib-host\.dylib`)
+}
+
 func expectModule(t *testing.T, ctx *android.TestContext, name, variant, expectedSrcsZip string, expectedPyRunfiles []string) {
 	module := ctx.ModuleForTests(t, name, variant)
 
@@ -440,6 +503,61 @@ func expectModule(t *testing.T, ctx *android.TestContext, name, variant, expecte
 	android.AssertDeepEquals(t, "pyRunfiles", expectedPyRunfiles, actualPyRunfiles)
 
 	android.AssertPathRelativeToTopEquals(t, "srcsZip", expectedSrcsZip, base.srcsZip)
+}
+
+func TestConfigurableLibs(t *testing.T) {
+	t.Parallel()
+	ctx := android.GroupFixturePreparers(
+		android.PrepareForTestWithDefaults,
+		android.PrepareForTestWithArchMutator,
+		android.PrepareForTestWithAllowMissingDependencies,
+		cc.PrepareForTestWithCcDefaultModules,
+		PrepareForTestWithPythonBuildComponents,
+	).RunTestWithBp(
+		t,
+		`python_library {
+			name: "py3-stdlib",
+			host_supported: true,
+		}
+
+		cc_binary {
+			name: "py3-launcher",
+			host_supported: true,
+		}
+
+		python_library_host {
+			name: "lib1",
+			srcs: ["file1.py"],
+		}
+
+		python_library_host {
+			name: "lib2",
+			srcs: ["file2.py"],
+		}
+
+		python_library_host {
+			name: "py-lib-host",
+			srcs: ["py-lib-host.py"],
+			libs: [] + select(arch(), {
+				"x86_64": ["lib1"],
+				"default": ["lib2"],
+			}),
+		}`,
+	)
+	if len(ctx.Errs) > 0 {
+		t.Errorf("Expected got: %s, want: 0 errs", ctx.Errs)
+	}
+
+	var depNames []string
+	ctx.VisitDirectDeps(ctx.ModuleForTests(t, "py-lib-host", ctx.Config.BuildOSTarget.String()).Module(), func(dep android.Module) {
+		if _, ok := dep.(*PythonLibraryModule); ok {
+			depNames = append(depNames, dep.Name())
+		}
+	})
+
+	if !android.InList("lib1", depNames) {
+		t.Errorf("expected dependency on 'lib1', but got %v", depNames)
+	}
 }
 
 func TestMain(m *testing.M) {

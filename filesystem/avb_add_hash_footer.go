@@ -85,12 +85,16 @@ func avbAddHashFooterFactory() android.Module {
 	return module
 }
 
+func (a *avbAddHashFooter) DepsMutator(ctx android.BottomUpMutatorContext) {
+	ctx.AddHostToolDependencies("avbtool")
+}
+
 func (a *avbAddHashFooter) installFileName() string {
 	return proptools.StringDefault(a.properties.Filename, a.BaseModuleName()+".img")
 }
 
 func (a *avbAddHashFooter) GenerateAndroidBuildActions(ctx android.ModuleContext) {
-	builder := android.NewRuleBuilder(pctx, ctx).SandboxDisabled()
+	builder := android.NewRuleBuilder(pctx, ctx)
 	src := a.properties.Src.GetOrDefault(ctx, "")
 
 	if src == "" {
@@ -99,7 +103,7 @@ func (a *avbAddHashFooter) GenerateAndroidBuildActions(ctx android.ModuleContext
 	}
 	input := android.PathForModuleSrc(ctx, src)
 	output := android.PathForModuleOut(ctx, a.installFileName())
-	builder.Command().Text("cp").Input(input).Output(output)
+	builder.Command().BuiltTool("cp").Input(input).Output(output)
 
 	cmd := builder.Command().BuiltTool("avbtool").Text("add_hash_footer")
 

@@ -63,7 +63,7 @@ func init() {
 
 type toolchainX86_64 struct {
 	toolchain64Bit
-	toolchainRustFlags string
+	toolchainRustFlags []string
 	cc_toolchain       cc_config.Toolchain
 }
 
@@ -74,13 +74,15 @@ func (t *toolchainX86_64) RustTriple() string {
 func (t *toolchainX86_64) ToolchainLinkFlags(ctx ToolchainFlagsContext) cc_config.FlagsWithDeps {
 	// Prepend the lld flags from cc_config so we stay in sync with cc
 	deviceGlobalLinkFlags := cc_config.FlagsWithDeps{
-		Flags: "${config.DeviceGlobalLinkFlags}",
+		Flags: []string{"${config.DeviceGlobalLinkFlags}"},
 	}
 	x8664ToolchainLinkFlags := cc_config.FlagsWithDeps{
-		Flags: "${config.X86_64ToolchainLinkFlags}",
+		Flags: []string{"${config.X86_64ToolchainLinkFlags}"},
 	}
 	ccFlags := t.cc_toolchain.Ldflags(ctx)
-	ccFlags.Flags = strings.ReplaceAll(ccFlags.Flags, "${config.", "${cc_config.")
+	for i, flag := range ccFlags.Flags {
+		ccFlags.Flags[i] = strings.ReplaceAll(flag, "${config.", "${cc_config.")
+	}
 	return deviceGlobalLinkFlags.Append(ccFlags).Append(x8664ToolchainLinkFlags)
 }
 
@@ -116,7 +118,7 @@ func x86_64ToolchainFactory(arch android.Arch) Toolchain {
 
 	cc_toolchain := cc_config.FindToolchain(android.Android, arch, false)
 	return &toolchainX86_64{
-		toolchainRustFlags: strings.Join(toolchainRustFlags, " "),
+		toolchainRustFlags: toolchainRustFlags,
 		cc_toolchain:       cc_toolchain,
 	}
 }

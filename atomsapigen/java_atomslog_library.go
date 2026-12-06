@@ -74,15 +74,24 @@ func (this *JavaAtomslogLibraryCallbacks) DepsMutator(module *java.GeneratedJava
 			aidlVersion = *this.properties.Aidl_version
 		}
 		module.AddStaticLibrary(fmt.Sprintf(aidlLibFmt, aidlVersion, "java"))
+	} else {
+		if module.Library.Module.SdkVersion(ctx).Kind != android.SdkNone {
+			module.AddSharedLibrary("hide-annotation-lib")
+		}
 	}
 
-	module.AddStaticLibrary("androidx.annotation_annotation")
+	// Link androidx.annotation_annotation as a shared library (compile-only) since
+	// the annotations used (e.g. @RequiresApi, @VisibleForTesting) have CLASS retention
+	// and are not needed at runtime. This avoids duplicate classes in dependent modules.
+	module.AddSharedLibrary("androidx.annotation_annotation")
 
 	this.properties.Extra_srcs = []string{":stats-log-api-gen-java-srcs"}
 
 	if protoSrcs := this.properties.Proto_srcs; protoSrcs != nil {
 		this.properties.Proto_srcs = append(protoSrcs, protoDepSrcs...)
 	}
+
+	ctx.AddHostToolDependencies("stats-log-api-gen", "sbox", "soong_zip")
 }
 
 func (this *JavaAtomslogLibraryCallbacks) GenerateSourceJarBuildActions(module *java.GeneratedJavaLibraryModule, ctx android.ModuleContext) (android.Path, android.Path) {
@@ -104,9 +113,9 @@ func (this *JavaAtomslogLibraryCallbacks) GenerateSourceJarBuildActions(module *
 	srcJarDir := android.PathForModuleGen(ctx)
 	srcJarPath := android.PathForModuleGen(ctx, ctx.ModuleName()+".srcjar")
 
-	ruleBuilder := android.NewRuleBuilder(pctx, ctx).SandboxDisabled().Sbox(srcJarDir, android.PathForModuleOut(ctx, "java.sbox.textproto"))
-	ruleBuilder.Command().Text("rm -rf").OutputDir(ctx.ModuleName() + ".srcjar.tmp")
-	ruleBuilder.Command().Text("mkdir -p").OutputDir(ctx.ModuleName() + ".srcjar.tmp")
+	ruleBuilder := android.NewRuleBuilder(pctx, ctx).Sbox(srcJarDir, android.PathForModuleOut(ctx, "java.sbox.textproto"))
+	ruleBuilder.Command().BuiltTool("rm").Flag("-rf").OutputDir(ctx.ModuleName() + ".srcjar.tmp")
+	ruleBuilder.Command().BuiltTool("mkdir").Flag("-p").OutputDir(ctx.ModuleName() + ".srcjar.tmp")
 	javaGenCmd := ruleBuilder.Command().BuiltTool("stats-log-api-gen").
 		FlagWithOutput("--java ", srcJarPath.AddExtension(ctx, "tmp").Join(ctx, className+".java")).
 		FlagWithArg("--javaClass ", className).
@@ -157,7 +166,7 @@ func (this *JavaAtomslogLibraryCallbacks) GenerateSourceJarBuildActions(module *
 
 	// Copy extra srcs like StatsHistogram.java to be alongside the generated java for the srcjar.
 	extraSrcsPaths := android.PathsForModuleSrc(ctx, this.properties.Extra_srcs)
-	ruleBuilder.Command().Text("cp").Inputs(extraSrcsPaths).OutputDir(ctx.ModuleName() + ".srcjar.tmp")
+	ruleBuilder.Command().BuiltTool("cp").Inputs(extraSrcsPaths).OutputDir(ctx.ModuleName() + ".srcjar.tmp")
 
 	ruleBuilder.Command().BuiltTool("soong_zip").
 		Flag("-srcjar").

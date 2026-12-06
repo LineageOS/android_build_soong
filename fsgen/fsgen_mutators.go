@@ -17,6 +17,7 @@ package fsgen
 import (
 	"container/list"
 	"fmt"
+	"maps"
 	"slices"
 	"strings"
 	"sync"
@@ -27,6 +28,10 @@ import (
 
 	"github.com/google/blueprint/proptools"
 )
+
+func registerFsgenPrePartialMutators(ctx android.RegisterMutatorsContext) {
+	ctx.BottomUp("fs_prepartial", fsPrePartialMutator).MutatesGlobalState()
+}
 
 func RegisterCollectFileSystemDepsMutators(ctx android.RegisterMutatorsContext) {
 	ctx.BottomUp("fs_recovery_fstab", setRecoveryFstabSrcs).MutatesGlobalState()
@@ -102,7 +107,7 @@ func (m *moduleToInstallationProps) GetFromModuleName(name string) (string, inst
 		return "", installationProperties{}, false
 	}
 	// If the name has a fully qualified module name format, get it from the fully qualified module name
-	if strings.HasPrefix("//", name) {
+	if strings.HasPrefix(name, "//") {
 		prop, ok := m.GetFromFullyQualifiedModuleName(name)
 		return name, prop, ok
 	}
@@ -152,6 +157,9 @@ type FsGenState struct {
 
 	// Name of the generated recovery fstab module name
 	recoveryFstabModuleName string
+
+	// Source (e.g. ":module" or "//namespace:module") for the generated microdroid_vendor_digest.
+	microdroidVendorDigestSrc string
 
 	// Mapping of the partition type to the list of overridden modules that will be listed as
 	// `Overridden_modules` in the generated filesystem modules
@@ -235,7 +243,6 @@ func createFsGenState(ctx android.LoadHookContext, generatedPrebuiltEtcModuleNam
 					"libdmabufheap":                             defaultDepCandidateProps(ctx.Config()),
 					"libgsi":                                    defaultDepCandidateProps(ctx.Config()),
 					"llndk.libraries.txt":                       defaultDepCandidateProps(ctx.Config()),
-					"logpersist.start":                          defaultDepCandidateProps(ctx.Config()),
 					"notice_xml_system":                         defaultDepCandidateProps(ctx.Config()),
 					"update_engine_sideload":                    defaultDepCandidateProps(ctx.Config()),
 					// keep-sorted end
@@ -259,7 +266,9 @@ func createFsGenState(ctx android.LoadHookContext, generatedPrebuiltEtcModuleNam
 				"system_ext": {
 					"notice_xml_system_ext": defaultDepCandidateProps(ctx.Config()),
 				},
-				"userdata": {},
+				"system_other": {},
+				"userdata":     {},
+				"android_esp":  {},
 				"system_dlkm": {
 					// these are phony required deps of the phony fs_config_dirs_nonsystem
 					"fs_config_dirs_system_dlkm":  defaultDepCandidateProps(ctx.Config()),
@@ -283,6 +292,16 @@ func createFsGenState(ctx android.LoadHookContext, generatedPrebuiltEtcModuleNam
 				"vendor_ramdisk_fragment_dlkm": {},
 				"vendor_ramdisk-test-harness":  {},
 				"vendor_kernel_ramdisk":        {},
+				"ota_recovery_ramdisk": {
+					"sepolicy.ota_recovery":               defaultDepCandidateProps(ctx.Config()),
+					"plat_file_contexts.ota_recovery":     defaultDepCandidateProps(ctx.Config()),
+					"plat_property_contexts.ota_recovery": defaultDepCandidateProps(ctx.Config()),
+					"vendor_file_contexts.ota_recovery":   defaultDepCandidateProps(ctx.Config()),
+					"ota_recovery_fstab":                  defaultDepCandidateProps(ctx.Config()),
+					"ota_recovery_init_rc":                defaultDepCandidateProps(ctx.Config()),
+					"ueventd.rc.ota_recovery":             defaultDepCandidateProps(ctx.Config()),
+				},
+				"ota_recovery_dlkm": {},
 				"recovery": {
 					"sepolicy.recovery":                     defaultDepCandidateProps(ctx.Config()),
 					"plat_file_contexts.recovery":           defaultDepCandidateProps(ctx.Config()),
@@ -383,7 +402,14 @@ func checkDepModuleInMultipleNamespaces(mctx android.BottomUpMutatorContext, fou
 }
 
 func appendDepIfAppropriate(mctx android.BottomUpMutatorContext, deps *multilibDeps, installPartition string, nbs android.NativeBridgeSupport, moduleName string) {
+	fsGenState := mctx.Config().Get(fsGenStateOnceKey).(*FsGenState)
+	if android.InList(fullyQualifiedModuleName(moduleName, mctx.Namespace().Path), fsGenState.overriddenModuleNames[installPartition]) {
+		return
+	}
 	checkDepModuleInMultipleNamespaces(mctx, *deps, moduleName, installPartition)
+	if !mctx.OtherModuleExists(fullyQualifiedModuleName(moduleName, mctx.Namespace().Path)) {
+		return
+	}
 	arch := mctx.Module().Target().Arch.ArchType
 	if android.InList(installPartition, []string{
 		"recovery",
@@ -400,7 +426,15 @@ func appendDepIfAppropriate(mctx android.BottomUpMutatorContext, deps *multilibD
 		if mctx.Namespace().Path != "." {
 			(*deps)[moduleName].Namespace = mctx.Namespace().Path
 		}
-		(*deps)[moduleName].Arch = append((*deps)[moduleName].Arch, arch)
+		archExists := false
+		for _, a := range (*deps)[moduleName].Arch {
+			if arch == a {
+				archExists = true
+			}
+		}
+		if !archExists {
+			(*deps)[moduleName].Arch = append((*deps)[moduleName].Arch, arch)
+		}
 		(*deps)[moduleName].NativeBridgeSupport[nbs] = true
 	} else {
 		multilib, _ := mctx.Module().DecodeMultilib(mctx)
@@ -420,6 +454,13 @@ func isEligibleForFsDeps(mctx android.BottomUpMutatorContext) bool {
 	// - its namespace is included in PRODUCT_SOONG_NAMESPACES
 	// - it is not hidden from make
 	// - it is a preferred variant in a source/prebuilt pair
+	// - it is installable
+	if linkable, ok := m.(cc.LinkableInterface); ok {
+		if !proptools.BoolDefault(linkable.Installable(), true) {
+			return false
+		}
+	}
+
 	return m.Enabled(mctx) && m.ExportedToMake() && !m.IsHideFromMake() && android.IsModulePreferred(m)
 }
 
@@ -445,6 +486,22 @@ func collectDepsMutator(mctx android.BottomUpMutatorContext) {
 
 	image, imageOk := mctx.Module().(android.ImageInterface)
 
+	microdroidVendorImageModule := proptools.String(mctx.Config().ProductVariables().MicrodroidVendorImageModule)
+	if microdroidVendorImageModule != "" && moduleName == microdroidVendorImageModule {
+		namespacePath := mctx.Namespace().Path
+		if namespacePath == "." {
+			if fsGenState.microdroidVendorDigestSrc == "" {
+				fsGenState.microdroidVendorDigestSrc = ":" + moduleName
+			}
+			// Otherwise, prioritize the qualified name.
+		} else if strings.HasPrefix(fsGenState.microdroidVendorDigestSrc, "//") {
+			prevNamespace := strings.Split(strings.TrimPrefix(fsGenState.microdroidVendorDigestSrc, "//"), ":")[0]
+			mctx.ModuleErrorf("MICRODROID_VENDOR_IMAGE_MODULE (%s) defined in multiple namespaces: %s and %s", moduleName, prevNamespace, namespacePath)
+		} else {
+			fsGenState.microdroidVendorDigestSrc = fmt.Sprintf("//%s:%s", namespacePath, moduleName)
+		}
+	}
+
 	if _, ok := fsGenState.depCandidatesMap[moduleName]; ok {
 		installPartition := m.PartitionTag(mctx.DeviceConfig())
 		systemPartitionFalsePositive := installPartition == "system" && android.InList(m.ImageVariation().Variation, []string{
@@ -454,6 +511,8 @@ func collectDepsMutator(mctx android.BottomUpMutatorContext) {
 			android.RamdiskVariation,
 			android.VendorRamdiskVariation,
 			android.RecoveryVariation,
+			android.OtaRecoveryRamdiskVariation,
+			android.OtaRecoveryDlkmVariation,
 		})
 		if isEligibleForFsDeps(mctx) && !systemPartitionFalsePositive {
 			appendDepIfAppropriate(mctx, fsGenState.fsDeps[installPartition], installPartition, android.NativeBridgeDisabled, mctx.ModuleName())
@@ -582,6 +641,23 @@ func crossPartitionRequiredMutator(mctx android.BottomUpMutatorContext) {
 	defer fsGenState.fsDepsMutex.Unlock()
 	additionalCrossPartitionRequiredDeps := correctCrossPartitionRequiredDeps(mctx.Config())
 	fullyQualifiedModuleName := fullyQualifiedModuleName(mctx.ModuleName(), mctx.Namespace().Path)
+
+	// For system_ext binaries, always add the shared lib deps to autogenerated system image.
+	// This would add the shared libs that are either
+	// 1. `system_ext_specific: true`
+	// 2. `system_ext_specific: false`.
+	// The former will be filtered out by the PartitionTag filtering in android_filesystem.
+	//
+	// This hack exists since crossPartitionRequiredMutator is not guaranteed to run on the shared lib
+	// dependency after the non primary variant pruning.
+	if _, ok := (*fsGenState.fsDeps["system_ext"])[fullyQualifiedModuleName]; ok {
+		if props, ok := fsGenState.moduleToInstallationProps.GetFromFullyQualifiedModuleName(fullyQualifiedModuleName); ok {
+			for _, sharedLibModule := range props.CcAndRustSharedLibs {
+				appendDepIfAppropriate(mctx, fsGenState.fsDeps["system"], "system", android.NativeBridgeDisabled, sharedLibModule)
+			}
+		}
+	}
+
 	if xPartitionDep, ok := additionalCrossPartitionRequiredDeps[fullyQualifiedModuleName]; ok && mctx.Module().PartitionTag(mctx.DeviceConfig()) == xPartitionDep.partition {
 		// For shared libraries, add the dependency only if the archType of the dep and parent match.
 		addXPartitionDep := !xPartitionDep.isSharedLibDep || android.InList(mctx.Target().Arch.ArchType, xPartitionDep.archesOfRequiredSharedLibDep)
@@ -597,6 +673,19 @@ func setDepsMutator(mctx android.BottomUpMutatorContext) {
 	}
 	removeOverriddenDeps(mctx)
 	fsGenState := mctx.Config().Get(fsGenStateOnceKey).(*FsGenState)
+
+	if fsGenState.microdroidVendorDigestSrc != "" && !mctx.Module().UseGenericConfig() && mctx.ModuleName() == generatedModuleName(mctx.Config(), "microdroid_vendor_digest") {
+		proptools.AppendMatchingProperties(
+			mctx.Module().GetProperties(),
+			&struct {
+				Srcs proptools.Configurable[[]string]
+			}{
+				Srcs: android.NewSimpleConfigurable([]string{fsGenState.microdroidVendorDigestSrc}),
+			},
+			nil,
+		)
+	}
+
 	fsDeps := fsGenState.fsDeps
 	m := mctx.Module()
 	if partition := fsGenState.soongGeneratedPartitions.typeForName(m.Name()); partition != "" {
@@ -615,14 +704,24 @@ func setDepsMutator(mctx android.BottomUpMutatorContext) {
 			return
 		}
 
-		backgroundRecoveryImageGenerator, _ := getRecoveryBackgroundPicturesGeneratorModuleName(mctx)
+		var highPriorityDeps []string
+		if partition == "recovery" {
+			backgroundRecoveryImageGenerator, _ := getRecoveryBackgroundPicturesGeneratorModuleName(mctx)
+			highPriorityDeps = append(highPriorityDeps, backgroundRecoveryImageGenerator)
+		}
+		highPriorityDeps = append(highPriorityDeps, fsGenState.generatedPrebuiltEtcModuleNames...)
 		// backgroundRecoveryImageGenerator generates additional images which takes precedence over images files
 		// created by other deps of recovery.img.
 		// Use this in highPriorityDeps
-		depsStruct := generateDepStruct(*fsDeps[partition], append([]string{backgroundRecoveryImageGenerator}, fsGenState.generatedPrebuiltEtcModuleNames...), overriddenDeps)
+		depsStruct := generateDepStruct(*fsDeps[partition], highPriorityDeps, overriddenDeps)
 		if err := proptools.AppendMatchingProperties(m.GetProperties(), depsStruct, nil); err != nil {
 			mctx.ModuleErrorf(err.Error())
 		}
+	}
+
+	// Create a dependency from the sentinel `droid` module to the autogenerated android_device
+	if m.Name() == "droid" && mctx.ModuleDir() == "build/soong" {
+		mctx.AddFarVariationDependencies(mctx.Config().AndroidFirstDeviceTarget.Variations(), nil, generatedModuleName(mctx.Config(), "device"))
 	}
 }
 
@@ -919,8 +1018,8 @@ func correctCrossPartitionRequiredDeps(config android.Config) map[string]crossPa
 				if moduleProps.Partition != visitingModule.parentPartition {
 					if !visitingModule.isSharedLibDep || moduleProps.Partition == "system" {
 						if entry, exists := ret[visitingModule.directDepName]; exists {
-							archesOfRequiredSharedLibDep := append(entry.archesOfRequiredSharedLibDep, visitingModule.parentArchType)
-							entry.archesOfRequiredSharedLibDep = archesOfRequiredSharedLibDep
+							entry.archesOfRequiredSharedLibDep = append(entry.archesOfRequiredSharedLibDep, visitingModule.parentArchType)
+							ret[visitingModule.directDepName] = entry
 						} else {
 							ret[visitingModule.directDepName] = crossPartitionRequiredDep{
 								partition:                    moduleProps.Partition,
@@ -935,6 +1034,7 @@ func correctCrossPartitionRequiredDeps(config android.Config) map[string]crossPa
 					for _, requiredModule := range moduleProps.Required {
 						moduleNamesStack = append(moduleNamesStack, directDepWithParentPartition{
 							parentPartition: moduleProps.Partition,
+							parentArchType:  moduleProps.ArchType,
 							directDepName:   requiredModule,
 						})
 					}
@@ -942,6 +1042,7 @@ func correctCrossPartitionRequiredDeps(config android.Config) map[string]crossPa
 						for _, rustLibModule := range moduleProps.CcAndRustSharedLibs {
 							moduleNamesStack = append(moduleNamesStack, directDepWithParentPartition{
 								parentPartition: moduleProps.Partition,
+								parentArchType:  moduleProps.ArchType,
 								directDepName:   rustLibModule,
 								isSharedLibDep:  true,
 							})
@@ -1028,4 +1129,41 @@ func generateDepStruct(deps map[string]*depCandidateProps, highPriorityDeps []st
 	depsStruct.Overridden_deps = android.SortedUniqueStrings(overriddenDeps)
 
 	return &depsStruct
+}
+
+// fsPrePartialMutator marks modules necessary to build droid in partial_analysis.
+// fsgen uses mutators to modify a global, and the global is then used to determine the properties
+// of the autogenerated android_device.
+// Marking modules such as PRODUCT_PACKAGES mandatory ensures that the global has the correct values in
+// partial analysis.
+func fsPrePartialMutator(ctx android.BottomUpMutatorContext) {
+	userRequestedPartialAnalysisTargets := ctx.GetPartialAnalysisTargets()
+	if len(userRequestedPartialAnalysisTargets) == 0 {
+		return
+	}
+	fsGenState := ctx.Config().Get(fsGenStateOnceKey).(*FsGenState)
+	isDroidRequestedByUser := android.InList("droid", userRequestedPartialAnalysisTargets) // via sentinel
+
+	if ctx.ModuleName() == "droid" && isDroidRequestedByUser {
+		ctx.AppendMandatoryAnalysisTargets(slices.Collect(maps.Keys(fsGenState.depCandidatesMap)))
+		ctx.AppendMandatoryAnalysisTargets(ctx.Config().ProductVariables().ProductHostPackages)
+	}
+
+	if _, inDepCandidates := fsGenState.depCandidatesMap[ctx.ModuleName()]; inDepCandidates && isDroidRequestedByUser {
+		// For override modules, mark the base module as mandatory.
+		// This is necesasry since fsgen uses the partition-tag of the base module
+		// to add the override module to the deps of the appropriate filesystem module (system, vendor, product, ...)
+		if override, ok := ctx.Module().(android.OverrideModule); ok {
+			base := override.GetOverriddenModuleName()
+			if strings.HasPrefix(base, "//") {
+				base = strings.Split(base, ":")[1]
+			}
+			ctx.AppendMandatoryAnalysisTargets([]string{base})
+		}
+		// Mark the required modules as mandatory.
+		// This is necessary so that required modules of `phony` modules do not get skipped by fsgen.
+		ctx.AppendMandatoryAnalysisTargets(ctx.Module().RequiredModuleNames(ctx))
+		ctx.AppendMandatoryAnalysisTargets(ctx.Module().HostRequiredModuleNames())
+		ctx.AppendMandatoryAnalysisTargets(ctx.Module().TargetRequiredModuleNames())
+	}
 }

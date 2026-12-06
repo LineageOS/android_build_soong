@@ -16,6 +16,18 @@ package {
     default_applicable_licenses: ["Android-Apache-2.0"],
 }
 
+bootstrap_go_package {
+    name: "soong-cmd-docs-proto",
+    pkgPath: "android/soong/cmd/soong_build/soong_docs_proto",
+    deps: [
+        "golang-protobuf-reflect-protoreflect",
+        "golang-protobuf-runtime-protoimpl",
+    ],
+    srcs: [
+        "soong_docs_proto/soong_docs.pb.go",
+    ],
+}
+
 blueprint_go_binary {
     name: "soong_build",
     deps: [
@@ -31,6 +43,7 @@ blueprint_go_binary {
         "soong",
         "soong-android",
         "soong-android-allowlists",
+        "soong-cmd-docs-proto",
         "soong-provenance",
         "soong-shared",
         "soong-ui-metrics_proto",

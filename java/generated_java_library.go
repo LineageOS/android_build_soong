@@ -115,7 +115,9 @@ func (module *GeneratedJavaLibraryModule) GenerateAndroidBuildActions(ctx androi
 	srcJarPath, cacheOutputPath := module.callbacks.GenerateSourceJarBuildActions(module, ctx)
 
 	module.Library.properties.Generated_srcjars = append(module.Library.properties.Generated_srcjars, srcJarPath)
-	module.Library.properties.Aconfig_Cache_files = append(module.Library.properties.Aconfig_Cache_files, cacheOutputPath)
+	if cacheOutputPath != nil {
+		module.Library.properties.Aconfig_cache_files = append(module.Library.properties.Aconfig_cache_files, cacheOutputPath)
+	}
 	module.Library.GenerateAndroidBuildActions(ctx)
 }
 

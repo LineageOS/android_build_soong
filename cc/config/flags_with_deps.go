@@ -17,24 +17,66 @@ package config
 import (
 	"android/soong/android"
 	"slices"
-	"strings"
 )
 
+//go:generate go run ../../../blueprint/gobtools/codegen
+
+// @auto-generate: gob
 type FlagsWithDeps struct {
-	Flags string
-	Deps  android.Paths
+	Flags      []string
+	Deps       android.Paths
+	OrderOnlys android.Paths
+}
+
+// Returns the length of the string you'd get if you joined all Flags with a single space.
+func (f FlagsWithDeps) FlagsLen() int {
+	result := 0
+	for _, flag := range f.Flags {
+		result += len(flag) + 1
+	}
+	// Remove the last space.
+	if len(f.Flags) > 0 {
+		result -= 1
+	}
+	return result
 }
 
 func (f FlagsWithDeps) Append(other FlagsWithDeps) FlagsWithDeps {
 	return FlagsWithDeps{
-		Flags: f.Flags + " " + other.Flags,
-		Deps:  slices.Concat(f.Deps, other.Deps),
+		Flags:      slices.Concat(f.Flags, other.Flags),
+		Deps:       slices.Concat(f.Deps, other.Deps),
+		OrderOnlys: slices.Concat(f.OrderOnlys, other.OrderOnlys),
+	}
+}
+
+func (f FlagsWithDeps) Prepend(other FlagsWithDeps) FlagsWithDeps {
+	return FlagsWithDeps{
+		Flags:      slices.Concat(other.Flags, f.Flags),
+		Deps:       slices.Concat(other.Deps, f.Deps),
+		OrderOnlys: slices.Concat(other.OrderOnlys, f.OrderOnlys),
 	}
 }
 
 func (f FlagsWithDeps) AppendNoDeps(flags ...string) FlagsWithDeps {
 	return FlagsWithDeps{
-		Flags: f.Flags + " " + strings.Join(flags, " "),
-		Deps:  f.Deps,
+		Flags:      slices.Concat(f.Flags, flags),
+		Deps:       f.Deps,
+		OrderOnlys: f.OrderOnlys,
 	}
+}
+
+func (f FlagsWithDeps) PrependNoDeps(flags ...string) FlagsWithDeps {
+	return FlagsWithDeps{
+		Flags:      slices.Concat(flags, f.Flags),
+		Deps:       f.Deps,
+		OrderOnlys: f.OrderOnlys,
+	}
+}
+
+func ConcatFlagsWithDeps(list ...FlagsWithDeps) FlagsWithDeps {
+	var result FlagsWithDeps
+	for _, f := range list {
+		result = result.Append(f)
+	}
+	return result
 }

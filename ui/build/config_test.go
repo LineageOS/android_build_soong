@@ -44,6 +44,7 @@ func testContext() Context {
 
 func TestConfigParseArgsJK(t *testing.T) {
 	ctx := testContext()
+	defaultJ := runtime.NumCPU() + 2
 
 	testCases := []struct {
 		args []string
@@ -52,29 +53,31 @@ func TestConfigParseArgsJK(t *testing.T) {
 		keepGoing int
 		remaining []string
 	}{
-		{nil, -1, -1, nil},
+		{nil, defaultJ, -1, nil},
 
-		{[]string{"-j"}, -1, -1, nil},
+		{[]string{"-j"}, defaultJ, -1, nil},
 		{[]string{"-j1"}, 1, -1, nil},
+		{[]string{"-j1", "--force-low-j"}, 1, -1, nil},
 		{[]string{"-j1234"}, 1234, -1, nil},
 
 		{[]string{"-j", "1"}, 1, -1, nil},
+		{[]string{"-j", "1", "--force-low-j"}, 1, -1, nil},
 		{[]string{"-j", "1234"}, 1234, -1, nil},
 		{[]string{"-j", "1234", "abc"}, 1234, -1, []string{"abc"}},
-		{[]string{"-j", "abc"}, -1, -1, []string{"abc"}},
-		{[]string{"-j", "1abc"}, -1, -1, []string{"1abc"}},
+		{[]string{"-j", "abc"}, defaultJ, -1, []string{"abc"}},
+		{[]string{"-j", "1abc"}, defaultJ, -1, []string{"1abc"}},
 
-		{[]string{"-k"}, -1, 0, nil},
-		{[]string{"-k0"}, -1, 0, nil},
-		{[]string{"-k1"}, -1, 1, nil},
-		{[]string{"-k1234"}, -1, 1234, nil},
+		{[]string{"-k"}, defaultJ, 0, nil},
+		{[]string{"-k0"}, defaultJ, 0, nil},
+		{[]string{"-k1"}, defaultJ, 1, nil},
+		{[]string{"-k1234"}, defaultJ, 1234, nil},
 
-		{[]string{"-k", "0"}, -1, 0, nil},
-		{[]string{"-k", "1"}, -1, 1, nil},
-		{[]string{"-k", "1234"}, -1, 1234, nil},
-		{[]string{"-k", "1234", "abc"}, -1, 1234, []string{"abc"}},
-		{[]string{"-k", "abc"}, -1, 0, []string{"abc"}},
-		{[]string{"-k", "1abc"}, -1, 0, []string{"1abc"}},
+		{[]string{"-k", "0"}, defaultJ, 0, nil},
+		{[]string{"-k", "1"}, defaultJ, 1, nil},
+		{[]string{"-k", "1234"}, defaultJ, 1234, nil},
+		{[]string{"-k", "1234", "abc"}, defaultJ, 1234, []string{"abc"}},
+		{[]string{"-k", "abc"}, defaultJ, 0, []string{"abc"}},
+		{[]string{"-k", "1abc"}, defaultJ, 0, []string{"1abc"}},
 
 		// TODO: These are supported in Make, should we support them?
 		//{[]string{"-kj"}, -1, 0},
@@ -89,7 +92,7 @@ func TestConfigParseArgsJK(t *testing.T) {
 				t.Fatal(err)
 			})
 
-			env := Environment([]string{})
+			env := Environment{environ: []string{}}
 			c := &configImpl{
 				environ:   &env,
 				parallel:  -1,
@@ -111,6 +114,40 @@ func TestConfigParseArgsJK(t *testing.T) {
 				t.Errorf("for %q, remaining arguments:\nwant: %q\n got: %q\n",
 					strings.Join(tc.args, " "),
 					tc.remaining, c.arguments)
+			}
+		})
+	}
+}
+
+func TestValidateParallelThreads(t *testing.T) {
+	ctx := testContext()
+	defaultJ := runtime.NumCPU() + 2
+	numCPU := runtime.NumCPU()
+
+	testCases := []struct {
+		name       string
+		requestedJ int
+		totalRAM   uint64
+		forceLowJ  bool
+		want       int
+	}{
+		{"default when not requested", -1, 128 * 1024 * 1024 * 1024, false, defaultJ},
+		{"equal to numCPU", numCPU, 128 * 1024 * 1024 * 1024, false, numCPU},
+		{"greater than numCPU", numCPU + 4, 128 * 1024 * 1024 * 1024, false, numCPU + 4},
+		{"less than numCPU ample RAM", 2, 128 * 1024 * 1024 * 1024, false, 2},
+		{"less than numCPU low RAM", 2, 8 * 1024 * 1024 * 1024, false, 2},
+		{"less than numCPU with forceLowJ", 2, 128 * 1024 * 1024 * 1024, true, 2},
+	}
+
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			c := &configImpl{
+				totalRAM:  tc.totalRAM,
+				forceLowJ: tc.forceLowJ,
+			}
+			got := c.validateParallelThreads(ctx, tc.requestedJ)
+			if got != tc.want {
+				t.Errorf("validateParallelThreads() = %d, want %d", got, tc.want)
 			}
 		})
 	}
@@ -165,16 +202,16 @@ func TestConfigParseArgsVars(t *testing.T) {
 				t.Fatal(err)
 			})
 
-			e := Environment(tc.env)
+			e := Environment{environ: tc.env}
 			c := &configImpl{
 				environ: &e,
 			}
 			c.parseArgs(ctx, tc.args)
 
-			if !reflect.DeepEqual([]string(*c.environ), tc.expectedEnv) {
+			if !reflect.DeepEqual(c.environ.Environ(), tc.expectedEnv) {
 				t.Errorf("for env=%q args=%q, environment:\nwant: %q\n got: %q\n",
 					tc.env, tc.args,
-					tc.expectedEnv, []string(*c.environ))
+					tc.expectedEnv, c.environ.Environ())
 			}
 			if !reflect.DeepEqual(c.arguments, tc.remaining) {
 				t.Errorf("for env=%q args=%q, remaining arguments:\nwant: %q\n got: %q\n",
@@ -1019,7 +1056,7 @@ func TestBuildConfig(t *testing.T) {
 	}{
 		{
 			name:    "none set",
-			environ: Environment{},
+			environ: Environment{environ: []string{}},
 			expectedBuildConfig: &smpb.BuildConfig{
 				UseRbe:                proto.Bool(false),
 				NinjaWeightListSource: smpb.BuildConfig_NOT_USED.Enum(),
@@ -1027,7 +1064,7 @@ func TestBuildConfig(t *testing.T) {
 		},
 		{
 			name:    "partial compile not used",
-			environ: Environment{"SOONG_USE_PARTIAL_COMPILE=", "SOONG_PARTIAL_COMPILE=true"},
+			environ: Environment{environ: []string{"SOONG_USE_PARTIAL_COMPILE=", "SOONG_PARTIAL_COMPILE=true"}},
 			expectedBuildConfig: &smpb.BuildConfig{
 				UseRbe: proto.Bool(false),
 				SoongEnvVars: &smpb.SoongEnvVars{
@@ -1039,7 +1076,7 @@ func TestBuildConfig(t *testing.T) {
 		},
 		{
 			name:    "partial compile",
-			environ: Environment{"SOONG_USE_PARTIAL_COMPILE=true", "SOONG_PARTIAL_COMPILE=true"},
+			environ: Environment{environ: []string{"SOONG_USE_PARTIAL_COMPILE=true", "SOONG_PARTIAL_COMPILE=true"}},
 			expectedBuildConfig: &smpb.BuildConfig{
 				UseRbe: proto.Bool(false),
 				SoongEnvVars: &smpb.SoongEnvVars{
@@ -1052,7 +1089,7 @@ func TestBuildConfig(t *testing.T) {
 		{
 			// RBE is only supported on linux.
 			name:    "use rbe",
-			environ: Environment{"USE_RBE=1"},
+			environ: Environment{environ: []string{"USE_RBE=1"}},
 			expectedBuildConfig: &smpb.BuildConfig{
 				UseRbe:                proto.Bool(runtime.GOOS == "linux"),
 				NinjaWeightListSource: smpb.BuildConfig_NOT_USED.Enum(),
@@ -1086,12 +1123,12 @@ func TestGetMetricsUploaderApp(t *testing.T) {
 		expected    string
 	}{{
 		description: "Uploader binary exist",
-		environ:     Environment{"METRICS_UPLOADER=" + metricsUploaderPath},
+		environ:     Environment{environ: []string{"METRICS_UPLOADER=" + metricsUploaderPath}},
 		createFiles: true,
 		expected:    metricsUploaderPath,
 	}, {
 		description: "Uploader binary not exist",
-		environ:     Environment{"METRICS_UPLOADER=" + metricsUploaderPath},
+		environ:     Environment{environ: []string{"METRICS_UPLOADER=" + metricsUploaderPath}},
 		createFiles: false,
 		expected:    "",
 	}, {
@@ -1133,5 +1170,97 @@ func TestGetMetricsUploaderApp(t *testing.T) {
 				t.Errorf("expecting: %s, actual: %s", expected, actual)
 			}
 		})
+	}
+}
+
+func TestSisoBuildLabel(t *testing.T) {
+	testCases := []struct {
+		name     string
+		environ  map[string]string
+		expected string
+	}{
+		{
+			name: "Feature Disabled",
+			environ: map[string]string{
+				"USE_SISO_LABEL":       "false",
+				"SISO_BUILD_LABEL":     "should-be-ignored",
+				"TARGET_PRODUCT":       "aosp_arm64",
+				"TARGET_BUILD_VARIANT": "userdebug",
+			},
+			expected: "",
+		},
+		{
+			name: "Explicit SISO_BUILD_LABEL",
+			environ: map[string]string{
+				"USE_SISO_LABEL":       "true",
+				"SISO_BUILD_LABEL":     "custom-build-label",
+				"TARGET_PRODUCT":       "aosp_arm64",
+				"TARGET_BUILD_VARIANT": "userdebug",
+			},
+			expected: "custom-build-label",
+		},
+
+		{
+			name: "Derive from TargetProduct and Variant",
+			environ: map[string]string{
+				"USE_SISO_LABEL":       "true",
+				"TARGET_PRODUCT":       "aosp_cf_x86_64_only_phone",
+				"TARGET_BUILD_VARIANT": "userdebug",
+			},
+			expected: "aosp_cf_x86_64_only_phone-userdebug",
+		},
+		{
+			name: "Derive with TARGET_RELEASE",
+			environ: map[string]string{
+				"USE_SISO_LABEL":       "true",
+				"TARGET_PRODUCT":       "aosp_cf_x86_64_only_phone",
+				"TARGET_RELEASE":       "trunk_staging",
+				"TARGET_BUILD_VARIANT": "userdebug",
+			},
+			expected: "aosp_cf_x86_64_only_phone-trunk_staging-userdebug",
+		},
+	}
+
+	for _, tt := range testCases {
+		t.Run(tt.name, func(t *testing.T) {
+			env := Environment{}
+			for k, v := range tt.environ {
+				env.Set(k, v)
+			}
+			c := &configImpl{
+				environ: &env,
+			}
+			got := c.computeSisoBuildLabel()
+			if got != tt.expected {
+				t.Errorf("got=%v; want=%v", got, tt.expected)
+			}
+		})
+	}
+}
+
+func TestSisoBuildLabelDoubleCall(t *testing.T) {
+	env := Environment{}
+	env.Set("USE_SISO_LABEL", "true")
+	env.Set("SISO_BUILD_LABEL", "double-call-test-label")
+
+	c := &configImpl{
+		environ: &env,
+	}
+
+	// First call should perform the destructive read and return the label.
+	got1 := c.computeSisoBuildLabel()
+	if got1 != "double-call-test-label" {
+		t.Errorf("first call: got=%v; want=double-call-test-label", got1)
+	}
+
+	// Verify the true poisonous label was actually destroyed.
+	if _, ok := c.environ.Get("SISO_BUILD_LABEL"); ok {
+		t.Errorf("SISO_BUILD_LABEL was not unset from the environment after the first call")
+	}
+
+	// Second call should securely return the cached label despite the missing env var.
+	got2 := c.computeSisoBuildLabel()
+	if got2 != "double-call-test-label" {
+		t.Errorf("second call: got=%v; want=double-call-test-label", got2)
 	}
 }

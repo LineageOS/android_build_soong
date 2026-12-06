@@ -202,6 +202,21 @@ func (r FuzzPackagedModuleInfo) Encode(ctx gobtools.EncContext, buf *bytes.Buffe
 		}
 	}
 
+	if r.Corpus_zip == nil {
+		if err = gobtools.EncodeInt(buf, -1); err != nil {
+			return err
+		}
+	} else {
+		if err = gobtools.EncodeInt(buf, len(r.Corpus_zip)); err != nil {
+			return err
+		}
+		for val3 := 0; val3 < len(r.Corpus_zip); val3++ {
+			if err = gobtools.EncodeInterface(ctx, buf, r.Corpus_zip[val3]); err != nil {
+				return err
+			}
+		}
+	}
+
 	if err = gobtools.EncodeInterface(ctx, buf, r.Config); err != nil {
 		return err
 	}
@@ -214,8 +229,8 @@ func (r FuzzPackagedModuleInfo) Encode(ctx gobtools.EncContext, buf *bytes.Buffe
 		if err = gobtools.EncodeInt(buf, len(r.Data)); err != nil {
 			return err
 		}
-		for val3 := 0; val3 < len(r.Data); val3++ {
-			if err = gobtools.EncodeInterface(ctx, buf, r.Data[val3]); err != nil {
+		for val4 := 0; val4 < len(r.Data); val4++ {
+			if err = gobtools.EncodeInterface(ctx, buf, r.Data[val4]); err != nil {
 				return err
 			}
 		}
@@ -225,7 +240,7 @@ func (r FuzzPackagedModuleInfo) Encode(ctx gobtools.EncContext, buf *bytes.Buffe
 
 func (r FuzzPackagedModuleInfo) CustomHash(hasher *proptools.Hasher) error {
 	hasher.WriteString(":fuzz.FuzzPackagedModuleInfo")
-	hasher.WriteInt(5)
+	hasher.WriteInt(6)
 	hasher.WriteString(":.*FuzzConfigInfo")
 	val1 := r.FuzzConfig == nil
 	if val1 {
@@ -292,21 +307,51 @@ func (r FuzzPackagedModuleInfo) CustomHash(hasher *proptools.Hasher) error {
 			}
 		}
 	}
+	hasher.WriteString(":fuzz.android.Paths")
+	hasher.WriteString(":.[]Path")
+	hasher.WriteInt(len(r.Corpus_zip))
+	for val10 := 0; val10 < len(r.Corpus_zip); val10++ {
+		hasher.WriteString("android/soong/android:android.Path")
+		val11 := r.Corpus_zip[val10] == nil
+		if val11 {
+			hasher.WriteByte(0)
+		} else {
+			if v := reflect.ValueOf(r.Corpus_zip[val10]); v.Kind() == reflect.Ptr {
+				if v.IsNil() {
+					panic(fmt.Errorf("nil pointer is not supported in interface"))
+				} else {
+					val12 := r.Corpus_zip[val10] == nil
+					if val12 {
+						hasher.WriteByte(0)
+					} else {
+						val13 := func(hasher *proptools.Hasher) error {
+							return r.Corpus_zip[val10].(proptools.CustomHash).CustomHash(hasher)
+						}
+						if err := proptools.HashReference(hasher, uintptr(v.Pointer()), val13); err != nil {
+							return err
+						}
+					}
+				}
+			} else {
+				r.Corpus_zip[val10].(proptools.CustomHash).CustomHash(hasher)
+			}
+		}
+	}
 	hasher.WriteString(":fuzz.android.Path")
-	val10 := r.Config == nil
-	if val10 {
+	val14 := r.Config == nil
+	if val14 {
 		hasher.WriteByte(0)
 	} else {
 		if v := reflect.ValueOf(r.Config); v.Kind() == reflect.Ptr {
 			if v.IsNil() {
 				panic(fmt.Errorf("nil pointer is not supported in interface"))
 			} else {
-				val11 := r.Config == nil
-				if val11 {
+				val15 := r.Config == nil
+				if val15 {
 					hasher.WriteByte(0)
 				} else {
-					val12 := func(hasher *proptools.Hasher) error { return r.Config.(proptools.CustomHash).CustomHash(hasher) }
-					if err := proptools.HashReference(hasher, uintptr(v.Pointer()), val12); err != nil {
+					val16 := func(hasher *proptools.Hasher) error { return r.Config.(proptools.CustomHash).CustomHash(hasher) }
+					if err := proptools.HashReference(hasher, uintptr(v.Pointer()), val16); err != nil {
 						return err
 					}
 				}
@@ -318,28 +363,28 @@ func (r FuzzPackagedModuleInfo) CustomHash(hasher *proptools.Hasher) error {
 	hasher.WriteString(":fuzz.android.Paths")
 	hasher.WriteString(":.[]Path")
 	hasher.WriteInt(len(r.Data))
-	for val13 := 0; val13 < len(r.Data); val13++ {
+	for val17 := 0; val17 < len(r.Data); val17++ {
 		hasher.WriteString("android/soong/android:android.Path")
-		val14 := r.Data[val13] == nil
-		if val14 {
+		val18 := r.Data[val17] == nil
+		if val18 {
 			hasher.WriteByte(0)
 		} else {
-			if v := reflect.ValueOf(r.Data[val13]); v.Kind() == reflect.Ptr {
+			if v := reflect.ValueOf(r.Data[val17]); v.Kind() == reflect.Ptr {
 				if v.IsNil() {
 					panic(fmt.Errorf("nil pointer is not supported in interface"))
 				} else {
-					val15 := r.Data[val13] == nil
-					if val15 {
+					val19 := r.Data[val17] == nil
+					if val19 {
 						hasher.WriteByte(0)
 					} else {
-						val16 := func(hasher *proptools.Hasher) error { return r.Data[val13].(proptools.CustomHash).CustomHash(hasher) }
-						if err := proptools.HashReference(hasher, uintptr(v.Pointer()), val16); err != nil {
+						val20 := func(hasher *proptools.Hasher) error { return r.Data[val17].(proptools.CustomHash).CustomHash(hasher) }
+						if err := proptools.HashReference(hasher, uintptr(v.Pointer()), val20); err != nil {
 							return err
 						}
 					}
 				}
 			} else {
-				r.Data[val13].(proptools.CustomHash).CustomHash(hasher)
+				r.Data[val17].(proptools.CustomHash).CustomHash(hasher)
 			}
 		}
 	}
@@ -387,28 +432,46 @@ func (r *FuzzPackagedModuleInfo) Decode(ctx gobtools.EncContext, buf *bytes.Read
 		}
 	}
 
-	if val13, err := gobtools.DecodeInterface(ctx, buf); err != nil {
-		return err
-	} else if val13 == nil {
-		r.Config = nil
-	} else {
-		r.Config = val13.(android.Path)
-	}
-
-	var val16 int
-	err = gobtools.DecodeInt(buf, &val16)
+	var val14 int
+	err = gobtools.DecodeInt(buf, &val14)
 	if err != nil {
 		return err
 	}
-	if val16 != -1 {
-		r.Data = make([]android.Path, val16)
-		for val17 := 0; val17 < int(val16); val17++ {
-			if val19, err := gobtools.DecodeInterface(ctx, buf); err != nil {
+	if val14 != -1 {
+		r.Corpus_zip = make([]android.Path, val14)
+		for val15 := 0; val15 < int(val14); val15++ {
+			if val17, err := gobtools.DecodeInterface(ctx, buf); err != nil {
 				return err
-			} else if val19 == nil {
-				r.Data[val17] = nil
+			} else if val17 == nil {
+				r.Corpus_zip[val15] = nil
 			} else {
-				r.Data[val17] = val19.(android.Path)
+				r.Corpus_zip[val15] = val17.(android.Path)
+			}
+		}
+	}
+
+	if val19, err := gobtools.DecodeInterface(ctx, buf); err != nil {
+		return err
+	} else if val19 == nil {
+		r.Config = nil
+	} else {
+		r.Config = val19.(android.Path)
+	}
+
+	var val22 int
+	err = gobtools.DecodeInt(buf, &val22)
+	if err != nil {
+		return err
+	}
+	if val22 != -1 {
+		r.Data = make([]android.Path, val22)
+		for val23 := 0; val23 < int(val22); val23++ {
+			if val25, err := gobtools.DecodeInterface(ctx, buf); err != nil {
+				return err
+			} else if val25 == nil {
+				r.Data[val23] = nil
+			} else {
+				r.Data[val23] = val25.(android.Path)
 			}
 		}
 	}

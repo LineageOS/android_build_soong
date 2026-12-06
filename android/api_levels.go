@@ -24,7 +24,7 @@ import (
 //go:generate go run ../../blueprint/gobtools/codegen
 
 func init() {
-	RegisterParallelSingletonType("api_levels", ApiLevelsSingleton)
+	RegisterParallelSingletonType("api_levels", ApiLevelsSingleton).SupportsPartial()
 }
 
 const previewAPILevelBase = 9000
@@ -319,9 +319,6 @@ func NewInvalidApiLevel(raw string) ApiLevel {
 		isPreview: true,
 	}
 }
-
-// The first version that introduced 64-bit ABIs.
-var FirstLp64Version = UncheckedFinalApiLevel(21)
 
 // Android has had various kinds of packed relocations over the years
 // (http://b/187907243).

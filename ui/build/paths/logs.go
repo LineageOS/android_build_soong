@@ -39,6 +39,32 @@ type LogEntry struct {
 	Parents  []LogProcess
 }
 
+type SocketAddrFallbackOption int
+
+const (
+	DefaultFallback SocketAddrFallbackOption = iota
+	UsedInNsjail
+)
+
+type SocketAddr struct {
+	OriginalName string
+	Name         string
+	Cleanup      func()
+}
+
+// Return a usable version of the socket "name", or an error.
+//
+// After finishing use of the socket, call SocketAddr.Cleanup().
+func SocketAddrFactory(name string, option SocketAddrFallbackOption) (*SocketAddr, error) {
+	ret := &SocketAddr{
+		OriginalName: name,
+	}
+	name, cleanup, err := getSocketAddrWithOption(name, option)
+	ret.Name = name
+	ret.Cleanup = cleanup
+	return ret, err
+}
+
 const timeoutDuration = time.Duration(100) * time.Millisecond
 
 type socketAddrFunc func(string) (string, func(), error)
@@ -82,13 +108,17 @@ func tmpFallback(name string) (addr string, cleanup func(), err error) {
 }
 
 func getSocketAddr(name string) (string, func(), error) {
+	return getSocketAddrWithOption(name, DefaultFallback)
+}
+
+func getSocketAddrWithOption(name string, option SocketAddrFallbackOption) (string, func(), error) {
 	maxNameLen := len(syscall.RawSockaddrUnix{}.Path)
 
 	if len(name) < maxNameLen {
 		return name, func() {}, nil
 	}
 
-	if runtime.GOOS == "linux" {
+	if runtime.GOOS == "linux" && option != UsedInNsjail {
 		addr, cleanup, err := procFallback(name)
 		if err == nil {
 			if len(addr) < maxNameLen {
@@ -192,10 +222,7 @@ func logListener(ctx context.Context, logSocket string, lookup socketAddrFunc) (
 				break
 			}
 			conn.SetDeadline(time.Now().Add(timeoutDuration))
-			wg.Add(1)
-
-			go func() {
-				defer wg.Done()
+			wg.Go(func() {
 				defer conn.Close()
 
 				dec := gob.NewDecoder(conn)
@@ -204,7 +231,7 @@ func logListener(ctx context.Context, logSocket string, lookup socketAddrFunc) (
 					return
 				}
 				ret <- entry
-			}()
+			})
 		}
 	}()
 	return ret, nil

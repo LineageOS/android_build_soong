@@ -42,6 +42,10 @@ func BootOtas16kFactory() android.Module {
 	return module
 }
 
+func (b *bootOtas16k) DepsMutator(ctx android.BottomUpMutatorContext) {
+	ctx.AddHostToolDependencies("ota_from_raw_img", "delta_generator")
+}
+
 type bootOtas16kPaths struct {
 	dtboImage    android.OptionalPath
 	dtboImage16k android.OptionalPath
@@ -88,15 +92,21 @@ func (b *bootOtas16k) GenerateAndroidBuildActions(ctx android.ModuleContext) {
 }
 
 func (b *bootOtas16k) createOtaPackage(ctx android.ModuleContext, primaryBootImage, secondaryBootImage, dtboImage android.OptionalPath, filename string) android.Path {
-	builder := android.NewRuleBuilder(pctx, ctx).SandboxDisabled()
+	builder := android.NewRuleBuilder(pctx, ctx)
 	zip := android.PathForModuleOut(ctx, filename)
 
-	_, key := ctx.Config().DefaultSystemDevCertificate(ctx)
+	pem, key := ctx.Config().DefaultSystemDevCertificate(ctx)
+	buildDateFile := ctx.Config().BuildDateFile(ctx)
+
 	cmd := builder.Command().
 		BuiltTool("ota_from_raw_img").
 		FlagWithArg("--package_key ", strings.TrimSuffix(key.String(), key.Ext())).
 		Implicit(key).
-		Textf("--max_timestamp $(cat %s)", ctx.Config().Getenv("BUILD_DATETIME_FILE"))
+		Implicit(pem).
+		Textf("--max_timestamp $(cat %s)", buildDateFile.String()).
+		OrderOnly(buildDateFile).
+		ImplicitBuiltTool("cat").
+		ImplicitBuiltTool("openssl")
 
 	if dtboImage.Valid() {
 		cmd.FlagWithArg("--partition_name ", "boot,dtbo")

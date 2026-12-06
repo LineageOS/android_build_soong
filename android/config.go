@@ -24,6 +24,7 @@ import (
 	"path/filepath"
 	"reflect"
 	"runtime"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -32,6 +33,7 @@ import (
 	"github.com/google/blueprint"
 	"github.com/google/blueprint/bootstrap"
 	"github.com/google/blueprint/pathtools"
+	"github.com/google/blueprint/prebuiltos"
 	"github.com/google/blueprint/proptools"
 
 	"android/soong/android/soongconfig"
@@ -90,7 +92,7 @@ type CmdArgs struct {
 
 	BuildFromSourceStub bool
 
-	EnsureAllowlistIntegrity bool
+	Checkbuild bool
 }
 
 // Build modes that soong_build can run as.
@@ -120,6 +122,10 @@ func (c Config) tempDir() string {
 
 func (c Config) OutDir() string {
 	return c.outDir
+}
+
+func (c Config) DeviceConfig() DeviceConfig {
+	return DeviceConfig{c.deviceConfig}
 }
 
 func (c Config) RunGoTests() bool {
@@ -178,11 +184,11 @@ func (c Config) CoverageSuffix() string {
 }
 
 func (c Config) IsActionSandboxedBuild() bool {
-	return c.Getenv("SOONG_ACTION_SANDBOXING") == "nsjail"
+	return c.Getenv("SOONG_ACTION_SANDBOXING") != ""
 }
 
-func (c Config) ActionSandboxMetrics() *blueprint.SandboxMetrics {
-	return c.sandboxMetrics
+func (c Config) UsesExtraDevBuildRbeActions() bool {
+	return c.IsEnvTrue("SOONG_EXTRA_DEV_BUILD_RBE_ACTIONS")
 }
 
 // MaxPageSizeSupported returns the max page size supported by the device. This
@@ -266,6 +272,13 @@ func (c Config) ReleaseBuildCppStdVersion(defaultVersion string) string {
 	return defaultVersion
 }
 
+func (c Config) ReleaseLibcxxHardeningMode() string {
+	if val, exists := c.GetBuildFlag("RELEASE_LIBCXX_HARDENING_MODE"); exists {
+		return val
+	}
+	return ""
+}
+
 // The flag indicating behavior for the tree wrt building modules or using prebuilts
 // derived from RELEASE_DEFAULT_MODULE_BUILD_FROM_SOURCE
 func (c Config) ReleaseDefaultModuleBuildFromSource() bool {
@@ -305,18 +318,6 @@ func (c Config) ReleaseCreateAconfigStorageFile() bool {
 	return c.config.productVariables.GetBuildFlagBool("RELEASE_CREATE_ACONFIG_STORAGE_FILE")
 }
 
-func (c Config) ReleaseUseSystemFeatureBuildFlags() bool {
-	return c.config.productVariables.GetBuildFlagBool("RELEASE_USE_SYSTEM_FEATURE_BUILD_FLAGS")
-}
-
-func (c Config) ReleaseUseSystemFeatureXmlForUnavailableFeatures() bool {
-	return c.config.productVariables.GetBuildFlagBool("RELEASE_USE_SYSTEM_FEATURE_XML_FOR_UNAVAILABLE_FEATURES")
-}
-
-func (c Config) ReleaseUseSparseEncoding() bool {
-	return c.config.productVariables.GetBuildFlagBool("RELEASE_SOONG_SPARSE_ENCODING")
-}
-
 func (c Config) ReleaseUseUncompressedFonts() bool {
 	return c.config.productVariables.GetBuildFlagBool("RELEASE_SOONG_UNCOMPRESSED_FONTS")
 }
@@ -332,11 +333,6 @@ func (c Config) ReleaseAconfigStorageVersion() string {
 		// Default value is 2.
 		return "2"
 	}
-}
-
-// TODO: b/414412266 Remove this flag after feature released.
-func (c Config) ReleaseJarjarFlagsInFramework() bool {
-	return c.GetBuildFlagBool("RELEASE_JARJAR_FLAGS_IN_FRAMEWORK")
 }
 
 func (c Config) ReleaseMainlineBetaNamespaceConfig() string {
@@ -361,14 +357,6 @@ type DeviceConfig struct {
 // VendorConfig represents the configuration for vendor-specific behavior.
 type VendorConfig soongconfig.SoongConfig
 
-// envDeps must be a singleton. non-generic and generic configurations share a single
-// instance of envDeps.
-type envDeps struct {
-	envLock   sync.RWMutex
-	envDeps   map[string]string
-	envFrozen bool
-}
-
 // Definition of general build configuration for soong_build. Some of these
 // product configuration values are read from Kati-generated soong.variables.
 type config struct {
@@ -389,6 +377,8 @@ type config struct {
 	Targets                  map[OsType][]Target
 	BuildOSTarget            Target // the Target for tools run on the build machine
 	BuildOSCommonTarget      Target // the Target for common (java) tools run on the build machine
+	BuildOS32Target          Target // the Target for 32-bit host, if configured
+	BuildOSHas32Target       bool   // true if the a 32-bit host is configured
 	AndroidCommonTarget      Target // the Target for common modules for the Android device
 	AndroidFirstDeviceTarget Target // the first Target for modules for the Android device
 	AndroidLFITarget         Target
@@ -408,8 +398,7 @@ type config struct {
 
 	runGoTests bool
 
-	env     map[string]string
-	envDeps *envDeps
+	env shared.EnvFileData
 
 	// Changes behavior based on whether Kati runs after soong_build, or if soong_build
 	// runs standalone.
@@ -440,11 +429,6 @@ type config struct {
 
 	sandboxMetrics *blueprint.SandboxMetrics
 
-	// If ensureAllowlistIntegrity is true, then the presence of any allowlisted
-	// modules that aren't mixed-built for at least one variant will cause a build
-	// failure
-	ensureAllowlistIntegrity bool
-
 	// If isGeneric is true, this config is the generic config.
 	isGeneric bool
 
@@ -461,6 +445,8 @@ type config struct {
 	modulesForTests *modulesForTests
 
 	buildUUIDFile string
+
+	checkbuild bool
 }
 
 type partialCompileFlags struct {
@@ -768,7 +754,7 @@ func NullConfig(outDir, soongOutDir string) Config {
 	}
 }
 
-func initConfig(cmdArgs CmdArgs, availableEnv map[string]string) (*config, error) {
+func initConfig(cmdArgs CmdArgs, availableEnv shared.EnvFileData) (*config, error) {
 	// Make a config with default options.
 	newConfig := &config{
 		ProductVariablesFileName: cmdArgs.SoongVariables,
@@ -784,12 +770,13 @@ func initConfig(cmdArgs CmdArgs, availableEnv map[string]string) (*config, error
 		moduleListFile: cmdArgs.ModuleListFile,
 		fs:             pathtools.NewOsFs(absSrcDir),
 
-		envDeps: &envDeps{},
 		OncePer: &OncePer{},
 
 		buildFromSourceStub: cmdArgs.BuildFromSourceStub,
 
 		katiEnabled: cmdArgs.KatiEnabled,
+
+		checkbuild: cmdArgs.Checkbuild,
 	}
 
 	newConfig.deviceConfig = &deviceConfig{
@@ -862,8 +849,14 @@ func initConfig(cmdArgs CmdArgs, availableEnv map[string]string) (*config, error
 	newConfig.Targets = targets
 
 	// Compilation targets for host tools.
-	newConfig.BuildOSTarget = newConfig.Targets[newConfig.BuildOS][0]
-	newConfig.BuildOSCommonTarget = getCommonTargets(newConfig.Targets[newConfig.BuildOS])[0]
+	hostTargets := newConfig.Targets[newConfig.BuildOS]
+	newConfig.BuildOSTarget = hostTargets[0]
+	newConfig.BuildOSCommonTarget = getCommonTargets(hostTargets)[0]
+	host32Targets, _ := decodeMultilibTargets("32", hostTargets, false)
+	if len(host32Targets) > 0 {
+		newConfig.BuildOS32Target = host32Targets[0]
+		newConfig.BuildOSHas32Target = true
+	}
 
 	// Compilation targets for Android.
 	if len(newConfig.Targets[Android]) > 0 {
@@ -951,8 +944,7 @@ func overrideGenericConfig(config *config) {
 		}
 	}
 
-	// envDeps and OncePer must be singletons.
-	config.genericConfigField.envDeps = config.envDeps
+	// OncePer must be a singleton.
 	config.genericConfigField.OncePer = config.OncePer
 	// keep the device name to get the install path.
 	config.genericConfigField.deviceNameToInstall = config.deviceNameToInstall
@@ -961,7 +953,7 @@ func overrideGenericConfig(config *config) {
 // NewConfig creates a new Config object. It also loads the config file, if
 // found. The Config object includes a duplicated Config object in it for the
 // generic configuration that does not provide any product specific information.
-func NewConfig(cmdArgs CmdArgs, availableEnv map[string]string) (Config, error) {
+func NewConfig(cmdArgs CmdArgs, availableEnv shared.EnvFileData) (Config, error) {
 	config, err := initConfig(cmdArgs, availableEnv)
 	if err != nil {
 		return Config{}, err
@@ -1021,24 +1013,95 @@ func (c *config) HostToolPath(ctx PathContext, tool string) Path {
 	return path
 }
 
-func (c *config) HostToolAndDepsPathsFromHostTool(ctx PathContext, tool blueprint.HostTool) Paths {
-	_, deps, _ := tool.GetValueAndDeps(ctx.Config())
+// HostToolAndDepsPathsFromHostTool returns the primary tool executable path, the paths of the host tool and its dependencies, and order-only dependencies.
+func (c *config) HostToolAndDepsPathsFromHostTool(ctx PathContext, tool blueprint.HostTool) (toolPath Path, paths Paths, orderOnlyPaths Paths, err error) {
+	toolName, err := tool.Name(ctx.Config())
+	if err != nil {
+		return nil, nil, nil, fmt.Errorf("failed to get host tool name: %v", err)
+	}
 
-	getPath := func(path string) Path {
+	getPath := func(path string) (Path, error) {
 		if relPath, err := filepath.Rel(ctx.Config().OutDir(), path); err == nil && !strings.HasPrefix(relPath, "../") {
-			return PathForArbitraryOutput(ctx, relPath)
+			return PathForArbitraryOutput(ctx, relPath), nil
 		}
+		// "-deps" phony path is incompatible with rule builders due to sbox.
+		// This should not be added to the return value. Instead, the host tool should be
+		// added as a module dependency and handled by HostToolAndDepsPathsFromHostToolName.
 		if strings.HasSuffix(path, "-deps") {
-			return PathForPhony(ctx, path)
+			return nil, fmt.Errorf("host tool %q should be added as a module dependency using AddHostToolDependencies", toolName)
 		}
-		return PathForSource(ctx, path)
+		return PathForSource(ctx, path), nil
 	}
 
-	var paths Paths
-	for _, dep := range deps {
-		paths = append(paths, getPath(dep))
+	val, deps, orderOnlys, _ := tool.GetValueAndDeps(ctx.Config())
+	if val != "" {
+		toolPath, err = getPath(val)
+		if err != nil {
+			return nil, nil, nil, err
+		}
 	}
-	return paths
+
+	for _, dep := range deps {
+		path, err := getPath(dep)
+		if err != nil {
+			return nil, nil, nil, err
+		}
+		paths = append(paths, path)
+	}
+	for _, orderOnly := range orderOnlys {
+		path, err := getPath(orderOnly)
+		if err != nil {
+			return nil, nil, nil, err
+		}
+		orderOnlyPaths = append(orderOnlyPaths, path)
+	}
+	return toolPath, paths, orderOnlyPaths, nil
+}
+
+// DepsPathsFromHostTool returns the paths of the host tool and its dependencies and order-only dependencies.
+// The first Paths is for the host tool and its dependencies, and the second Paths is for order-only dependencies.
+func (c *config) DepsPathsFromHostTool(ctx PathContext, tool blueprint.HostTool) (paths Paths, orderOnlyPaths Paths, err error) {
+	_, paths, orderOnlyPaths, err = c.HostToolAndDepsPathsFromHostTool(ctx, tool)
+	return paths, orderOnlyPaths, err
+}
+
+// HostToolAndDepsPathsFromHostToolName returns the primary tool executable path, the paths of the host tool and its dependencies, and order-only dependencies.
+// found is true if the tool was found.
+func (c *config) HostToolAndDepsPathsFromHostToolName(ctx ModuleContext, toolName string) (toolPath Path, paths Paths, orderOnlyPaths Paths, found bool) {
+	// 1. Check if the tool is a "special" tool, toybox or other prebuilt
+	if tool, ok := GetSpecialHostTool(toolName); ok {
+		toolPath, deps, orderOnlys, err := c.HostToolAndDepsPathsFromHostTool(ctx, tool)
+		if err != nil {
+			ctx.ModuleErrorf("%s", err)
+			return nil, nil, nil, false
+		}
+		return toolPath, deps, orderOnlys, true
+	}
+
+	// 2. Check if the tool is a host tool
+	ctx.VisitDirectDepsProxyWithTag(HostToolDepTag, func(dep ModuleProxy) {
+		if dep.Name() == toolName {
+			commonModuleInfo := OtherModuleProviderOrDefault(ctx, dep, CommonModuleInfoProvider)
+			transitiveInstalls := InstallPaths(commonModuleInfo.InstallFiles.TransitiveInstallFiles.ToList()).Paths()
+			if len(transitiveInstalls) > 0 {
+				toolPath = transitiveInstalls[0]
+			}
+			paths = append(paths, transitiveInstalls...)
+			paths = append(paths, commonModuleInfo.RuntimeHostToolDeps...)
+			orderOnlyPaths = append(orderOnlyPaths, commonModuleInfo.RuntimeHostToolOrderOnlys...)
+			found = true
+		}
+	})
+
+	return toolPath, paths, orderOnlyPaths, found
+}
+
+// DepsPathsFromHostToolName returns the paths of the host tool and its dependencies and order-only dependencies.
+// The first Paths is for the host tool and its dependencies, and the second Paths is for order-only dependencies.
+// found is true if the tool was found.
+func (c *config) DepsPathsFromHostToolName(ctx ModuleContext, toolName string) (paths Paths, orderOnlyPaths Paths, found bool) {
+	_, paths, orderOnlyPaths, found = c.HostToolAndDepsPathsFromHostToolName(ctx, toolName)
+	return paths, orderOnlyPaths, found
 }
 
 func (c *config) HostJNIToolPath(ctx PathContext, lib string) Path {
@@ -1069,26 +1132,13 @@ func (c *config) HostCcSharedLibPath(ctx PathContext, lib string) Path {
 
 // PrebuiltOS returns the name of the host OS used in prebuilts directories.
 func (c *config) PrebuiltOS() string {
-	return prebuiltOS()
+	return prebuiltos.PrebuiltOS()
 }
 
-// PrebuiltOS returns the name of the host OS used in prebuilts directories.
-func prebuiltOS() string {
-	switch runtime.GOOS {
-	case "linux":
-		switch runtime.GOARCH {
-		case "amd64":
-			return "linux-x86"
-		case "arm64":
-			return "linux-arm64"
-		default:
-			panic(fmt.Errorf("Unknown GOARCH %s", runtime.GOARCH))
-		}
-	case "darwin":
-		return "darwin-x86"
-	default:
-		panic(fmt.Errorf("Unknown GOOS %s", runtime.GOOS))
-	}
+// PrebuiltOSIsMusl returns true if the value returned by PrebuiltOS is used in
+// paths that contain prebuilts that were built against the hermetic musl libc.
+func (c *config) PrebuiltOSIsMusl() bool {
+	return c.UseHostMusl() && c.BuildArch != X86_64
 }
 
 // GoRoot returns the path to the root directory of the Go toolchain.
@@ -1100,6 +1150,14 @@ func (c *config) GoRoot() string {
 // checked-in tools, like Kati, Ninja or Toybox, for the current host OS.
 func (c *config) PrebuiltBuildTool(ctx PathContext, tool string) Path {
 	return PathForSource(ctx, "prebuilts/build-tools", c.PrebuiltOS(), "bin", tool)
+}
+
+// PrebuiltBuildToolLibs returns the paths to libraries needed by tools in the prebuilts directory.
+func (c *config) PrebuiltBuildToolLibs(ctx PathContext) Paths {
+	if c.PrebuiltOSIsMusl() {
+		return Paths{PathForSource(ctx, "prebuilts/build-tools", c.PrebuiltOS(), "lib64", "libc_musl.so")}
+	}
+	return nil
 }
 
 // CpPreserveSymlinksFlags returns the host-specific flag for the cp(1) command
@@ -1116,30 +1174,13 @@ func (c *config) CpPreserveSymlinksFlags() string {
 }
 
 func (c *config) Getenv(key string) string {
-	var val string
-	var exists bool
-	c.envDeps.envLock.RLock()
-	if c.envDeps.envDeps != nil {
-		val, exists = c.envDeps.envDeps[key]
-	}
-	c.envDeps.envLock.RUnlock()
-
-	if exists {
-		return val
+	// Tests don't run soong_ui, so they don't read the soong_used_env_vars.txt files, so allowed is empty.
+	// Skip the check for allowed variables in tests.
+	if !c.env.IsTest && !slices.Contains(c.env.Allowed, key) {
+		panic(fmt.Sprintf("Not a valid environment variable: %q. All environment variables must be predeclared in a soong_used_env_vars.txt file.", key))
 	}
 
-	c.envDeps.envLock.Lock()
-	defer c.envDeps.envLock.Unlock()
-	if c.envDeps.envDeps == nil {
-		c.envDeps.envDeps = make(map[string]string)
-	}
-	if val, exists = c.envDeps.envDeps[key]; !exists {
-		if c.envDeps.envFrozen {
-			panic("Cannot access new environment variables after envdeps are frozen")
-		}
-		val, _ = c.env[key]
-		c.envDeps.envDeps[key] = val
-	}
+	val, _ := c.env.Entries[key]
 	return val
 }
 
@@ -1161,21 +1202,8 @@ func (c *config) IsEnvFalse(key string) bool {
 	return value == "0" || value == "n" || value == "no" || value == "off" || value == "false"
 }
 
-func (c *config) TargetsJava21() bool {
-	return c.productVariables.GetBuildFlagBool("RELEASE_TARGET_JAVA_21")
-}
-
 func (c *config) BuildWithJdk25() bool {
 	return c.productVariables.GetBuildFlagBool("RELEASE_BUILD_WITH_JDK_25")
-}
-
-// EnvDeps returns the environment variables this build depends on. The first
-// call to this function blocks future reads from the environment.
-func (c *config) EnvDeps() map[string]string {
-	c.envDeps.envLock.Lock()
-	defer c.envDeps.envLock.Unlock()
-	c.envDeps.envFrozen = true
-	return c.envDeps.envDeps
 }
 
 func (c *config) KatiEnabled() bool {
@@ -1184,6 +1212,14 @@ func (c *config) KatiEnabled() bool {
 
 func (c *config) ProductVariables() ProductVariables {
 	return c.productVariables
+}
+
+func (c *config) Bootconfig() []string {
+	return c.productVariables.InternalBootconfig
+}
+
+func (c *config) BootconfigFile() string {
+	return String(c.productVariables.InternalBootconfigFile)
 }
 
 func (c *config) BuildId() string {
@@ -1370,7 +1406,8 @@ func (c *config) PlatformVersionKnownCodenames() string {
 }
 
 func (c *config) MinSupportedSdkVersion() ApiLevel {
-	return UncheckedFinalApiLevel(21)
+	// As of NDK r31 in 2026, the NDK doesn't support anything lower than 23.
+	return UncheckedFinalApiLevel(23)
 }
 
 func (c *config) FinalApiLevels() []ApiLevel {
@@ -1930,6 +1967,20 @@ func (c *deviceConfig) RecoveryPath() string {
 	return "recovery"
 }
 
+func (c *deviceConfig) OtaRecoveryRamdiskPath() string {
+	if c.config.productVariables.OtaRecoveryRamdiskPath != nil {
+		return *c.config.productVariables.OtaRecoveryRamdiskPath
+	}
+	return "ota_recovery_ramdisk"
+}
+
+func (c *deviceConfig) OtaRecoveryDlkmPath() string {
+	if c.config.productVariables.OtaRecoveryDlkmPath != nil {
+		return *c.config.productVariables.OtaRecoveryDlkmPath
+	}
+	return "ota_recovery_dlkm"
+}
+
 func (c *deviceConfig) VendorPath() string {
 	if c.config.productVariables.VendorPath != nil {
 		return *c.config.productVariables.VendorPath
@@ -1946,6 +1997,10 @@ func (c *deviceConfig) VendorDlkmPath() string {
 
 func (c *deviceConfig) BuildingVendorImage() bool {
 	return proptools.Bool(c.config.productVariables.BuildingVendorImage)
+}
+
+func (c *deviceConfig) BoardPrebuiltVendorImage() bool {
+	return proptools.Bool(c.config.productVariables.BoardPrebuiltVendorImage)
 }
 
 func (c *deviceConfig) CurrentApiLevelForVendorModules() string {
@@ -2027,6 +2082,38 @@ func (c *deviceConfig) BuildingUserdataImage() bool {
 
 func (c *deviceConfig) BuildingRecoveryImage() bool {
 	return proptools.Bool(c.config.productVariables.BuildingRecoveryImage)
+}
+
+func (c *deviceConfig) BuildingOtaRecoveryImage() bool {
+	return proptools.Bool(c.config.productVariables.BuildingOtaRecoveryImage)
+}
+
+func (c *deviceConfig) OtaRecoveryKernelModules() []string {
+	return c.config.productVariables.OtaRecoveryKernelModules
+}
+
+func (c *deviceConfig) OtaRecoveryRamdiskKernelLoadModules() []string {
+	return c.config.productVariables.BoardOtaRecoveryRamdiskKernelLoadModules
+}
+
+func (c *deviceConfig) BoardOtaRecoveryKernelCmdline() []string {
+	return c.config.productVariables.BoardOtaRecoveryKernelCmdline
+}
+
+func (c *deviceConfig) BoardOtaRecoveryFirmwareList() []string {
+	return c.config.productVariables.BoardOtaRecoveryFirmwareList
+}
+
+func (c *deviceConfig) BoardOtaRecoveryExtraFirmware() []string {
+	return c.config.productVariables.BoardOtaRecoveryExtraFirmware
+}
+
+func (c *deviceConfig) BoardUsesPvmfwImage() bool {
+	return c.config.productVariables.PartitionVarsForSoongMigrationOnlyDoNotUse.BoardUsesPvmfwImage
+}
+
+func (c *deviceConfig) BoardPrebuiltDtboImage() string {
+	return c.config.productVariables.PartitionVarsForSoongMigrationOnlyDoNotUse.BoardPrebuiltDtboImage
 }
 
 func (c *deviceConfig) BtConfigIncludeDir() string {
@@ -2264,6 +2351,10 @@ func (c *config) DefaultApexPayloadType() string {
 	return StringDefault(c.productVariables.DefaultApexPayloadType, "ext4")
 }
 
+func (c *config) ForceApexPayloadType() string {
+	return String(c.productVariables.ForceApexPayloadType)
+}
+
 func (c *config) DefaultApexPayloadErofsCompressor() string {
 	return String(c.productVariables.DefaultApexPayloadErofsCompressor)
 }
@@ -2356,6 +2447,10 @@ func (c *deviceConfig) BoardKernelModuleInterfaceVersions() []string {
 
 func (c *deviceConfig) BoardMoveRecoveryResourcesToVendorBoot() bool {
 	return Bool(c.config.productVariables.BoardMoveRecoveryResourcesToVendorBoot)
+}
+
+func (c *deviceConfig) BoardIncludeRecoveryRamdiskInVendorBoot() bool {
+	return Bool(c.config.productVariables.BoardIncludeRecoveryRamdiskInVendorBoot)
 }
 
 func (c *deviceConfig) PlatformSepolicyVersion() string {
@@ -2524,7 +2619,8 @@ func (c *config) RBEWrapper() string {
 
 // UseHostMusl returns true if the host target has been configured to build against musl libc.
 func (c *config) UseHostMusl() bool {
-	return Bool(c.productVariables.HostMusl)
+	const forceHostMusl = (runtime.GOOS == "linux" && runtime.GOARCH == "arm64")
+	return forceHostMusl || Bool(c.productVariables.HostMusl)
 }
 
 func (c *config) JavaCoverageEnabled() bool {
@@ -2533,6 +2629,10 @@ func (c *config) JavaCoverageEnabled() bool {
 
 func (c *deviceConfig) BuildFromSourceStub() bool {
 	return Bool(c.config.productVariables.BuildFromSourceStub)
+}
+
+func (c *config) DroidstubsFromSourceStub() bool {
+	return Bool(c.productVariables.DroidstubsFromSourceStub)
 }
 
 func (c *config) BuildFromTextStub() bool {
@@ -2566,20 +2666,12 @@ func (c *config) UseOptimizedResourceShrinkingByDefault() bool {
 	return c.productVariables.GetBuildFlagBool("RELEASE_USE_OPTIMIZED_RESOURCE_SHRINKING_BY_DEFAULT")
 }
 
+func (c *config) ReleaseR8ShrinkResourcesByDefault() bool {
+	return c.productVariables.GetBuildFlagBool("RELEASE_R8_SHRINK_RESOURCES_BY_DEFAULT")
+}
+
 func (c *config) EnableAppOptimizationByDefault() bool {
 	return c.productVariables.GetBuildFlagBool("RELEASE_R8_OPTIMIZE_BY_DEFAULT")
-}
-
-func (c *config) UseR8OnlyRuntimeVisibleAnnotations() bool {
-	return c.productVariables.GetBuildFlagBool("RELEASE_R8_ONLY_RUNTIME_VISIBLE_ANNOTATIONS")
-}
-
-func (c *config) UseR8StoreStoreFenceConstructorInlining() bool {
-	return c.productVariables.GetBuildFlagBool("RELEASE_R8_STORE_STORE_FENCE_CONSTRUCTOR_INLINING")
-}
-
-func (c *config) UseR8GlobalCheckNotNullFlags() bool {
-	return c.productVariables.GetBuildFlagBool("RELEASE_R8_GLOBAL_CHECK_NOT_NULL_FLAGS")
 }
 
 func (c *config) UseR8MinimizedSyntheticNames() bool {
@@ -2590,14 +2682,23 @@ func (c *config) UseDexV41() bool {
 	return c.productVariables.GetBuildFlagBool("RELEASE_USE_DEX_V41")
 }
 
+func (c *config) ReleaseStripUnusedJniArchByDefault() bool {
+	return c.productVariables.GetBuildFlagBool("RELEASE_STRIP_UNUSED_JNI_ARCH_BY_DEFAULT")
+}
+
 func (c *config) OmitR8GlobalEnumKeeps() bool {
 	return c.productVariables.GetBuildFlagBool("RELEASE_R8_OMIT_GLOBAL_ENUM_KEEPS")
+}
+
+func (c *config) GetCheckbuild() bool {
+	return c.checkbuild
 }
 
 var (
 	mainlineApexContributionBuildFlagsToApexNames = map[string]string{
 		"RELEASE_APEX_CONTRIBUTIONS_ADBD":                    "com.android.adbd",
 		"RELEASE_APEX_CONTRIBUTIONS_ADSERVICES":              "com.android.adservices",
+		"RELEASE_APEX_CONTRIBUTIONS_ADSERVICES_TVP":          "",
 		"RELEASE_APEX_CONTRIBUTIONS_APPSEARCH":               "com.android.appsearch",
 		"RELEASE_APEX_CONTRIBUTIONS_ART":                     "com.android.art",
 		"RELEASE_APEX_CONTRIBUTIONS_BLUETOOTH":               "com.android.bt",
@@ -2634,6 +2735,8 @@ var (
 		"RELEASE_APEX_CONTRIBUTIONS_UWB":                     "com.android.uwb",
 		"RELEASE_APEX_CONTRIBUTIONS_WEBAPP":                  "com.android.webapp",
 		"RELEASE_APEX_CONTRIBUTIONS_WIFI":                    "com.android.wifi",
+		// For unit tests only
+		"RELEASE_APEX_CONTRIBUTIONS_TEST": "com.android.test_apex",
 	}
 )
 
@@ -2683,8 +2786,7 @@ func (c *config) UseDebugArt() bool {
 		return Bool(c.productVariables.ArtTargetIncludeDebugBuild)
 	}
 
-	// Default to the debug apex for eng builds.
-	return Bool(c.productVariables.Eng)
+	return false
 }
 
 func (c *config) SystemPropFiles(ctx PathContext) Paths {
@@ -2781,4 +2883,43 @@ func (c *config) SELinuxTrebleLabelingTrackingListFile(ctx PathContext) Path {
 
 func (c *config) BuildOTAPackage() bool {
 	return Bool(c.productVariables.BuildOTAPackage)
+}
+
+func (c *config) UseBuildTimeDexopt() bool {
+	return Bool(c.productVariables.UseBuildTimeDexopt)
+}
+
+func (c *config) ProductSystemPrebuiltModule() string {
+	return String(c.productVariables.ProductSystemPrebuiltModule)
+}
+
+func (c *config) ProductSystemExtPrebuiltModule() string {
+	return String(c.productVariables.ProductSystemExtPrebuiltModule)
+}
+
+func (c *config) ProductDex2oatPrebuiltModule() string {
+	return String(c.productVariables.ProductDex2oatPrebuiltModule)
+}
+
+// This is a limited form of reading files at analysis time, that just lets you check
+// that a file has specific contents. Useful for keeping files in the source tree in
+// sync with soong.
+func (c *config) DoesFileHaveContents(ctx PathContext, path string, contents string) (bool, error) {
+	data, err := os.ReadFile(absolutePath(path))
+	if err != nil {
+		return false, err
+	}
+	ctx.AddNinjaFileDeps(path)
+	dataString := string(data)
+	// Be lenient about trailing newlines
+	return strings.TrimSuffix(dataString, "\n") == strings.TrimSuffix(contents, "\n"), nil
+}
+
+var javaHomeKey = NewOnceKey("javaHome")
+
+// JavaHomeString returns the path to the JDK home directory from ANDROID_JAVA_HOME
+func JavaHomeString(ctx PathContext) string {
+	return ctx.Config().Once(javaHomeKey, func() interface{} {
+		return ctx.Config().Getenv("ANDROID_JAVA_HOME")
+	}).(string)
 }

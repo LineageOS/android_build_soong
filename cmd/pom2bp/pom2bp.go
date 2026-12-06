@@ -92,6 +92,8 @@ func (d ExtraDeps) Set(v string) error {
 
 var extraStaticLibs = make(ExtraDeps)
 
+var exportedStaticLibs = make(ExtraDeps)
+
 var extraLibs = make(ExtraDeps)
 
 var optionalUsesLibs = make(ExtraDeps)
@@ -312,6 +314,10 @@ func (p Pom) BazelAarDeps() []string {
 
 func (p Pom) BpExtraStaticLibs() []string {
 	return extraStaticLibs[p.BpName()]
+}
+
+func (p Pom) BpExportedStaticLibs() []string {
+	return exportedStaticLibs[p.BpName()]
 }
 
 func (p Pom) BpExtraLibs() []string {
@@ -536,6 +542,13 @@ var bpTemplate = template.Must(template.New("bp").Parse(`
         "{{.}}",
         {{- end}}
     ],
+    {{- if .BpExportedStaticLibs}}
+    exported_static_libs: [
+        {{- range .BpExportedStaticLibs}}
+        "{{.}}",
+        {{- end}}
+    ],
+    {{- end}}
     {{- if .BpExtraLibs}}
     libs: [
         {{- range .BpExtraLibs}}
@@ -637,6 +650,13 @@ var bpDepsTemplate = template.Must(template.New("bp").Parse(`
         "{{.}}",
         {{- end}}
     ],
+    {{- if .BpExportedStaticLibs}}
+    exported_static_libs: [
+        {{- range .BpExportedStaticLibs}}
+        "{{.}}",
+        {{- end}}
+    ],
+    {{- end}}
     {{- if .BpExtraLibs}}
     libs: [
         {{- range .BpExtraLibs}}
@@ -855,6 +875,7 @@ Usage: %s [--rewrite <regex>=<replace>] [--exclude <module>] [--extra-static-lib
 
 	flag.Var(&excludes, "exclude", "Exclude module")
 	flag.Var(&extraStaticLibs, "extra-static-libs", "Extra static dependencies needed when depending on a module")
+	flag.Var(&exportedStaticLibs, "exported-static-libs", "Extra exported static dependencies needed when depending on a module")
 	flag.Var(&extraLibs, "extra-libs", "Extra runtime dependencies needed when depending on a module")
 	flag.Var(&optionalUsesLibs, "optional-uses-libs", "Extra optional dependencies needed when depending on a module")
 	flag.Var(&rewriteNames, "rewrite", "Regex(es) to rewrite artifact names")

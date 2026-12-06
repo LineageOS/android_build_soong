@@ -70,6 +70,7 @@ func commonDefaultModules() string {
 			vendor_available: true,
 			product_available: true,
 			recovery_available: true,
+			ota_recovery_ramdisk_available: true,
 			no_libcrt: true,
 			sdk_version: "minimum",
 			nocrt: true,
@@ -90,6 +91,7 @@ func commonDefaultModules() string {
 			name: "libcompiler_rt-extras",
 			defaults: ["toolchain_libs_defaults"],
 			vendor_ramdisk_available: true,
+			ota_recovery_ramdisk_available: true,
 			srcs: [""],
 		}
 
@@ -99,6 +101,7 @@ func commonDefaultModules() string {
 			host_supported: true,
 	        vendor_available: true,
 			vendor_ramdisk_available: true,
+			ota_recovery_ramdisk_available: true,
 			native_bridge_supported: true,
 			srcs: [""],
 		}
@@ -106,6 +109,7 @@ func commonDefaultModules() string {
 		cc_prebuilt_library_shared {
 			name: "libclang_rt.hwasan",
 			defaults: ["toolchain_libs_defaults"],
+			ota_recovery_ramdisk_available: true,
 			srcs: [""],
 			double_loadable: true,
 		}
@@ -117,6 +121,7 @@ func commonDefaultModules() string {
 				"toolchain_libs_defaults",
 			],
 			vendor_ramdisk_available: true,
+			ota_recovery_ramdisk_available: true,
 			native_bridge_supported: true,
 			srcs: [""],
 		}
@@ -127,6 +132,7 @@ func commonDefaultModules() string {
 				"linux_bionic_supported",
 				"toolchain_libs_defaults",
 			],
+			ota_recovery_ramdisk_available: true,
 			srcs: [""],
 		}
 
@@ -134,6 +140,7 @@ func commonDefaultModules() string {
 		cc_prebuilt_library_shared {
 			name: "libclang_rt.ubsan_standalone",
 			defaults: ["toolchain_libs_defaults"],
+			ota_recovery_ramdisk_available: true,
 			double_loadable: true,
 			srcs: [""],
 		}
@@ -141,6 +148,7 @@ func commonDefaultModules() string {
 		cc_prebuilt_library_static {
 			name: "libclang_rt.ubsan_standalone.static",
 			defaults: ["toolchain_libs_defaults"],
+			ota_recovery_ramdisk_available: true,
 			srcs: [""],
 		}
 
@@ -173,11 +181,13 @@ func commonDefaultModules() string {
 		cc_library {
 			name: "libc",
 			defaults: ["linux_bionic_supported"],
+			native_bridge_supported: true,
 			no_libcrt: true,
 			nocrt: true,
 			stl: "none",
 			system_shared_libs: [],
 			recovery_available: true,
+			ota_recovery_ramdisk_available: true,
 			stubs: {
 				versions: ["27", "28", "29"],
 			},
@@ -188,11 +198,13 @@ func commonDefaultModules() string {
 		cc_library {
 			name: "libm",
 			defaults: ["linux_bionic_supported"],
+			native_bridge_supported: true,
 			no_libcrt: true,
 			nocrt: true,
 			stl: "none",
 			system_shared_libs: [],
 			recovery_available: true,
+			ota_recovery_ramdisk_available: true,
 			stubs: {
 				versions: ["27", "28", "29"],
 			},
@@ -248,11 +260,13 @@ func commonDefaultModules() string {
 		cc_library {
 			name: "libdl",
 			defaults: ["linux_bionic_supported"],
+			native_bridge_supported: true,
 			no_libcrt: true,
 			nocrt: true,
 			stl: "none",
 			system_shared_libs: [],
 			recovery_available: true,
+			ota_recovery_ramdisk_available: true,
 			stubs: {
 				versions: ["27", "28", "29"],
 			},
@@ -285,6 +299,7 @@ func commonDefaultModules() string {
 			vendor_ramdisk_available: true,
 			product_available: true,
 			recovery_available: true,
+			ota_recovery_ramdisk_available: true,
 			host_supported: true,
 			min_sdk_version: "29",
 			apex_available: [
@@ -302,6 +317,7 @@ func commonDefaultModules() string {
 			vendor_ramdisk_available: true,
 			product_available: true,
 			recovery_available: true,
+			ota_recovery_ramdisk_available: true,
 			host_supported: true,
 			min_sdk_version: "29",
 			double_loadable: true,
@@ -351,6 +367,7 @@ func commonDefaultModules() string {
 			name: "crt_defaults",
 			defaults: ["linux_bionic_supported"],
 			recovery_available: true,
+			ota_recovery_ramdisk_available: true,
 			vendor_available: true,
 			vendor_ramdisk_available: true,
 			product_available: true,
@@ -417,6 +434,7 @@ func commonDefaultModules() string {
 
 		cc_library_headers {
 			name: "liblog_headers",
+			native_bridge_supported: true,
 			sdk_version: "minimum",
 		}
 
@@ -472,10 +490,11 @@ func commonDefaultModules() string {
 			host_supported: true,
 			vendor_available: true,
 			product_available: true,
+			recovery_available: true,
+			ota_recovery_ramdisk_available: true,
 			cmake_snapshot_supported: true,
 			rtti: true,
 		}
-
 		cc_library_static {
 			name: "libgtest_main",
 			target: {
@@ -486,6 +505,8 @@ func commonDefaultModules() string {
 			host_supported: true,
 			vendor_available: true,
 			product_available: true,
+			recovery_available: true,
+			ota_recovery_ramdisk_available: true,
 			cmake_snapshot_supported: true,
 		}
 
@@ -520,6 +541,7 @@ func withLinuxBionic() string {
 					name: "linker",
 					defaults: ["linux_bionic_supported"],
 					recovery_available: true,
+					ota_recovery_ramdisk_available: true,
 					stl: "none",
 					nocrt: true,
 					static_executable: true,
@@ -607,6 +629,8 @@ var PrepareForTestWithCcBuildComponents = android.GroupFixturePreparers(
 	android.PrepareForTestWithBuildFlag("RELEASE_SOONG_SDK_VARIANT_ON_DEMAND", "true"),
 	android.PrepareForTestWithBuildFlag("RELEASE_SOONG_LINK_VARIANT_ON_DEMAND", "true"),
 	android.PrepareForTestWithBuildFlag("RELEASE_SOONG_VERSION_VARIANT_ON_DEMAND", "true"),
+	genrule.PrepareForTestWithGenRuleBuildComponents,
+	android.PrepareForTestWithHostTools("aprotoc", "dep_fixer", "sbox", "dir_to_depfile"),
 )
 
 // Preparer that will define default cc modules, e.g. standard prebuilt modules.
@@ -638,6 +662,8 @@ var PrepareForTestWithCcDefaultModules = android.GroupFixturePreparers(
 	android.FixtureAddTextFile(DefaultCcCommonTestModulesDir+"Android.bp", commonDefaultModules()),
 	// Disable linux bionic by default.
 	android.FixtureAddTextFile(linuxBionicDefaultsPath, withoutLinuxBionic()),
+	// Add a rule builder dependency.
+	android.PrepareForTestWithHostTools("sbox", "dep_fixer", "aidl-cpp", "ndk_api_coverage_parser", "aprotoc"),
 )
 
 // Prepare a fixture to use all cc module types, mutators and singletons fully.
@@ -710,6 +736,22 @@ var PrepareForTestWithFdoProfile = android.FixtureRegisterWithContext(func(ctx a
 	ctx.RegisterModuleType("fdo_profile", FdoProfileFactory)
 })
 
+// PrepareForTestWithAsan defines mock ASan runtime libraries.
+var PrepareForAsanTest = android.FixtureAddFile("asan/Android.bp", []byte(`
+	cc_library_shared {
+		name: "libclang_rt.asan",
+		host_supported: true,
+	}
+	cc_library_static {
+		name: "libclang_rt.asan.static",
+		host_supported: true,
+	}
+	cc_library_static {
+		name: "libclang_rt.asan_cxx.static",
+		host_supported: true,
+	}
+`))
+
 // TestConfig is the legacy way of creating a test Config for testing cc modules.
 //
 // See testCc for an explanation as to how to stop using this deprecated method.
@@ -730,29 +772,6 @@ func TestConfig(buildDir string, os android.OsType, env map[string]string,
 	}
 
 	return android.TestArchConfig(buildDir, env, bp, mockFS)
-}
-
-// CreateTestContext is the legacy way of creating a TestContext for testing cc modules.
-//
-// See testCc for an explanation as to how to stop using this deprecated method.
-//
-// deprecated
-func CreateTestContext(config android.Config) *android.TestContext {
-	ctx := android.NewTestArchContext(config)
-	genrule.RegisterGenruleBuildComponents(ctx)
-	ctx.RegisterModuleType("cc_fuzz", LibFuzzFactory)
-	ctx.RegisterModuleType("cc_test", TestFactory)
-	ctx.RegisterModuleType("cc_test_library", TestLibraryFactory)
-	ctx.RegisterModuleType("filegroup", android.FileGroupFactory)
-	ctx.RegisterModuleType("vndk_prebuilt_shared", VndkPrebuiltSharedFactory)
-
-	RegisterLlndkLibraryTxtType(ctx)
-
-	ctx.PrePartialMutators(android.RegisterDefaultsPreArchMutators)
-	android.RegisterPrebuiltMutators(ctx)
-	RegisterRequiredBuildComponentsForTest(ctx)
-
-	return ctx
 }
 
 func checkSnapshotIncludeExclude(t *testing.T, ctx *android.TestContext, singleton android.TestingSingleton, moduleName, snapshotFilename, subDir, variant string, include bool, fake bool) {

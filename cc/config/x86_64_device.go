@@ -42,6 +42,7 @@ var (
 	x86_64ArchVariantCflags = map[string][]string{
 		"": []string{
 			"-march=x86-64",
+			"-msse3",
 		},
 
 		"alderlake": []string{
@@ -141,15 +142,15 @@ func init() {
 type toolchainX86_64 struct {
 	toolchainBionic
 	toolchain64Bit
-	toolchainCflags string
+	toolchainCflags []string
 }
 
 func (t *toolchainX86_64) Name() string {
 	return "x86_64"
 }
 
-func (t *toolchainX86_64) IncludeFlags() string {
-	return ""
+func (t *toolchainX86_64) IncludeFlags(ctx ToolchainFlagsContext) FlagsWithDeps {
+	return FlagsWithDeps{}
 }
 
 func (t *toolchainX86_64) ClangTriple() string {
@@ -158,25 +159,31 @@ func (t *toolchainX86_64) ClangTriple() string {
 
 func (t *toolchainX86_64) ToolchainLdflags() FlagsWithDeps {
 	return FlagsWithDeps{
-		Flags: "${config.X86_64ToolchainLdflags}",
+		Flags: []string{"${config.X86_64ToolchainLdflags}"},
 	}
 }
 
-func (t *toolchainX86_64) ToolchainCflags() string {
-	return t.toolchainCflags
+func (t *toolchainX86_64) ToolchainCflags() FlagsWithDeps {
+	return FlagsWithDeps{
+		Flags: t.toolchainCflags,
+	}
 }
 
-func (t *toolchainX86_64) Cflags() string {
-	return "${config.X86_64Cflags}"
+func (t *toolchainX86_64) Cflags(ctx ToolchainFlagsContext) FlagsWithDeps {
+	return FlagsWithDeps{
+		Flags: []string{"${config.X86_64Cflags}"},
+	}
 }
 
-func (t *toolchainX86_64) Cppflags() string {
-	return "${config.X86_64Cppflags}"
+func (t *toolchainX86_64) Cppflags(ctx ToolchainFlagsContext) FlagsWithDeps {
+	return FlagsWithDeps{
+		Flags: []string{"${config.X86_64Cppflags}"},
+	}
 }
 
 func (t *toolchainX86_64) Ldflags(ctx ToolchainFlagsContext) FlagsWithDeps {
 	return FlagsWithDeps{
-		Flags: "${config.X86_64Ldflags}",
+		Flags: []string{"${config.X86_64Ldflags}"},
 	}
 }
 
@@ -204,7 +211,7 @@ func x86_64ToolchainFactory(arch android.Arch) Toolchain {
 	}
 
 	return &toolchainX86_64{
-		toolchainCflags: strings.Join(toolchainCflags, " "),
+		toolchainCflags: toolchainCflags,
 	}
 }
 

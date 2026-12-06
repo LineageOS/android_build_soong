@@ -12,6 +12,9 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import os
+from pathlib import Path
+
 ACONFIG_BIN_PATH = "bin/aconfig"
 
 ALL_ACONFIG_DECLARATIONS_TARGET = "all_aconfig_declarations"
@@ -23,3 +26,21 @@ ENVSETUP_PATH = "build/envsetup.sh"
 NINJA_BIN_PATH = "prebuilts/build-tools/linux-x86/bin/ninja"
 
 SOONG_UI_BASH = "build/soong/soong_ui.bash"
+
+def find_repo_root() -> Path:
+    """Dynamically locates the AOSP repository root."""
+    if "ANDROID_BUILD_TOP" in os.environ:
+        return Path(os.environ["ANDROID_BUILD_TOP"]).resolve()
+
+    current = Path.cwd().resolve()
+    for parent in [current, *current.parents]:
+        if (parent / SOONG_UI_BASH).exists():
+            return parent
+
+    script_path = Path(__file__).resolve()
+    for parent in [script_path, *script_path.parents]:
+        if (parent / SOONG_UI_BASH).exists():
+            return parent
+
+    # Fallback for hermetic CI test sandboxes (e.g. Tradefed)
+    return Path.cwd().resolve()

@@ -132,15 +132,15 @@ func init() {
 type toolchainX86 struct {
 	toolchainBionic
 	toolchain32Bit
-	toolchainCflags string
+	toolchainCflags []string
 }
 
 func (t *toolchainX86) Name() string {
 	return "x86"
 }
 
-func (t *toolchainX86) IncludeFlags() string {
-	return ""
+func (t *toolchainX86) IncludeFlags(ctx ToolchainFlagsContext) FlagsWithDeps {
+	return FlagsWithDeps{}
 }
 
 func (t *toolchainX86) ClangTriple() string {
@@ -149,25 +149,31 @@ func (t *toolchainX86) ClangTriple() string {
 
 func (t *toolchainX86) ToolchainLdflags() FlagsWithDeps {
 	return FlagsWithDeps{
-		Flags: "${config.X86ToolchainLdflags}",
+		Flags: []string{"${config.X86ToolchainLdflags}"},
 	}
 }
 
-func (t *toolchainX86) ToolchainCflags() string {
-	return t.toolchainCflags
+func (t *toolchainX86) ToolchainCflags() FlagsWithDeps {
+	return FlagsWithDeps{
+		Flags: t.toolchainCflags,
+	}
 }
 
-func (t *toolchainX86) Cflags() string {
-	return "${config.X86Cflags}"
+func (t *toolchainX86) Cflags(ctx ToolchainFlagsContext) FlagsWithDeps {
+	return FlagsWithDeps{
+		Flags: []string{"${config.X86Cflags}"},
+	}
 }
 
-func (t *toolchainX86) Cppflags() string {
-	return "${config.X86Cppflags}"
+func (t *toolchainX86) Cppflags(ctx ToolchainFlagsContext) FlagsWithDeps {
+	return FlagsWithDeps{
+		Flags: []string{"${config.X86Cppflags}"},
+	}
 }
 
 func (t *toolchainX86) Ldflags(ctx ToolchainFlagsContext) FlagsWithDeps {
 	return FlagsWithDeps{
-		Flags: "${config.X86Ldflags}",
+		Flags: []string{"${config.X86Ldflags}"},
 	}
 }
 
@@ -195,7 +201,7 @@ func x86ToolchainFactory(arch android.Arch) Toolchain {
 	}
 
 	return &toolchainX86{
-		toolchainCflags: strings.Join(toolchainCflags, " "),
+		toolchainCflags: toolchainCflags,
 	}
 }
 

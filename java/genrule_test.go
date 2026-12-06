@@ -15,24 +15,15 @@
 package java
 
 import (
-	"reflect"
 	"strings"
 	"testing"
 
 	"android/soong/android"
 )
 
-func testGenruleContext(config android.Config) *android.TestContext {
-	ctx := android.NewTestArchContext(config)
-	ctx.RegisterModuleType("java_genrule", GenRuleFactory)
-	ctx.Register()
-
-	return ctx
-}
-
 func TestGenruleCmd(t *testing.T) {
 	t.Parallel()
-	fs := map[string][]byte{
+	fs := android.MockFS{
 		"tool": nil,
 		"foo":  nil,
 	}
@@ -45,22 +36,15 @@ func TestGenruleCmd(t *testing.T) {
 					out: ["out"],
 				}
 			`
-	config := android.TestArchConfig(t.TempDir(), nil, bp, fs)
+	result := android.GroupFixturePreparers(
+		PrepareForIntegrationTestWithJava,
+		fs.AddToFixture(),
+	).RunTestWithBp(t, bp)
 
-	ctx := testGenruleContext(config)
-
-	_, errs := ctx.ParseFileList(".", []string{"Android.bp"})
-	if errs == nil {
-		_, errs = ctx.PrepareBuildActions(config)
-	}
-	if errs != nil {
-		t.Fatal(errs)
-	}
-
-	gen := ctx.ModuleForTests(t, "gen", "android_common").Output("out")
+	gen := result.ModuleForTests(t, "gen", "android_common").Output("out")
 	expected := []string{"foo"}
-	if !reflect.DeepEqual(expected, gen.Implicits.Strings()[:len(expected)]) {
-		t.Errorf(`want arm inputs %v, got %v`, expected, gen.Implicits.Strings())
+	if !android.IsSubsetOf(expected, gen.Implicits.Strings()) {
+		t.Errorf(`want inputs %v, got %v`, expected, gen.Implicits.Strings())
 	}
 }
 

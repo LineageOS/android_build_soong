@@ -58,11 +58,11 @@ type BaseMakeVarsContext interface {
 	StrictRaw(name, value string)
 	CheckRaw(name, value string)
 
-	// GlobWithDeps returns a list of files that match the specified pattern but do not match any
-	// of the patterns in excludes.  It also adds efficient dependencies to rerun the primary
+	// Glob returns a list of files that match the specified pattern, subject to the other
+	// conditions in GlobArgs. It also adds efficient dependencies to rerun the primary
 	// builder whenever a file matching the pattern as added or removed, without rerunning if a
 	// file that does not match the pattern is added to a searched directory.
-	GlobWithDeps(pattern string, excludes []string) ([]string, error)
+	Glob(args pathtools.GlobArgs) ([]string, error)
 
 	// Phony creates a phony rule in Make, which will allow additional DistForGoal
 	// dependencies to be added to it.  Phony can be called on the same name multiple

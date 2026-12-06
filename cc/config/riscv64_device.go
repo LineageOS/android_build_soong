@@ -77,28 +77,32 @@ type toolchainRiscv64 struct {
 	toolchainBionic
 	toolchain64Bit
 
-	ldflags         string
-	toolchainCflags string
+	ldflags         []string
+	toolchainCflags []string
 }
 
 func (t *toolchainRiscv64) Name() string {
 	return "riscv64"
 }
 
-func (t *toolchainRiscv64) IncludeFlags() string {
-	return ""
+func (t *toolchainRiscv64) IncludeFlags(ctx ToolchainFlagsContext) FlagsWithDeps {
+	return FlagsWithDeps{}
 }
 
 func (t *toolchainRiscv64) ClangTriple() string {
 	return "riscv64-linux-android"
 }
 
-func (t *toolchainRiscv64) Cflags() string {
-	return "${config.Riscv64Cflags}"
+func (t *toolchainRiscv64) Cflags(ctx ToolchainFlagsContext) FlagsWithDeps {
+	return FlagsWithDeps{
+		Flags: []string{"${config.Riscv64Cflags}"},
+	}
 }
 
-func (t *toolchainRiscv64) Cppflags() string {
-	return "${config.Riscv64Cppflags}"
+func (t *toolchainRiscv64) Cppflags(ctx ToolchainFlagsContext) FlagsWithDeps {
+	return FlagsWithDeps{
+		Flags: []string{"${config.Riscv64Cppflags}"},
+	}
 }
 
 func (t *toolchainRiscv64) Ldflags(ctx ToolchainFlagsContext) FlagsWithDeps {
@@ -107,8 +111,10 @@ func (t *toolchainRiscv64) Ldflags(ctx ToolchainFlagsContext) FlagsWithDeps {
 	}
 }
 
-func (t *toolchainRiscv64) ToolchainCflags() string {
-	return t.toolchainCflags
+func (t *toolchainRiscv64) ToolchainCflags() FlagsWithDeps {
+	return FlagsWithDeps{
+		Flags: t.toolchainCflags,
+	}
 }
 
 func (toolchainRiscv64) LibclangRuntimeLibraryArch() string {
@@ -128,11 +134,11 @@ func riscv64ToolchainFactory(arch android.Arch) Toolchain {
 
 	extraLdflags := variantOrDefault(riscv64CpuVariantLdflags, arch.CpuVariant)
 	return &toolchainRiscv64{
-		ldflags: strings.Join([]string{
+		ldflags: []string{
 			"${config.Riscv64Ldflags}",
 			extraLdflags,
-		}, " "),
-		toolchainCflags: strings.Join(toolchainCflags, " "),
+		},
+		toolchainCflags: toolchainCflags,
 	}
 }
 

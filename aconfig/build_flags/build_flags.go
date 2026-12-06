@@ -88,6 +88,7 @@ func (m *buildFlags) GenerateAndroidBuildActions(ctx android.ModuleContext) {
 	}
 	srcPath := srcFiles[0]
 	outputPath := android.PathForModuleOut(ctx, outJsonFileName)
+	ctx.SetOutputFiles([]android.Path{outputPath}, "")
 
 	// The 'release-config' command is called for every build, and generates the
 	// build_flags_<target_product>-<partition>.json file.

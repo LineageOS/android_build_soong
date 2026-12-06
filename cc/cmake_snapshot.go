@@ -304,6 +304,7 @@ func (m *CmakeSnapshot) DepsMutator(ctx android.BottomUpMutatorContext) {
 		prebuilts := append(m.Properties.Prebuilts, "libc++")
 		ctx.AddVariationDependencies(hostVariations, cmakeSnapshotPrebuiltTag, prebuilts...)
 	}
+	ctx.AddHostToolDependencies("soong_zip")
 }
 
 func (m *CmakeSnapshot) GenerateAndroidBuildActions(ctx android.ModuleContext) {
@@ -361,6 +362,9 @@ func (m *CmakeSnapshot) GenerateAndroidBuildActions(ctx android.ModuleContext) {
 		}
 		if ccInfo.CompilerInfo == nil {
 			return false // unsupported module type
+		}
+		if ctx.OtherModuleDependencyTag(dep) == android.HostToolDepTag {
+			return false // host build tool dependency
 		}
 		isAidlModule := ccInfo.CompilerInfo.AidlInterfaceInfo.Lang != ""
 
@@ -459,7 +463,7 @@ func (m *CmakeSnapshot) GenerateAndroidBuildActions(ctx android.ModuleContext) {
 	android.WriteFileRuleVerbatim(ctx, extPath, cmakeExtAddAidlLibrary)
 
 	// Generating the final zip file
-	zipRule := android.NewRuleBuilder(pctx, ctx).SandboxDisabled()
+	zipRule := android.NewRuleBuilder(pctx, ctx)
 	zipCmd := zipRule.Command().
 		BuiltTool("soong_zip").
 		FlagWithOutput("-o ", m.zipPath)
@@ -501,7 +505,7 @@ func (m *CmakeSnapshot) GenerateAndroidBuildActions(ctx android.ModuleContext) {
 	}
 
 	// Finish generating the final zip file
-	zipRule.Build(m.zipPath.String(), "archiving "+ctx.ModuleName())
+	zipRule.Build("zip_cmake_snapshot", "archiving "+ctx.ModuleName())
 
 	ctx.SetOutputFiles(android.Paths{m.zipPath}, "")
 

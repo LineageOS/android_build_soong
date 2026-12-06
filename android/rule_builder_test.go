@@ -24,6 +24,7 @@ import (
 	"testing"
 
 	"github.com/google/blueprint"
+	"github.com/google/blueprint/prebuiltos"
 
 	"android/soong/shared"
 )
@@ -379,12 +380,12 @@ func TestRuleBuilder(t *testing.T) {
 			"__SBOX_SANDBOX_DIR__/out/DepFile Flag FlagWithArg=arg FlagWithDepFile=__SBOX_SANDBOX_DIR__/out/depfile " +
 				"FlagWithInput=input FlagWithOutput=__SBOX_SANDBOX_DIR__/out/output " +
 				"FlagWithRspFileInputList=__SBOX_SANDBOX_DIR__/out/soong/rsp Input __SBOX_SANDBOX_DIR__/out/Output " +
-				"Text __SBOX_SANDBOX_DIR__/tools/src/Tool after command2 old cmd",
-			"command2 __SBOX_SANDBOX_DIR__/out/depfile2 input2 __SBOX_SANDBOX_DIR__/out/output2 __SBOX_SANDBOX_DIR__/tools/src/tool2",
+				"Text Tool after command2 old cmd",
+			"command2 __SBOX_SANDBOX_DIR__/out/depfile2 input2 __SBOX_SANDBOX_DIR__/out/output2 tool2",
 			"command3 input3 __SBOX_SANDBOX_DIR__/out/output2 __SBOX_SANDBOX_DIR__/out/output3 input3 __SBOX_SANDBOX_DIR__/out/output2",
 		}
 
-		wantDepMergerCommand := "__SBOX_SANDBOX_DIR__/tools/out/bin/dep_fixer __SBOX_SANDBOX_DIR__/out/DepFile __SBOX_SANDBOX_DIR__/out/depfile __SBOX_SANDBOX_DIR__/out/ImplicitDepFile __SBOX_SANDBOX_DIR__/out/depfile2"
+		wantDepMergerCommand := "__SBOX_SANDBOX_DIR__/out/host/" + prebuiltos.PrebuiltOS() + "/bin/dep_fixer __SBOX_SANDBOX_DIR__/out/DepFile __SBOX_SANDBOX_DIR__/out/depfile __SBOX_SANDBOX_DIR__/out/ImplicitDepFile __SBOX_SANDBOX_DIR__/out/depfile2"
 
 		AssertDeepEquals(t, "rule.Commands()", wantCommands, rule.Commands())
 
@@ -416,6 +417,10 @@ type testRuleBuilderModule struct {
 		Restat bool
 		Sbox   bool
 	}
+}
+
+func (t *testRuleBuilderModule) DepsMutator(ctx BottomUpMutatorContext) {
+	ctx.AddHostToolDependencies("sbox")
 }
 
 func (t *testRuleBuilderModule) GenerateAndroidBuildActions(ctx ModuleContext) {
@@ -494,10 +499,13 @@ func testRuleBuilder_Build(ctx BuilderContext, in Paths, implicit, orderOnly, va
 	rule.Build("rule", "desc")
 }
 
-var prepareForRuleBuilderTest = FixtureRegisterWithContext(func(ctx RegistrationContext) {
-	ctx.RegisterModuleType("rule_builder_test", testRuleBuilderFactory)
-	ctx.RegisterSingletonType("rule_builder_test", testRuleBuilderSingletonFactory)
-})
+var prepareForRuleBuilderTest = GroupFixturePreparers(
+	FixtureRegisterWithContext(func(ctx RegistrationContext) {
+		ctx.RegisterModuleType("rule_builder_test", testRuleBuilderFactory)
+		ctx.RegisterSingletonType("rule_builder_test", testRuleBuilderSingletonFactory)
+	}),
+	PrepareForTestWithHostTools("sbox"),
+)
 
 func TestRuleBuilder_Build(t *testing.T) {
 	fs := MockFS{
@@ -682,4 +690,223 @@ func TestRuleBuilderHashInputs(t *testing.T) {
 			})
 		})
 	}
+}
+
+func TestRuleBuilder_BuiltTools(t *testing.T) {
+	fs := map[string][]byte{
+		"input": nil,
+	}
+
+	pathCtx := PathContextForTesting(TestConfig("out_local", nil, "", fs))
+	ctx := builderContextForTests{
+		PathContext: pathCtx,
+	}
+
+	t.Run("implicit_built_tool", func(t *testing.T) {
+		rule := NewRuleBuilder(pctx, ctx)
+		cmd := rule.Command()
+
+		cmd.ImplicitBuiltTool("mytool").
+			Input(PathForSource(ctx, "input")).
+			Output(PathForOutput(ctx, "output"))
+
+		wantCommands := []string{
+			"input out_local/soong/output",
+		}
+
+		AssertDeepEquals(t, "rule.Commands()", wantCommands, rule.Commands())
+
+		os := ctx.Config().PrebuiltOS()
+		wantTools := []string{"out_local/host/" + os + "/bin/mytool"}
+		AssertArrayString(t, "rule.Tools()", wantTools, rule.Tools().Strings())
+	})
+
+	t.Run("built_tool", func(t *testing.T) {
+		rule := NewRuleBuilder(pctx, ctx)
+		cmd := rule.Command()
+
+		cmd.BuiltTool("mytool").
+			Input(PathForSource(ctx, "input")).
+			Output(PathForOutput(ctx, "output"))
+
+		os := ctx.Config().PrebuiltOS()
+		wantCommands := []string{
+			"out_local/host/" + os + "/bin/mytool input out_local/soong/output",
+		}
+
+		AssertDeepEquals(t, "rule.Commands()", wantCommands, rule.Commands())
+
+		wantTools := []string{"out_local/host/" + os + "/bin/mytool"}
+		AssertArrayString(t, "rule.Tools()", wantTools, rule.Tools().Strings())
+	})
+}
+
+type testBuildParamsContext struct {
+	PathContext
+	buildParams []BuildParams
+}
+
+func (testBuildParamsContext) Rule(PackageContext, string, blueprint.RuleParams, ...string) blueprint.Rule {
+	return nil
+}
+
+func (t *testBuildParamsContext) Build(pctx PackageContext, params BuildParams) {
+	t.buildParams = append(t.buildParams, params)
+}
+
+func (t *testBuildParamsContext) otherModuleProvider(m ModuleOrProxy, provider blueprint.AnyProviderKey) (any, bool) {
+	return nil, false
+}
+
+func TestRuleBuilder_DirectoryDependencies(t *testing.T) {
+	fs := map[string][]byte{
+		"input_dir/file1":  nil,
+		"shared_dir/file2": nil,
+	}
+
+	pathCtx := PathContextForTesting(TestConfig("out_local", nil, "", fs))
+	ctx := &testBuildParamsContext{
+		PathContext: pathCtx,
+	}
+
+	rule := NewRuleBuilder(pctx, ctx)
+	cmd := rule.Command()
+
+	inputDir := &directoryPath{basePath: basePath{path: "input_dir"}}
+	outputDir := &writableDirectoryPath{fullPath: "out_local/soong/output_dir"}
+	sharedDirOut := &writableDirectoryPath{fullPath: "out_local/soong/shared_dir"}
+
+	cmd.Output(PathForOutput(ctx, "module/Output"))
+	cmd.ImplicitDirectory(inputDir)
+	cmd.ImplicitDirectory(sharedDirOut)
+	cmd.ImplicitDirectoryOutput(sharedDirOut)
+	cmd.ImplicitDirectoryOutput(outputDir)
+
+	AssertDeepEquals(t, "directoryImplicits", DirectoryPaths{inputDir, sharedDirOut}, rule.directoryImplicits)
+	AssertDeepEquals(t, "directoryOutputs", WritableDirectoryPaths{outputDir, sharedDirOut}, rule.directoryOutputs())
+
+	rule.Build("rule", "desc")
+	if len(ctx.buildParams) != 1 {
+		t.Fatalf("expected 1 BuildParams, got %d", len(ctx.buildParams))
+	}
+	params := ctx.buildParams[0]
+
+	wantImplicits := DirectoryPaths{inputDir}
+	AssertDeepEquals(t, "BuildParams.DirectoryImplicits", wantImplicits, params.DirectoryImplicits)
+
+	wantOutputs := WritableDirectoryPaths{outputDir, sharedDirOut}
+	AssertDeepEquals(t, "BuildParams.DirectoryOutputs", wantOutputs, params.DirectoryOutputs)
+
+	AssertPathRelativeToTopEquals(t, "BuildParams.Output", "out_local/soong/module/Output", params.Output)
+
+}
+
+type badPathStruct struct {
+	Path
+	str string
+}
+
+func (b badPathStruct) String() string {
+	return b.str
+}
+
+func TestConvertBuildParams_TrailingSlashPanics(t *testing.T) {
+	fs := map[string][]byte{
+		"input/file1": nil,
+	}
+
+	ctx := PathContextForTesting(TestConfig("out_local", nil, "", fs))
+
+	badPath := badPathStruct{
+		Path: PathForSource(ctx, "input/file1"),
+		str:  "input/file1/",
+	}
+
+	params := BuildParams{
+		Rule:   nil,
+		Output: PathForOutput(ctx, "output"),
+		Inputs: Paths{badPath},
+	}
+
+	defer func() {
+		if r := recover(); r == nil {
+			t.Errorf("expected panic for trailing slash in file dependency, but it succeeded")
+		} else {
+			// Panic occurred as expected
+			msg := fmt.Sprintf("%v", r)
+			if !strings.Contains(msg, "must not end in a slash") {
+				t.Errorf("unexpected panic message: %s", msg)
+			}
+		}
+	}()
+
+	convertBuildParams(params)
+}
+
+type testRuleBuilderImplicitsWithNinjaPhonyModule struct {
+	ModuleBase
+}
+
+func testRuleBuilderImplicitsWithNinjaPhonyModuleFactory() Module {
+	module := &testRuleBuilderImplicitsWithNinjaPhonyModule{}
+	InitAndroidModule(module)
+	return module
+}
+
+func (t *testRuleBuilderImplicitsWithNinjaPhonyModule) DepsMutator(ctx BottomUpMutatorContext) {
+	ctx.AddHostToolDependencies("sbox")
+}
+
+func (t *testRuleBuilderImplicitsWithNinjaPhonyModule) GenerateAndroidBuildActions(ctx ModuleContext) {
+	in1 := PathForSource(ctx, "a")
+	in2 := PathForSource(ctx, "b")
+	out := PathForModuleOut(ctx, "gen", "out")
+	outDir := PathForModuleOut(ctx, "gen")
+	manifestPath := PathForModuleOut(ctx, "sbox.textproto")
+
+	rule := NewRuleBuilder(pctx, ctx).Sbox(outDir, manifestPath)
+	cmd := rule.Command()
+	cmd.Tool(PathForSource(ctx, "cp")).
+		Input(in1).
+		Output(out).
+		ImplicitsWithNinjaPhony(ctx, Paths{in1, in2}, "test-phony-deps")
+
+	rule.Build("rule", "desc")
+}
+
+func TestRuleBuilder_ImplicitsWithNinjaPhony(t *testing.T) {
+	t.Run("non-sbox", func(t *testing.T) {
+		ctx := builderContext()
+		rule := NewRuleBuilder(pctx, ctx)
+		cmd := rule.Command()
+
+		in1 := PathForSource(ctx, "a")
+		in2 := PathForSource(ctx, "b")
+		cmd.ImplicitsWithNinjaPhony(ctx.(CreateNinjaPhonyOnceContext), Paths{in1, in2}, "test-phony-deps")
+
+		// Non-sbox rule: Inputs() must return the phony target "test-phony-deps", not the individual paths
+		AssertArrayString(t, "rule.Inputs()", []string{"test-phony-deps"}, rule.Inputs().Strings())
+	})
+
+	t.Run("sbox", func(t *testing.T) {
+		result := GroupFixturePreparers(
+			PrepareForTestWithHostTools("sbox"),
+			FixtureRegisterWithContext(func(ctx RegistrationContext) {
+				ctx.RegisterModuleType("rule_builder_implicits_phony_test", testRuleBuilderImplicitsWithNinjaPhonyModuleFactory)
+			}),
+			FixtureWithRootAndroidBp(`
+				rule_builder_implicits_phony_test {
+					name: "foo_sbox",
+				}
+			`),
+			FixtureAddTextFile("a", ""),
+			FixtureAddTextFile("b", ""),
+			FixtureAddTextFile("cp", ""),
+		).RunTest(t)
+
+		gen := result.ModuleForTests(t, "foo_sbox", "")
+		manifest := RuleBuilderSboxProtoForTests(t, result.TestContext, gen.Output("sbox.textproto"))
+		manifestStr := manifest.String()
+		AssertStringDoesNotContain(t, "phony target should not be in sbox manifest", manifestStr, "test-phony-deps")
+	})
 }

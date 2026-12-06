@@ -1,0 +1,18 @@
+package {
+    default_applicable_licenses: ["Android-Apache-2.0"],
+}
+
+blueprint_go_binary {
+    name: "dexopt_compile_bucket",
+    srcs: [
+        "main.go",
+    ],
+    testSrcs: [
+        "main_test.go",
+    ],
+    deps: [
+        "android-archive-zip",
+        "soong-zip",
+    ],
+    visibility: ["//visibility:public"],
+}

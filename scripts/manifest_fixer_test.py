@@ -751,5 +751,68 @@ class OverrideDefaultVersionTest(unittest.TestCase):
     self.assert_xml_equal(output, expected)
 
 
+class AddPccAttributesTest(unittest.TestCase):
+  """Unit tests for add_pcc_attributes function."""
+
+  def assert_xml_equal(self, output, expected):
+    self.assertEqual(ElementTree.canonicalize(output), ElementTree.canonicalize(expected))
+
+  def run_test(self, input_manifest):
+    doc = minidom.parseString(input_manifest)
+    manifest_fixer.add_pcc_attributes(doc)
+    output = io.StringIO()
+    manifest_fixer.write_xml(output, doc)
+    return output.getvalue()
+
+  manifest_tmpl = (
+      '<?xml version="1.0" encoding="utf-8"?>\n'
+      '<manifest xmlns:android="http://schemas.android.com/apk/res/android">\n'
+      '%s'
+      '</manifest>\n')
+
+  def test_components(self):
+    manifest_input = self.manifest_tmpl % (
+        '    <application>\n'
+        '        <activity android:name=".MainActivity"/>\n'
+        '        <service android:name=".MyService"/>\n'
+        '    </application>\n')
+    expected = self.manifest_tmpl % (
+        '    <application android:backupAgentProcess="privateComputeCore">\n'
+        '        <activity android:name=".MainActivity" android:privateComputeCore="true"/>\n'
+        '        <service android:name=".MyService" android:privateComputeCore="true"/>\n'
+        '    </application>\n')
+    output = self.run_test(manifest_input)
+    self.assert_xml_equal(output, expected)
+
+  def test_backup_agent(self):
+    manifest_input = self.manifest_tmpl % (
+        '    <application\n'
+        '        android:label="PccBackupAgentApp"\n'
+        '        android:backupAgent="android.backup.app.PccCheckingBackupAgent">\n'
+        '    </application>\n')
+    expected = self.manifest_tmpl % (
+        '    <application\n'
+        '        android:label="PccBackupAgentApp"\n'
+        '        android:backupAgent="android.backup.app.PccCheckingBackupAgent"\n'
+        '        android:backupAgentProcess="privateComputeCore">\n'
+        '    </application>\n')
+    output = self.run_test(manifest_input)
+    self.assert_xml_equal(output, expected)
+
+  def test_isolated_service(self):
+    manifest_input = self.manifest_tmpl % (
+        '    <application>\n'
+        '        <service android:name=".IsolatedService" android:isolatedProcess="true"/>\n'
+        '        <service android:name=".NormalService"/>\n'
+        '    </application>\n')
+    expected = self.manifest_tmpl % (
+        '    <application android:backupAgentProcess="privateComputeCore">\n'
+        '        <service android:name=".IsolatedService" android:isolatedProcess="true"/>\n'
+        '        <service android:name=".NormalService" android:privateComputeCore="true"/>\n'
+        '    </application>\n')
+    output = self.run_test(manifest_input)
+    self.assert_xml_equal(output, expected)
+
+
 if __name__ == '__main__':
   unittest.main(verbosity=2)

@@ -151,6 +151,16 @@ func (b *platformBootclasspathModule) DepsMutator(ctx android.BottomUpMutatorCon
 			ctx.AddFarVariationDependencies(nil, platformBootclasspathImplLibDepTag, implLibName)
 		}
 	}
+
+	ctx.AddHostToolDependencies(
+		"check_boot_jars",
+		"class2nonsdklist",
+		"generate_hiddenapi_lists",
+		"hiddenapi",
+		"merge_csv",
+		"verify_overlaps",
+	)
+	b.classpathFragmentBase().DepsMutator(ctx)
 }
 
 func (b *platformBootclasspathModule) hiddenAPIDepsMutator(ctx android.BottomUpMutatorContext) {
@@ -221,6 +231,7 @@ func (b *platformBootclasspathModule) GenerateAndroidBuildActions(ctx android.Mo
 	ctx.SetOutputFiles(android.Paths{b.hiddenAPIMetadataCSV}, "hiddenapi-metadata.csv")
 	ctx.SetOutputFiles(android.Paths{b.hiddenAPIFlaggedAPIsCSV}, "hiddenapi-flagged-apis.csv")
 	ctx.SetOutputFiles(android.Paths{srcjar}, ".srcjar")
+	ctx.SetOutputFiles(android.Paths{b.outputFilepath}, "")
 }
 
 // Generate classpaths.proto config
@@ -444,7 +455,7 @@ func (b *platformBootclasspathModule) createAndProvideMonolithicHiddenAPIInfo(ct
 }
 
 func (b *platformBootclasspathModule) buildRuleMergeCSV(ctx android.ModuleContext, desc string, inputPaths android.Paths, outputPath android.WritablePath) {
-	rule := android.NewRuleBuilder(pctx, ctx).SandboxDisabled()
+	rule := android.NewRuleBuilder(pctx, ctx)
 	rule.Command().
 		BuiltTool("merge_csv").
 		Flag("--key_field signature").

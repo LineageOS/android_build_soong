@@ -157,12 +157,14 @@ func (this *CcAconfigLibraryCallbacks) GeneratorBuildActions(ctx cc.ModuleContex
 		},
 		Description: "cc_aconfig_library",
 		Args: map[string]string{
-			"gendir": this.generatedDir.String(),
-			"mode":   mode,
+			"gendir":  this.generatedDir.String(),
+			"mode":    mode,
+			"package": declarations.Package,
 		},
 	})
 
 	android.SetProvider(ctx, android.CodegenInfoProvider, android.CodegenInfo{
+		AconfigDeclarations: []string{declarationsModules[0].Name()},
 		ModeInfos: map[string]android.ModeInfo{
 			ctx.ModuleName(): {
 				Container: declarations.Container,

@@ -52,8 +52,8 @@ func (class apexFileClass) nameInMake() string {
 }
 
 // Return the full module name for a dependency module, which appends the apex module name unless re-using a system lib.
-func (a *apexBundle) fullModuleName(apexBundleName string, linkToSystemLib bool, fi *apexFile) string {
-	if linkToSystemLib {
+func (a *apexBundle) fullModuleName(apexBundleName string, fi *apexFile) string {
+	if fi.linkToSystemLib {
 		return fi.androidMkModuleName
 	}
 	return fi.androidMkModuleName + "." + apexBundleName
@@ -74,8 +74,7 @@ func (a *apexBundle) androidMkForFiles(w io.Writer, apexBundleName, moduleDir st
 	// conflicts between two apexes with the same apexName.
 
 	for _, fi := range a.filesInfo {
-		linkToSystemLib := a.linkToSystemLib && fi.transitiveDep && fi.availableToPlatform()
-		moduleName := a.fullModuleName(apexBundleName, linkToSystemLib, &fi)
+		moduleName := a.fullModuleName(apexBundleName, &fi)
 		if !android.InList(moduleName, moduleNames) {
 			moduleNames = append(moduleNames, moduleName)
 		}
@@ -94,7 +93,7 @@ func (a *apexBundle) androidMkForFiles(w io.Writer, apexBundleName, moduleDir st
 			archSpecificModuleNames = append(archSpecificModuleNames, aName)
 		}
 
-		if linkToSystemLib {
+		if fi.linkToSystemLib {
 			// No need to copy the file since it's linked to the system file
 			continue
 		}

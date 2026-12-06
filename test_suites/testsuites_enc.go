@@ -305,12 +305,20 @@ func (r compatibilitySuitePackageInfo) Encode(ctx gobtools.EncContext, buf *byte
 	if err = gobtools.EncodeInterface(ctx, buf, r.Aliases); err != nil {
 		return err
 	}
+
+	if err = gobtools.EncodeString(buf, r.SourceSuite); err != nil {
+		return err
+	}
+
+	if err = gobtools.EncodeBool(buf, r.ChunkTestcases); err != nil {
+		return err
+	}
 	return err
 }
 
 func (r compatibilitySuitePackageInfo) CustomHash(hasher *proptools.Hasher) error {
 	hasher.WriteString(":testsuites.compatibilitySuitePackageInfo")
-	hasher.WriteInt(12)
+	hasher.WriteInt(14)
 	hasher.WriteString(":.string")
 	hasher.WriteString(r.Name)
 	hasher.WriteString(":testsuites.android.Path")
@@ -476,6 +484,14 @@ func (r compatibilitySuitePackageInfo) CustomHash(hasher *proptools.Hasher) erro
 			r.Aliases.(proptools.CustomHash).CustomHash(hasher)
 		}
 	}
+	hasher.WriteString(":.string")
+	hasher.WriteString(r.SourceSuite)
+	hasher.WriteString(":.bool")
+	if r.ChunkTestcases {
+		hasher.WriteByte(1)
+	} else {
+		hasher.WriteByte(0)
+	}
 	return nil
 }
 
@@ -584,6 +600,16 @@ func (r *compatibilitySuitePackageInfo) Decode(ctx gobtools.EncContext, buf *byt
 		r.Aliases = nil
 	} else {
 		r.Aliases = val29.(android.Path)
+	}
+
+	err = gobtools.DecodeString(buf, &r.SourceSuite)
+	if err != nil {
+		return err
+	}
+
+	err = gobtools.DecodeBool(buf, &r.ChunkTestcases)
+	if err != nil {
+		return err
 	}
 
 	return err

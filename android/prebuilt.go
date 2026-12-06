@@ -122,6 +122,10 @@ type Prebuilt struct {
 	srcsPropertyName string
 }
 
+func HasPrebuiltPrefix(name string) bool {
+	return strings.HasPrefix(name, "prebuilt_")
+}
+
 // RemoveOptionalPrebuiltPrefix returns the result of removing the "prebuilt_" prefix from the
 // supplied name if it has one, or returns the name unmodified if it does not.
 func RemoveOptionalPrebuiltPrefix(name string) string {
@@ -394,16 +398,19 @@ func IsModulePreferredProxy(ctx OtherModuleProviderContext, module ModuleOrProxy
 	return true
 }
 
+// Provider that only lets us detect if a module is a prebuilt. It is set in an
+// early mutator, much sooner than PrebuiltInfoProvider, and is necessary to
+// make IsModulePrebuilt work in the deps stage.
+var isPrebuiltProvider = blueprint.NewMutatorProvider[bool]("prebuilt_rename")
+
 // IsModulePrebuilt returns true if the module implements PrebuiltInterface and
 // has been initialized as a prebuilt and so returns a non-nil value from the
 // PrebuiltInterface.Prebuilt() method.
 func IsModulePrebuilt(ctx BaseModuleContext, module ModuleOrProxy) bool {
 	if EqualModules(ctx.Module(), module) {
 		return GetEmbeddedPrebuilt(ctx.Module()) != nil
-	} else {
-		info := OtherModuleProviderOrDefault(ctx, module, PrebuiltInfoProvider)
-		return info.IsPrebuilt
 	}
+	return OtherModuleProviderOrDefault(ctx, module, isPrebuiltProvider)
 }
 
 // GetEmbeddedPrebuilt returns a pointer to the embedded Prebuilt structure or
@@ -448,6 +455,7 @@ func PrebuiltRenameMutator(ctx BottomUpMutatorContext) {
 			ctx.Rename(name)
 			p.properties.PrebuiltRenamedToSource = true
 		}
+		SetProvider(ctx, isPrebuiltProvider, true)
 	}
 }
 
@@ -470,11 +478,43 @@ func PrebuiltSourceDepsMutator(ctx BottomUpMutatorContext) {
 			// dependency onto the source if it is present.
 			bmn, _ := m.(baseModuleName)
 			name := bmn.BaseModuleName()
-			if ctx.OtherModuleReverseDependencyVariantExists(name) {
-				ctx.AddReverseVariationDependency(nil, PrebuiltDepTag, name)
+			if ctx.OtherModuleExists(name) {
 				p.properties.SourceExists = true
+				if ctx.ModuleName() != PrebuiltNameFromSource(name) {
+					// Some prebuilt modules can use `source_module_name` to specify its source module,
+					// and deviate away from the typical prebuilt naming convention.
+					// For backwards compatibility, use ReverseDependency for those in full analysis, and
+					// raise an exception in partial analysis.
+					if ctx.Config().Getenv("SOONG_PARTIAL_ANALYSIS") != "" {
+						ctx.ModuleErrorf("Prebuilt module %s cannot be built in partial analysis\n", ctx.ModuleName())
+					}
+					if ctx.OtherModuleReverseDependencyVariantExists(name) {
+						ctx.AddReverseVariationDependency(nil, PrebuiltDepTag, name)
+					}
+				}
 			}
 		}
+		return
+	}
+	// Create a forward dependency from a source to a prebuilt using naming convention.
+	possiblePrebuiltModule := PrebuiltNameFromSource(ctx.ModuleName())
+	if ctx.OtherModuleDependencyExactVariantExists(nil, possiblePrebuiltModule) {
+		ctx.AddExactDependencyIf(ctx.Module(), PrebuiltDepTag, func(from, to blueprint.Module) bool {
+			fromAm := from.(Module)
+			fromAmNamespace := ctx.OtherModuleNamespace(fromAm).Path
+			toAm := to.(Module)
+			toAmPrebuilt := GetEmbeddedPrebuilt(toAm)
+			toAmNamespace := ctx.OtherModuleNamespace(toAm).Path
+			sourceInNonRootPrebuiltInRoot := fromAmNamespace != "." && toAmNamespace == "."
+			return toAmPrebuilt != nil &&
+				toAm.Enabled(ctx) &&
+				// Check that image variants match, probably required due to b/424439549
+				fromAm.ImageVariation().Variation == toAm.ImageVariation().Variation &&
+				// For backwards compatibility, source modules in non-root namespace
+				// cannot depend on prebuilt modules in root namespace.
+				// (non-root namespaces implicitly import root namespace).
+				!sourceInNonRootPrebuiltInRoot
+		}, possiblePrebuiltModule)
 	}
 }
 
@@ -558,6 +598,14 @@ func PrebuiltSelectModuleMutator(ctx BottomUpMutatorContext) {
 		am.SetPrebuiltSelectionInfoProvider(ctx)
 	}
 }
+
+// PrebuiltSourceInfo contains the direct source files of a prebuilt module.
+// @auto-generate: gob
+type PrebuiltSourceInfo struct {
+	Srcs Paths
+}
+
+var PrebuiltSourceInfoProvider = blueprint.NewProvider[PrebuiltSourceInfo]()
 
 var PrebuiltInfoProvider = blueprint.NewMutatorProvider[PrebuiltInfo]("prebuilt_provider")
 
@@ -657,12 +705,18 @@ func PrebuiltPostDepsMutator(ctx BottomUpMutatorContext) {
 
 		if p.properties.UsePrebuilt {
 			if p.properties.SourceExists {
+				// TODO(b/519241068): Revisit this to better handle the case where SourceExists doesn't reflect the reality in some cases.
 				ctx.ReplaceDependenciesIf(name, func(from blueprint.Module, tag blueprint.DependencyTag, to blueprint.Module) bool {
+					ret := true
 					if t, ok := tag.(ReplaceSourceWithPrebuilt); ok {
-						return t.ReplaceSourceWithPrebuilt()
+						ret = t.ReplaceSourceWithPrebuilt()
 					}
-					return true
-				})
+					if from.Name() == name {
+						// Don't replace inter-module variant deps (e.g. shared->static) with prebuilts.
+						ret = false
+					}
+					return ret
+				}, true)
 			}
 		} else {
 			m.HideFromMake()
@@ -699,7 +753,24 @@ func isSelected(psi PrebuiltSelectionInfoMap, m Module) bool {
 		// Stub library created by java_sdk_library
 		return psi.IsSelected(sln)
 	}
-	return psi.IsSelected(m.Name())
+
+	name := m.Name()
+	if psi.IsSelected(name) {
+		return true
+	}
+
+	// m.Name() eventually calls Prebuilt.Name(), which will prepend the "prebuilt_" prefix
+	// unconditionally, even if the module has been renamed to the unprefixed name by
+	// PrebuiltRenameMutator. However the user may have specified the unprefixed name in that case, so
+	// check that too.
+	unprefixed := RemoveOptionalPrebuiltPrefix(name)
+	if unprefixed != name {
+		if p := GetEmbeddedPrebuilt(m); p != nil && p.properties.PrebuiltRenamedToSource {
+			return psi.IsSelected(unprefixed)
+		}
+	}
+
+	return false
 }
 
 // implemented by child modules of java_sdk_library_import

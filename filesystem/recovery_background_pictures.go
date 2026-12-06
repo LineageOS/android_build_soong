@@ -20,6 +20,7 @@ import (
 	"strings"
 
 	"android/soong/android"
+	java_config "android/soong/java/config"
 )
 
 type recoveryBackgroundPictures struct {
@@ -44,6 +45,10 @@ func (f *recoveryBackgroundPictures) InstallInRoot() bool {
 	return true
 }
 
+func (f *recoveryBackgroundPictures) DepsMutator(ctx android.BottomUpMutatorContext) {
+	ctx.AddHostToolDependencies("zopflipng", "sbox", "RecoveryImageGenerator")
+}
+
 var (
 	recoveryBackgroundTextList = []string{
 		"recovery_installing",
@@ -62,18 +67,17 @@ var (
 )
 
 func (f *recoveryBackgroundPictures) GenerateAndroidBuildActions(ctx android.ModuleContext) {
-	rule := android.NewRuleBuilder(pctx, ctx).SandboxDisabled().
+	rule := android.NewRuleBuilder(pctx, ctx).
 		Sbox(android.PathForModuleOut(ctx, "images"),
 			android.PathForModuleOut(ctx, "gen.sbox.textproto"))
-
-	fontDir, resDir := f.assembleFontsAndRes(ctx, rule)
+	fontDir, resDir, fontsConf := f.assembleFontsAndRes(ctx, rule)
 	var images android.Paths
 	for _, name := range recoveryBackgroundTextList {
-		image := f.addImageGenRule(ctx, rule, fontDir, resDir, name, true)
+		image := f.addImageGenRule(ctx, rule, fontDir, resDir, fontsConf, name, true)
 		images = append(images, image)
 	}
 	for _, name := range recoveryWipeDataTextList {
-		image := f.addImageGenRule(ctx, rule, fontDir, resDir, name, false)
+		image := f.addImageGenRule(ctx, rule, fontDir, resDir, fontsConf, name, false)
 		images = append(images, image)
 	}
 
@@ -86,29 +90,43 @@ func (f *recoveryBackgroundPictures) GenerateAndroidBuildActions(ctx android.Mod
 
 // Copies the fonts and resources to a well known location inside the sandbox.
 // Returns the assembled font and res dir inside the sandbox.
-func (f *recoveryBackgroundPictures) assembleFontsAndRes(ctx android.ModuleContext, rule *android.RuleBuilder) (android.Path, android.Path) {
+func (f *recoveryBackgroundPictures) assembleFontsAndRes(ctx android.ModuleContext, rule *android.RuleBuilder) (android.Path, android.Path, android.Path) {
 	fontDir := android.PathForModuleOut(ctx, "images", "fonts")
 	fonts := android.PathsForModuleSrc(ctx, f.properties.Fonts)
+	fontsConf := android.PathForModuleOut(ctx, "images", "fonts.conf")
 
 	// Assemble the fonts at root.
+	// Generate a custom fontconfig XML config pointing only to our sandboxed
+	// font directory. This ensures Java's AWT font subsystem can load the Noto/Roboto
+	// fonts hermetically inside the sandbox, without depending on host OS state.
 	cmd := rule.Command()
-	cmd.Textf("mkdir -p %s", cmd.PathForInput(fontDir)).
-		Textf("&& cp -t %s", cmd.PathForInput(fontDir))
+	cmd.Text("echo '<?xml version=\"1.0\"?>\n<!DOCTYPE fontconfig SYSTEM \"fonts.dtd\">\n<fontconfig>\n  <dir>'$PWD'/" + cmd.PathForInput(fontDir) + "</dir>\n  <cachedir>/tmp</cachedir>\n</fontconfig>' >").
+		Output(fontsConf)
+
+	rule.Command().BuiltTool("mkdir").Flag("-p").Text(cmd.PathForInput(fontDir))
+
+	cmd = rule.Command()
+	cmd.BuiltTool("cp").Flag("-t").Text(cmd.PathForInput(fontDir))
 	for _, f := range fonts {
 		cmd.Input(f)
 	}
 
-	// Assemeble the res by preserving rel paths.
+	// Assemble the res by preserving rel paths.
 	resDir := android.PathForModuleOut(ctx, "images", "res")
-	cmd.Textf("&& mkdir -p %s", cmd.PathForInput(resDir))
+
+	cmd = rule.Command()
+	cmd.BuiltTool("mkdir").Flag("-p").Text(cmd.PathForInput(resDir))
 	for _, res := range android.PathsForModuleSrc(ctx, f.properties.Resources) {
 		relDir := filepath.Dir(res.Rel())
-		cmd.Textf("&& mkdir -p %s/%s", cmd.PathForInput(resDir), relDir).
-			Textf("&& cp %s %s/%s", cmd.PathForInput(res), cmd.PathForInput(resDir), relDir).
-			Implicit(res)
+
+		cmd = rule.Command()
+		cmd.BuiltTool("mkdir").Flag("-p").Text(filepath.Join(cmd.PathForInput(resDir), relDir))
+
+		cmd = rule.Command()
+		cmd.BuiltTool("cp").Input(res).Text(filepath.Join(cmd.PathForInput(resDir), relDir))
 	}
 
-	return fontDir, resDir
+	return fontDir, resDir, fontsConf
 }
 
 // Adds rules to generate recovery images using RecoveryImageGenerator.jar
@@ -117,13 +135,22 @@ func (f *recoveryBackgroundPictures) addImageGenRule(ctx android.ModuleContext,
 	rule *android.RuleBuilder,
 	fontDir android.Path,
 	resDir android.Path,
+	fontsConf android.Path,
 	textName string,
 	centerAlign bool) android.WritablePath {
 	out := android.PathForModuleOut(ctx, "images", strings.TrimPrefix(textName, "recovery_")+"_text.png")
 	generator := ctx.Config().HostJavaToolPath(ctx, "RecoveryImageGenerator.jar")
+	javaCmd := java_config.JavaCmd(ctx)
 	cmd := rule.Command()
-	cmd.Textf("java -jar").Input(generator).
-		FlagWithArg("--image_width ", strconv.FormatInt(*(f.properties.Image_width), 10)).
+	cmd.Text("FONTCONFIG_FILE=$PWD/" + cmd.PathForInput(fontsConf)).
+		Tool(javaCmd).Flag("-jar").Input(generator)
+	if jdkDeps, _, err := ctx.Config().DepsPathsFromHostTool(ctx, java_config.JavaCmdTool); err != nil {
+		ctx.ModuleErrorf("failed to get JDK deps: %v", err)
+	} else {
+		cmd.ImplicitTools(jdkDeps)
+	}
+	cmd.Implicit(fontsConf)
+	cmd.FlagWithArg("--image_width ", strconv.FormatInt(*(f.properties.Image_width), 10)).
 		FlagWithArg("--text_name ", textName).
 		FlagWithArg("--font_dir ", cmd.PathForInput(fontDir)).
 		FlagWithArg("--resource_dir ", cmd.PathForInput(resDir)).

@@ -15,8 +15,6 @@
 package cc
 
 import (
-	"io/ioutil"
-	"os"
 	"path/filepath"
 	"testing"
 
@@ -109,30 +107,23 @@ var testDataTests = []struct {
 }
 
 func TestDataTests(t *testing.T) {
-	buildDir, err := ioutil.TempDir("", "soong_test_test")
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer os.RemoveAll(buildDir)
 
 	for _, test := range testDataTests {
 		t.Run(test.name, func(t *testing.T) {
-			config := android.TestConfig(buildDir, nil, "", map[string][]byte{
-				"dir/Android.bp": []byte(test.modules),
-				"dir/baz":        nil,
-				"dir/bar/baz":    nil,
-			})
-			ctx := android.NewTestContext(config)
-			ctx.RegisterModuleType("filegroup", android.FileGroupFactory)
-			ctx.RegisterModuleType("test", newTest)
-			ctx.Register()
+			result := android.GroupFixturePreparers(
+				android.FixtureRegisterWithContext(func(ctx android.RegistrationContext) {
+					ctx.RegisterModuleType("filegroup", android.FileGroupFactory)
+					ctx.RegisterModuleType("test", newTest)
+				}),
+				android.MockFS{
+					"Android.bp":     []byte(""),
+					"dir/Android.bp": []byte(test.modules),
+					"dir/baz":        nil,
+					"dir/bar/baz":    nil,
+				}.AddToFixture(),
+			).RunTest(t)
 
-			_, errs := ctx.ParseBlueprintsFiles("Android.bp")
-			android.FailIfErrored(t, errs)
-			_, errs = ctx.PrepareBuildActions(config)
-			android.FailIfErrored(t, errs)
-
-			foo := ctx.ModuleForTests(t, "foo", "")
+			foo := result.ModuleForTests(t, "foo", "")
 
 			got := foo.Module().(*testDataTest).data
 			if len(got) != len(test.data) {

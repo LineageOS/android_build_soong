@@ -380,6 +380,11 @@ func (m *soongConfigValueVariableDummyModule) Name() string {
 func (*soongConfigValueVariableDummyModule) Namespaceless()                                {}
 func (*soongConfigValueVariableDummyModule) GenerateAndroidBuildActions(ctx ModuleContext) {}
 
+type scopedModuleTypeDefinition struct {
+	factory        blueprint.ModuleFactory
+	baseModuleType string
+}
+
 // importModuleTypes registers the module factories for a list of module types defined
 // in an Android.bp file. These module factories are scoped for the current Android.bp
 // file only.
@@ -401,8 +406,8 @@ func importModuleTypes(ctx LoadHookContext, from string, moduleTypes ...string) 
 		return
 	}
 	for _, moduleType := range moduleTypes {
-		if factory, ok := moduleTypeDefinitions[moduleType]; ok {
-			ctx.registerScopedModuleType(moduleType, factory)
+		if def, ok := moduleTypeDefinitions[moduleType]; ok {
+			ctx.registerScopedModuleTypeWithBase(moduleType, def.factory, def.baseModuleType)
 		} else {
 			ctx.PropertyErrorf("module_types", "module type %q not defined in %q",
 				moduleType, from)
@@ -412,7 +417,7 @@ func importModuleTypes(ctx LoadHookContext, from string, moduleTypes ...string) 
 
 // loadSoongConfigModuleTypeDefinition loads module types from an Android.bp file.  It caches the
 // result so each file is only parsed once.
-func loadSoongConfigModuleTypeDefinition(ctx LoadHookContext, from string) map[string]blueprint.ModuleFactory {
+func loadSoongConfigModuleTypeDefinition(ctx LoadHookContext, from string) map[string]scopedModuleTypeDefinition {
 	type onceKeyType string
 	key := NewCustomOnceKey(onceKeyType(filepath.Clean(from)))
 
@@ -431,24 +436,27 @@ func loadSoongConfigModuleTypeDefinition(ctx LoadHookContext, from string) map[s
 		r, err := ctx.Config().fs.Open(from)
 		if err != nil {
 			ctx.PropertyErrorf("from", "failed to open %q: %s", from, err)
-			return (map[string]blueprint.ModuleFactory)(nil)
+			return (map[string]scopedModuleTypeDefinition)(nil)
 		}
 		defer r.Close()
 
 		mtDef, errs := soongconfig.Parse(r, from)
 		if len(errs) > 0 {
 			reportErrors(ctx, from, errs...)
-			return (map[string]blueprint.ModuleFactory)(nil)
+			return (map[string]scopedModuleTypeDefinition)(nil)
 		}
 
 		globalModuleTypes := ctx.moduleFactories()
 
-		factories := make(map[string]blueprint.ModuleFactory)
+		factories := make(map[string]scopedModuleTypeDefinition)
 
 		for name, moduleType := range mtDef.ModuleTypes {
 			factory := globalModuleTypes[moduleType.BaseModuleType]
 			if factory != nil {
-				factories[name] = configModuleFactory(factory, moduleType)
+				factories[name] = scopedModuleTypeDefinition{
+					factory:        configModuleFactory(factory, moduleType),
+					baseModuleType: moduleType.BaseModuleType,
+				}
 			} else {
 				reportErrors(ctx, from,
 					fmt.Errorf("missing global module type factory for %q", moduleType.BaseModuleType))
@@ -456,11 +464,11 @@ func loadSoongConfigModuleTypeDefinition(ctx LoadHookContext, from string) map[s
 		}
 
 		if ctx.Failed() {
-			return (map[string]blueprint.ModuleFactory)(nil)
+			return (map[string]scopedModuleTypeDefinition)(nil)
 		}
 
 		return factories
-	}).(map[string]blueprint.ModuleFactory)
+	}).(map[string]scopedModuleTypeDefinition)
 }
 
 // configModuleFactory takes an existing soongConfigModuleFactory and a

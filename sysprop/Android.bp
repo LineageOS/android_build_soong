@@ -12,6 +12,7 @@ bootstrap_go_package {
         "soong",
         "soong-android",
         "soong-cc",
+        "soong-genrule",
         "soong-java",
         "soong-rust",
     ],

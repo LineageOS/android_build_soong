@@ -15,43 +15,21 @@
 package config
 
 import (
-	"fmt"
 	"path/filepath"
 	"strings"
 
 	"android/soong/android"
 )
 
-const (
-	linuxGccVersion   = "4.8.3"
-	linuxGccTriple    = "x86_64-linux"
-	linuxGlibcVersion = "2.17"
-)
-
 var (
-	linuxCflags = []string{
-		"-Wa,--noexecstack",
-
-		"-fPIC",
-
-		"-fno-omit-frame-pointer",
-
-		"-U_FORTIFY_SOURCE",
-		"-D_FORTIFY_SOURCE=3",
-		"-fstack-protector",
-
-		"--gcc-toolchain=${LinuxGccRoot}",
-		"-fstack-protector-strong",
-	}
-
 	linuxGlibcCflags = []string{
-		"--sysroot ${LinuxGccRoot}/sysroot",
+		"--sysroot ${LinuxGlibcRoot}/sysroot",
 	}
 
 	linuxMuslCflags = []string{
 		"-DANDROID_HOST_MUSL",
 		"-nostdlibinc",
-		"--sysroot /dev/null",
+		"--sysroot ${NullGccRoot}",
 	}
 
 	linuxLdflags = []string{
@@ -60,20 +38,21 @@ var (
 		"-Wl,-z,now",
 		"-Wl,--no-undefined-version",
 
-		"--gcc-toolchain=${LinuxGccRoot}",
-
 		"-Wl,--compress-debug-sections=zstd",
 
 		"-Wl,--build-id=md5",
 	}
 
 	linuxGlibcLdflags = []string{
-		"--sysroot ${LinuxGccRoot}/sysroot",
+		"--sysroot ${LinuxGlibcRoot}/sysroot",
+		"--rtlib=compiler-rt",
+		"-l:libunwind.a",
+		"-Wl,--exclude-libs=libunwind.a",
 	}
 
 	linuxMuslLdflags = []string{
 		"-nostdlib",
-		"--sysroot /dev/null",
+		"--sysroot ${NullGccRoot}",
 	}
 
 	// Extended cflags
@@ -86,14 +65,13 @@ var (
 	}
 
 	linuxX8664Cflags = []string{
+		"-msse3",
 		"-m64",
 	}
 
 	linuxAvailableLibraries = addPrefix([]string{
 		"c",
 		"dl",
-		"gcc",
-		"gcc_s",
 		"m",
 		"ncurses",
 		"pthread",
@@ -109,49 +87,67 @@ var (
 	MuslDefaultSharedLibraries = []string{"libc_musl"}
 )
 
-func LinuxX86Ldflags(ctx ToolchainFlagsContext) FlagsWithDeps {
-	linuxGccRoot := LinuxGccRoot()
-	depsPhony := ctx.CreateNinjaPhonyOnce("linuxX86LdFlagsDeps", []string{
-		filepath.Join(linuxGccRoot, "lib/gcc", linuxGccTriple, linuxGccVersion, "32", "*"),
-		filepath.Join(linuxGccRoot, linuxGccTriple, "lib32", "*"),
+func LinuxCFlags(ctx ToolchainFlagsContext) FlagsWithDeps {
+	linuxGlibcRoot := LinuxGlibcRoot()
+	depsPhony := ctx.CreateNinjaPhonyOnce(android.CNPOArgs{
+		Name: "linuxGlibcRootCFlagsDeps",
+		Globs: []string{
+			filepath.Join(linuxGlibcRoot, "sysroot/usr/include/**/*.h"),
+		},
 	})
 	return FlagsWithDeps{
-		Flags: strings.Join([]string{
+		Flags: []string{
+			"-Wa,--noexecstack",
+
+			"-fPIC",
+			"-fno-omit-frame-pointer",
+
+			"-U_FORTIFY_SOURCE",
+			"-D_FORTIFY_SOURCE=3",
+			"-fstack-protector",
+
+			"-fstack-protector-strong",
+		},
+		Deps: android.Paths{depsPhony},
+	}
+}
+
+func LinuxX86Ldflags(ctx ToolchainFlagsContext) FlagsWithDeps {
+	linuxGlibcRoot := LinuxGlibcRoot()
+	depsPhony := ctx.CreateNinjaPhonyOnce(android.CNPOArgs{
+		Name: "linuxX86LdFlagsDeps",
+		Globs: []string{
+			filepath.Join(linuxGlibcRoot, "sysroot/usr/lib32/*"),
+		},
+	})
+	return FlagsWithDeps{
+		Flags: []string{
 			"-m32",
-			"-B" + linuxGccRoot + "/lib/gcc/" + linuxGccTriple + "/" + linuxGccVersion + "/32",
-			"-L" + linuxGccRoot + "/lib/gcc/" + linuxGccTriple + "/" + linuxGccVersion + "/32",
-			"-L" + linuxGccRoot + "/" + linuxGccTriple + "/lib32",
-		}, " "),
+		},
 		Deps: android.Paths{depsPhony},
 	}
 }
 
 func LinuxX8664Ldflags(ctx ToolchainFlagsContext) FlagsWithDeps {
-	linuxGccRoot := LinuxGccRoot()
-	depsPhony := ctx.CreateNinjaPhonyOnce("linuxX8664LdFlagsDeps", []string{
-		filepath.Join(linuxGccRoot, "lib/gcc", linuxGccTriple, linuxGccVersion, "*"),
-		filepath.Join(linuxGccRoot, linuxGccTriple, "lib64", "*"),
+	linuxGlibcRoot := LinuxGlibcRoot()
+	depsPhony := ctx.CreateNinjaPhonyOnce(android.CNPOArgs{
+		Name: "linuxX8664LdFlagsDeps",
+		Globs: []string{
+			filepath.Join(linuxGlibcRoot, "sysroot/usr/lib/*"),
+		},
 	})
 	return FlagsWithDeps{
-		Flags: strings.Join([]string{
+		Flags: []string{
 			"-m64",
-			"-B" + linuxGccRoot + "/lib/gcc/" + linuxGccTriple + "/" + linuxGccVersion,
-			"-L" + linuxGccRoot + "/lib/gcc/" + linuxGccTriple + "/" + linuxGccVersion,
-			"-L" + linuxGccRoot + "/" + linuxGccTriple + "/lib64",
-		}, " "),
+		},
 		Deps: android.Paths{depsPhony},
 	}
 }
 
 func init() {
-	pctx.StaticVariable("LinuxGccVersion", linuxGccVersion)
-	pctx.StaticVariable("LinuxGlibcVersion", linuxGlibcVersion)
+	pctx.SourcePathVariable("LinuxGlibcRoot", LinuxGlibcRoot())
+	pctx.SourcePathVariable("NullGccRoot", NullLibcRoot())
 
-	pctx.SourcePathVariable("LinuxGccRoot", LinuxGccRoot())
-
-	pctx.StaticVariable("LinuxGccTriple", linuxGccTriple)
-
-	pctx.StaticVariable("LinuxCflags", strings.Join(linuxCflags, " "))
 	pctx.StaticVariable("LinuxLdflags", strings.Join(linuxLdflags, " "))
 	pctx.StaticVariable("LinuxGlibcCflags", strings.Join(linuxGlibcCflags, " "))
 	pctx.StaticVariable("LinuxGlibcLdflags", strings.Join(linuxGlibcLdflags, " "))
@@ -188,35 +184,39 @@ func (t *toolchainLinuxX8664) Name() string {
 	return "x86_64"
 }
 
-func (t *toolchainLinux) IncludeFlags() string {
-	return ""
+func (t *toolchainLinux) IncludeFlags(ctx ToolchainFlagsContext) FlagsWithDeps {
+	return FlagsWithDeps{}
 }
 
-func (t *toolchainLinuxX86) Cflags() string {
-	return "${config.LinuxCflags} ${config.LinuxX86Cflags}"
+func (t *toolchainLinuxX86) Cflags(ctx ToolchainFlagsContext) FlagsWithDeps {
+	return LinuxCFlags(ctx).Append(FlagsWithDeps{
+		Flags: []string{"${config.LinuxX86Cflags}"},
+	})
 }
 
-func (t *toolchainLinuxX86) Cppflags() string {
-	return ""
+func (t *toolchainLinuxX86) Cppflags(ctx ToolchainFlagsContext) FlagsWithDeps {
+	return FlagsWithDeps{}
 }
 
-func (t *toolchainLinuxX8664) Cflags() string {
-	return "${config.LinuxCflags} ${config.LinuxX8664Cflags}"
+func (t *toolchainLinuxX8664) Cflags(ctx ToolchainFlagsContext) FlagsWithDeps {
+	return LinuxCFlags(ctx).Append(FlagsWithDeps{
+		Flags: []string{"${config.LinuxX8664Cflags}"},
+	})
 }
 
-func (t *toolchainLinuxX8664) Cppflags() string {
-	return ""
+func (t *toolchainLinuxX8664) Cppflags(ctx ToolchainFlagsContext) FlagsWithDeps {
+	return FlagsWithDeps{}
 }
 
 func (t *toolchainLinuxX86) Ldflags(ctx ToolchainFlagsContext) FlagsWithDeps {
 	return FlagsWithDeps{
-		Flags: "${config.LinuxLdflags}",
+		Flags: []string{"${config.LinuxLdflags}"},
 	}.Append(LinuxX86Ldflags(ctx))
 }
 
 func (t *toolchainLinuxX8664) Ldflags(ctx ToolchainFlagsContext) FlagsWithDeps {
 	preflags := FlagsWithDeps{
-		Flags: "${config.LinuxLdflags}",
+		Flags: []string{"${config.LinuxLdflags}"},
 	}
 	return preflags.Append(LinuxX8664Ldflags(ctx))
 }
@@ -257,13 +257,15 @@ type toolchainGlibc struct {
 
 func (toolchainGlibc) Glibc() bool { return true }
 
-func (toolchainGlibc) Cflags() string {
-	return "${config.LinuxGlibcCflags}"
+func (toolchainGlibc) Cflags(ctx ToolchainFlagsContext) FlagsWithDeps {
+	return FlagsWithDeps{
+		Flags: []string{"${config.LinuxGlibcCflags}"},
+	}
 }
 
 func (toolchainGlibc) Ldflags(ctx ToolchainFlagsContext) FlagsWithDeps {
 	return FlagsWithDeps{
-		Flags: "${config.LinuxGlibcLdflags}",
+		Flags: []string{"${config.LinuxGlibcLdflags}"},
 	}
 }
 
@@ -281,8 +283,8 @@ func (t *toolchainLinuxGlibcX86) ClangTriple() string {
 	return "i686-linux-gnu"
 }
 
-func (t *toolchainLinuxGlibcX86) Cflags() string {
-	return t.toolchainLinuxX86.Cflags() + " " + t.toolchainGlibc.Cflags()
+func (t *toolchainLinuxGlibcX86) Cflags(ctx ToolchainFlagsContext) FlagsWithDeps {
+	return t.toolchainLinuxX86.Cflags(ctx).Append(t.toolchainGlibc.Cflags(ctx))
 }
 
 func (t *toolchainLinuxGlibcX86) Ldflags(ctx ToolchainFlagsContext) FlagsWithDeps {
@@ -293,8 +295,8 @@ func (t *toolchainLinuxGlibcX8664) ClangTriple() string {
 	return "x86_64-linux-gnu"
 }
 
-func (t *toolchainLinuxGlibcX8664) Cflags() string {
-	return t.toolchainLinuxX8664.Cflags() + " " + t.toolchainGlibc.Cflags()
+func (t *toolchainLinuxGlibcX8664) Cflags(ctx ToolchainFlagsContext) FlagsWithDeps {
+	return t.toolchainLinuxX8664.Cflags(ctx).Append(t.toolchainGlibc.Cflags(ctx))
 }
 
 func (t *toolchainLinuxGlibcX8664) Ldflags(ctx ToolchainFlagsContext) FlagsWithDeps {
@@ -329,13 +331,15 @@ func (toolchainMusl) CrtPadSegmentSharedLibrary() []string { return nil }
 
 func (toolchainMusl) DefaultSharedLibraries() []string { return MuslDefaultSharedLibraries }
 
-func (toolchainMusl) Cflags() string {
-	return "${config.LinuxMuslCflags}"
+func (toolchainMusl) Cflags(ctx ToolchainFlagsContext) FlagsWithDeps {
+	return FlagsWithDeps{
+		Flags: []string{"${config.LinuxMuslCflags}"},
+	}
 }
 
 func (toolchainMusl) Ldflags(ctx ToolchainFlagsContext) FlagsWithDeps {
 	return FlagsWithDeps{
-		Flags: "${config.LinuxMuslLdflags}",
+		Flags: []string{"${config.LinuxMuslLdflags}"},
 	}
 }
 
@@ -353,8 +357,8 @@ func (t *toolchainLinuxMuslX86) ClangTriple() string {
 	return "i686-linux-musl"
 }
 
-func (t *toolchainLinuxMuslX86) Cflags() string {
-	return t.toolchainLinuxX86.Cflags() + " " + t.toolchainMusl.Cflags()
+func (t *toolchainLinuxMuslX86) Cflags(ctx ToolchainFlagsContext) FlagsWithDeps {
+	return t.toolchainLinuxX86.Cflags(ctx).Append(t.toolchainMusl.Cflags(ctx))
 }
 
 func (t *toolchainLinuxMuslX86) Ldflags(ctx ToolchainFlagsContext) FlagsWithDeps {
@@ -365,8 +369,8 @@ func (t *toolchainLinuxMuslX8664) ClangTriple() string {
 	return "x86_64-linux-musl"
 }
 
-func (t *toolchainLinuxMuslX8664) Cflags() string {
-	return t.toolchainLinuxX8664.Cflags() + " " + t.toolchainMusl.Cflags()
+func (t *toolchainLinuxMuslX8664) Cflags(ctx ToolchainFlagsContext) FlagsWithDeps {
+	return t.toolchainLinuxX8664.Cflags(ctx).Append(t.toolchainMusl.Cflags(ctx))
 }
 
 func (t *toolchainLinuxMuslX8664) Ldflags(ctx ToolchainFlagsContext) FlagsWithDeps {
@@ -391,18 +395,14 @@ func init() {
 	registerToolchainFactory(android.LinuxMusl, android.X86_64, linuxMuslX8664ToolchainFactory)
 }
 
-func LinuxGccRoot() string {
-	shortVersion := linuxGlibcVersion
-	if p := strings.Split(linuxGccVersion, "."); len(p) > 2 {
-		shortVersion = strings.Join(p[:2], ".")
-	}
-	return fmt.Sprintf("prebuilts/gcc/linux-x86/host/x86_64-linux-glibc%s-%s", linuxGlibcVersion, shortVersion)
+// Return a non-existent path.  In the past, we used `/dev/null`, but that is
+// outside of the workspace, resulting in errors with Siso.  By choosing a
+// location within the workspace but outside of ${OUT_DIR}, the build cannot
+// add anything inside of the sysroot. b/508262840
+func NullLibcRoot() string {
+	return "prebuilts/gcc/linux-x86/host/NULL"
 }
 
-func LinuxGccVersion() string {
-	return linuxGccVersion
-}
-
-func LinuxGccTriple() string {
-	return linuxGccTriple
+func LinuxGlibcRoot() string {
+	return "prebuilts/gcc/linux-x86/host/x86_64-linux-glibc2.17-4.8"
 }

@@ -15,7 +15,8 @@
 package android
 
 func init() {
-	InitRegistrationContext.RegisterParallelSingletonType("owners_zip_singleton", ownersZipSingletonFactory)
+	InitRegistrationContext.RegisterParallelSingletonType("owners_zip_singleton", ownersZipSingletonFactory).
+		AddToolDeps("soong_zip")
 }
 
 func ownersZipSingletonFactory() Singleton {
@@ -27,13 +28,15 @@ type ownersZipSingleton struct{}
 func (s *ownersZipSingleton) GenerateBuildActions(ctx SingletonContext) {
 	fileListFile := PathForArbitraryOutput(ctx, ".module_paths", "OWNERS.list")
 	out := PathForOutput(ctx, "owners.zip")
-	dep := PathForOutput(ctx, "owners.zip.d")
 
-	builder := NewRuleBuilder(pctx, ctx).SandboxDisabled()
+	// Read owners files list so that all the source inputs can be mounted in the sandbox
+	implicits := PathsForSourceListFile(ctx, fileListFile)
+
+	builder := NewRuleBuilder(pctx, ctx)
 	builder.Command().BuiltTool("soong_zip").
 		FlagWithOutput("-o ", out).
-		FlagWithInput("-l ", fileListFile)
-	builder.Command().Textf("echo '%s : ' $(cat %s) > ", out, fileListFile).DepFile(dep)
+		FlagWithInput("-l ", fileListFile).
+		Implicits(implicits)
 	builder.Build("owners_zip", "Building owners.zip")
 
 	ctx.Phony("owners", out)

@@ -48,6 +48,8 @@ var prepareForJavaTest = android.GroupFixturePreparers(
 	genrule.PrepareForTestWithGenRuleBuildComponents,
 	// Get the CC build components but not default modules.
 	cc.PrepareForTestWithCcBuildComponents,
+	// Deps of cc modules.
+	android.PrepareForTestWithHostTools("sbox", "dep_fixer", "aidl-cpp", "aidl", "ndk_api_coverage_parser"),
 	// Include all the default java modules.
 	PrepareForTestWithDexpreopt,
 	// Include aconfig modules.
@@ -66,7 +68,9 @@ func TestMain(m *testing.M) {
 func testJavaError(t *testing.T, pattern string, bp string) (*android.TestContext, android.Config) {
 	t.Helper()
 	result := android.GroupFixturePreparers(
-		prepareForJavaTest, dexpreopt.PrepareForTestByEnablingDexpreopt).
+		prepareForJavaTest,
+		dexpreopt.PrepareForTestByEnablingDexpreopt,
+		android.PrepareForTestWithHostTools("dokka")).
 		ExtendWithErrorHandler(android.FixtureExpectsAtLeastOneErrorMatchingPattern(pattern)).
 		RunTestWithBp(t, bp)
 	return result.TestContext, result.Config
@@ -411,8 +415,8 @@ func TestExportedPlugins(t *testing.T) {
 				java_library{name: "bar", srcs: ["a.java"], static_libs: ["exports"]}
 			`,
 			results: []Result{
-				{library: "foo", processors: "-processor com.android.TestPlugin", disableTurbine: true},
-				{library: "bar", processors: "-processor com.android.TestPlugin", disableTurbine: true},
+				{library: "foo", processors: "-processor com.android.TestPlugin"},
+				{library: "bar", processors: "-processor com.android.TestPlugin"},
 			},
 		},
 	}
@@ -433,9 +437,18 @@ func TestExportedPlugins(t *testing.T) {
 			`+test.extra)
 
 			for _, want := range test.results {
-				javac := ctx.ModuleForTests(t, want.library, "android_common").Rule("javac")
-				if javac.Args["processor"] != want.processors {
-					t.Errorf("For library %v, expected %v, found %v", want.library, want.processors, javac.Args["processor"])
+				if want.processors != "-proc:none" {
+					turbineApt := ctx.ModuleForTests(t, want.library, "android_common").Description("turbine apt")
+					expected := strings.ReplaceAll(want.processors, "-processor ", "--processors ")
+					expected = strings.ReplaceAll(expected, ",", " ")
+					if !strings.Contains(turbineApt.Args["turbineFlags"], expected) {
+						t.Errorf("For library %v, expected turbineFlags to contain %v, found %v", want.library, expected, turbineApt.Args["turbineFlags"])
+					}
+				} else {
+					javac := ctx.ModuleForTests(t, want.library, "android_common").Rule("javac")
+					if javac.Args["processor"] != want.processors {
+						t.Errorf("For library %v, expected %v, found %v", want.library, want.processors, javac.Args["processor"])
+					}
 				}
 				turbine := ctx.ModuleForTests(t, want.library, "android_common").MaybeRule("turbine")
 				disableTurbine := turbine.BuildParams.Rule == nil
@@ -956,9 +969,9 @@ func TestResources(t *testing.T) {
 				}
 			`+test.extra,
 				map[string][]byte{
-					"java-res/a/a": nil,
-					"java-res/b/b": nil,
-					"java-res2/a":  nil,
+					"java-res/a/a":                 nil,
+					"java-res/b/b":                 nil,
+					"java-res2/values/strings.xml": nil,
 				},
 			)
 
@@ -1257,6 +1270,8 @@ func TestJavaImport(t *testing.T) {
 		[]string{importWithNoDepsJar.Output.String()}, importWithNoDepsJavaInfo.ImplementationAndResourcesJars)
 	android.AssertPathsRelativeToTopEquals(t, "import with no deps header jar",
 		[]string{importWithNoDepsJar.Output.String()}, importWithNoDepsJavaInfo.HeaderJars)
+	android.AssertPathsRelativeToTopEquals(t, "import with no deps local header jar",
+		[]string{importWithNoDepsLocalJar.Output.String()}, importWithNoDepsJavaInfo.LocalHeaderJars)
 	android.AssertPathsRelativeToTopEquals(t, "import with no deps combined inputs",
 		[]string{importWithNoDepsLocalJar.Output.String()}, importWithNoDepsJar.Inputs)
 	android.AssertPathsRelativeToTopEquals(t, "import with no deps local combined inputs",
@@ -1809,6 +1824,51 @@ func TestErrorproneEnabledOnlyByEnvironmentVariable(t *testing.T) {
 	}
 }
 
+func TestErrorproneFlags(t *testing.T) {
+	t.Parallel()
+	ctx, _ := testJava(t, `
+		java_library {
+			name: "foo",
+			srcs: ["a.java"],
+			javacflags: ["module_javacflags"],
+			errorprone: {
+				enabled: true,
+				javacflags: [
+					"-XepExcludedPaths:.*/srcjars/.*",
+					"-Xep:module_checks",
+					"module_errorprone_javacflags",
+				],
+			},
+		}
+	`)
+
+	javac := ctx.ModuleForTests(t, "foo", "android_common").Description("javac")
+
+	expectedFlagsInOrder := []string{
+		"${config.ErrorProneHeapFlags}",
+		"$javacFlags",
+		"${config.ErrorProneFlags}",
+		"'-Xplugin:ErrorProne",
+		"${config.ErrorProneChecks}",
+		"-XepExcludedPaths:.*/srcjars/.*",
+		"-Xep:module_checks'", // The trailing single quote marks this as the last errorprone plugin flag
+		"module_errorprone_javacflags",
+	}
+
+	actualFlags := strings.Fields(javac.Args["javacFlags"])
+	lastPos := -1
+	for i, expectedFlag := range expectedFlagsInOrder {
+		pos := slices.Index(actualFlags, expectedFlag)
+		if pos < 0 {
+			t.Fatalf("missing flag %q in %q", expectedFlag, actualFlags)
+		}
+		if pos < lastPos {
+			t.Fatalf("flag %q is out of order, found it after %q", expectedFlagsInOrder[i-1], expectedFlag)
+		}
+		lastPos = pos
+	}
+}
+
 func TestDataDeviceBinsBuildsDeviceBinary(t *testing.T) {
 	t.Parallel()
 	testCases := []struct {
@@ -2276,6 +2336,135 @@ func TestJavaApiLibraryJarGeneration(t *testing.T) {
 	}
 }
 
+func TestJavaApiLibrarySystemModules(t *testing.T) {
+	t.Parallel()
+	provider_bp := `
+	java_api_contribution {
+		name: "foo",
+		api_file: "current.txt",
+		api_surface: "public",
+	}
+	`
+	ctx := android.GroupFixturePreparers(
+		prepareForJavaTest,
+		android.FixtureMergeMockFs(
+			map[string][]byte{
+				"a/Android.bp": []byte(provider_bp),
+				"a.java":       nil,
+			},
+		),
+		android.FixtureMergeEnv(
+			map[string]string{
+				"DISABLE_STUB_VALIDATION": "true",
+			},
+		),
+		android.FixtureModifyProductVariables(func(variables android.FixtureProductVariables) {
+			variables.BuildFlags = map[string]string{
+				"RELEASE_SDK_JAVA_VERSION": "9",
+			}
+		}),
+	).RunTestWithBp(t, `
+		java_library {
+			name: "bar",
+			srcs: ["a.java"],
+		}
+		java_system_modules {
+			name: "baz",
+			libs: ["bar"],
+		}
+		java_api_library {
+			name: "foo_api_lib",
+			api_surface: "public",
+			api_contributions: ["foo"],
+			stubs_type: "everything",
+			sdk_version: "none",
+			system_modules: "baz",
+		}
+	`)
+
+	// foo_api_lib stubs compile rule should use baz system modules.
+	javacRule := ctx.ModuleForTests(t, "foo_api_lib", "android_common").Rule("javac")
+	bootClasspath := javacRule.Args["bootClasspath"]
+	if !strings.HasPrefix(bootClasspath, "--system=") {
+		t.Errorf("bootclasspath of foo_api_lib stubs must start with --system=, but was %#v.", bootClasspath)
+	}
+	if !strings.Contains(bootClasspath, "baz") {
+		t.Errorf("bootclasspath of foo_api_lib stubs must contain system modules baz, but was %#v.", bootClasspath)
+	}
+}
+
+func TestJavaApiLibrarySystemModulesNone(t *testing.T) {
+	t.Parallel()
+	provider_bp := `
+	java_api_contribution {
+		name: "foo",
+		api_file: "current.txt",
+		api_surface: "public",
+	}
+	`
+	ctx := android.GroupFixturePreparers(
+		prepareForJavaTest,
+		android.FixtureMergeMockFs(
+			map[string][]byte{
+				"a/Android.bp": []byte(provider_bp),
+				"tools/metalava/stub-annotations/src/main/java/UnsupportedAppUsage.java": nil,
+			},
+		),
+		android.FixtureMergeEnv(
+			map[string]string{
+				"DISABLE_STUB_VALIDATION": "true",
+			},
+		),
+		android.FixtureModifyProductVariables(func(variables android.FixtureProductVariables) {
+			variables.BuildFlags = map[string]string{
+				"RELEASE_SDK_JAVA_VERSION": "9",
+			}
+		}),
+	).RunTestWithBp(t, `
+		java_api_library {
+			name: "foo_api_lib",
+			api_surface: "public",
+			api_contributions: ["foo"],
+			stubs_type: "everything",
+			sdk_version: "none",
+			system_modules: "none",
+		}
+	`)
+
+	// foo_api_lib stubs compile rule should use system=none.
+	javacRule := ctx.ModuleForTests(t, "foo_api_lib", "android_common").Rule("javac")
+	bootClasspath := javacRule.Args["bootClasspath"]
+	if bootClasspath != "--system=none" {
+		t.Errorf("bootclasspath of foo_api_lib stubs must be --system=none, but was %#v.", bootClasspath)
+	}
+
+	javacFlags := javacRule.Args["javacFlags"]
+	expectedPatchModule := "--patch-module=java.base=out/soong/.intermediates/foo_api_lib/android_common/metalava/stubsDir:tools/metalava/stub-annotations/src/main/java"
+	if !strings.Contains(javacFlags, expectedPatchModule) {
+		t.Errorf("expected %q in javacFlags, but got %q", expectedPatchModule, javacFlags)
+	}
+
+	// foo_api_lib stubs compile rule should have stub-annotations-sources (.java files) in the inputs
+	inputs := javacRule.Inputs.Strings()
+	var hasStubAnnotationsSource bool
+	for _, input := range inputs {
+		if strings.Contains(input, "UnsupportedAppUsage.java") {
+			hasStubAnnotationsSource = true
+			break
+		}
+	}
+	if !hasStubAnnotationsSource {
+		t.Errorf("expected stub-annotations sources in javac inputs, but got: %v", inputs)
+	}
+
+	// foo_api_lib should have a jarjar rule applied to its stubs jar
+	jarjarRule := ctx.ModuleForTests(t, "foo_api_lib", "android_common").Rule("jarjar")
+	jarjarRulesFile := jarjarRule.Implicit.String()
+	if !strings.Contains(jarjarRulesFile, "stub-annotations-jarjar-rules.txt") {
+		t.Errorf("expected jarjar rule to use stub-annotations-jarjar-rules.txt, but got: %s", jarjarRulesFile)
+	}
+}
+
 func TestJavaApiLibraryLibsLink(t *testing.T) {
 	t.Parallel()
 	provider_bp_a := `
@@ -2479,7 +2668,7 @@ func TestTransitiveSrcFiles(t *testing.T) {
 
 func TestTradefedOptions(t *testing.T) {
 	t.Parallel()
-	result := PrepareForTestWithJavaBuildComponents.RunTestWithBp(t, `
+	result := PrepareForTestWithJavaDefaultModules.RunTestWithBp(t, `
 java_test_host {
 	name: "foo",
 	test_options: {
@@ -2504,7 +2693,7 @@ java_test_host {
 
 func TestTestRunnerOptions(t *testing.T) {
 	t.Parallel()
-	result := PrepareForTestWithJavaBuildComponents.RunTestWithBp(t, `
+	result := prepareForTestWithJavaDefaultModulesBase.RunTestWithBp(t, `
 java_test_host {
 	name: "foo",
 	test_options: {
@@ -2684,7 +2873,7 @@ func TestApiLibraryDroidstubsDependency(t *testing.T) {
 		}
 	`)
 
-	currentApiTimestampPath := "api-stubs-docs-non-updatable/android_common/everything/check_current_api.timestamp"
+	checkApiCmdPath := "soong/check_api/default_java_api-stubs-docs-non-updatable_android_common.cmd"
 	foo := result.ModuleForTests(t, "foo", "android_common").Module().(*ApiLibrary)
 	fooValidationPathsString := strings.Join(foo.validationPaths.Strings(), " ")
 	bar := result.ModuleForTests(t, "bar", "android_common").Module().(*ApiLibrary)
@@ -2692,12 +2881,12 @@ func TestApiLibraryDroidstubsDependency(t *testing.T) {
 	android.AssertStringDoesContain(t,
 		"Module expected to have validation",
 		fooValidationPathsString,
-		currentApiTimestampPath,
+		checkApiCmdPath,
 	)
 	android.AssertStringDoesNotContain(t,
 		"Module expected to not have validation",
 		barValidationPathsString,
-		currentApiTimestampPath,
+		checkApiCmdPath,
 	)
 }
 
@@ -2982,9 +3171,9 @@ func TestDroidstubsAconfigPropagation(t *testing.T) {
 	android.AssertIntEquals(t, "Expected to provide one aconfig proto file", 1, len(aconfigProtos))
 	android.AssertStringDoesContain(
 		t,
-		"Expected to provide bar/aconfig-cache.pb",
+		"Expected to provide bar/bar.aconfig.pb",
 		strings.Join(aconfigProtos.Strings(), " "),
-		"bar/aconfig-cache.pb",
+		"bar/bar.aconfig.pb",
 	)
 }
 
@@ -3326,4 +3515,201 @@ func TestBootJarNotInUsesLibs(t *testing.T) {
 		localExportSdkLibraries,
 		"myothersdklibrary",
 	)
+}
+
+func TestJavaLibraryExports(t *testing.T) {
+	t.Parallel()
+	result := android.GroupFixturePreparers(
+		PrepareForTestWithJavaDefaultModules,
+	).RunTestWithBp(t, `
+		java_library {
+			name: "foo",
+			srcs: ["a.java"],
+			static_libs: ["bar"],
+			exported_static_libs: ["bar"],
+		}
+		java_library {
+			name: "bar",
+			srcs: ["b.java"],
+			sdk_version: "current",
+		}
+	`)
+
+	foo := result.ModuleForTests(t, "foo", "android_common").Module()
+
+	info, ok := android.OtherModuleProvider(result.TestContext, foo, JavaInfoProvider)
+	if !ok {
+		t.Fatalf("expected JavaInfoProvider on foo")
+	}
+
+	exportedJars := info.ExportedLocalHeaderJars.ToList()
+	if len(exportedJars) != 1 || !strings.Contains(exportedJars[0].String(), "bar") {
+		t.Errorf("expected 1 exported jar containing \"bar\", but got %v", exportedJars)
+	}
+}
+
+func TestRoomSchemaProcessing(t *testing.T) {
+	bp := `
+		android_library {
+			name: "foo",
+			srcs: ["a.java"],
+			room_schema_dir: "schemas",
+		}
+	`
+	fixture := android.GroupFixturePreparers(
+		prepareForJavaTest,
+		android.FixtureMergeMockFs(android.MockFS{
+			"schemas/1.json": nil,
+		}),
+	)
+
+	result := fixture.RunTestWithBp(t, bp)
+
+	foo := result.ModuleForTests(t, "foo", "android_common")
+	javac := foo.Rule("javac")
+
+	android.AssertStringDoesContain(t, "javac flags should contain room.schemaLocation",
+		javac.Args["javacFlags"], "-Aroom.schemaLocation=out/soong/.intermediates/foo/android_common/room_schemas")
+
+	copyRule := foo.Output("1.json")
+	android.AssertStringEquals(t, "copy source should be schemas/1.json",
+		"schemas/1.json", copyRule.Input.String())
+}
+
+func TestRoomSchemaMutualExclusion(t *testing.T) {
+	bp := `
+		android_library {
+			name: "foo",
+			srcs: ["a.java"],
+			room_schema_dir: "schemas",
+			export_room_schema: true,
+		}
+	`
+	fixture := android.GroupFixturePreparers(
+		prepareForJavaTest,
+	)
+
+	fixture.ExtendWithErrorHandler(android.FixtureExpectsAtLeastOneErrorMatchingPattern("cannot be specified simultaneously with room_schema_dir")).
+		RunTestWithBp(t, bp)
+}
+
+func TestExportRoomSchema(t *testing.T) {
+	bp := `
+		android_library {
+			name: "foo",
+			srcs: ["a.java"],
+			export_room_schema: true,
+		}
+	`
+	fixture := android.GroupFixturePreparers(
+		prepareForJavaTest,
+	)
+
+	result := fixture.RunTestWithBp(t, bp)
+
+	foo := result.ModuleForTests(t, "foo", "android_common")
+	javac := foo.Rule("javac")
+
+	android.AssertStringDoesContain(t, "javac flags should contain room.schemaLocation",
+		javac.Args["javacFlags"], "-Aroom.schemaLocation=out/soong/.intermediates/foo/android_common/room_schemas")
+}
+
+func TestRoomSchemaJavacflagsValidation(t *testing.T) {
+	bp := `
+		android_library {
+			name: "foo",
+			srcs: ["a.java"],
+			javacflags: ["-Aroom.schemaLocation=old/path"],
+		}
+		android_library {
+			name: "bar",
+			srcs: ["a.java"],
+			javacflags: ["-processor-options room.schemaLocation=old/path"],
+		}
+	`
+	fixture := android.GroupFixturePreparers(
+		prepareForJavaTest,
+	)
+
+	fixture.ExtendWithErrorHandler(android.FixtureExpectsAtLeastOneErrorMatchingPattern("javacflags: cannot specify room.schemaLocation in Blueprint file; use room_schema_dir or export_room_schema instead")).
+		RunTestWithBp(t, bp)
+}
+
+func TestRoomSchemaAnnotationProcessorFlagsValidation(t *testing.T) {
+	bp := `
+		android_library {
+			name: "baz",
+			srcs: ["a.java"],
+			annotation_processor_flags: ["room.schemaLocation=old/path"],
+		}
+	`
+	fixture := android.GroupFixturePreparers(
+		prepareForJavaTest,
+	)
+
+	fixture.ExtendWithErrorHandler(android.FixtureExpectsAtLeastOneErrorMatchingPattern("annotation_processor_flags: cannot specify room.schemaLocation in Blueprint file; use room_schema_dir or export_room_schema instead")).
+		RunTestWithBp(t, bp)
+}
+
+func TestApiLibraryUnbundledBuild(t *testing.T) {
+	t.Parallel()
+	result := android.GroupFixturePreparers(
+		prepareForJavaTest,
+		PrepareForTestWithJavaSdkLibraryFiles,
+		FixtureWithPrebuiltApis(map[string][]string{
+			"29":      {},
+			"30":      {"foo"},
+			"current": {},
+		}),
+		android.FixtureModifyProductVariables(func(variables android.FixtureProductVariables) {
+			variables.Unbundled_build = proptools.BoolPtr(true)
+			variables.Always_use_prebuilt_sdks = proptools.BoolPtr(true)
+		}),
+		android.FixtureModifyEnv(func(env map[string]string) {
+			env["SOONG_SDK_SNAPSHOT_JAVA_VERSION"] = "1.8"
+		}),
+	).RunTestWithBp(t, `
+		java_sdk_library {
+			name: "foo",
+			srcs: ["a.java"],
+			api_packages: ["foo"],
+			sdk_version: "29",
+		}
+	`)
+
+	m := result.ModuleForTests(t, "foo.stubs.from-text", "android_common")
+	javac := m.Rule("javac")
+	android.AssertStringDoesContain(t, "javac command bootclasspath", javac.Args["bootClasspath"],
+		`prebuilts/sdk/29/public/android.jar`)
+}
+
+func TestApiLibraryUnbundledBuildJava9(t *testing.T) {
+	t.Parallel()
+	result := android.GroupFixturePreparers(
+		prepareForJavaTest,
+		PrepareForTestWithJavaSdkLibraryFiles,
+		FixtureWithPrebuiltApis(map[string][]string{
+			"30":      {"foo"},
+			"current": {},
+		}),
+		android.FixtureModifyProductVariables(func(variables android.FixtureProductVariables) {
+			variables.Unbundled_build = proptools.BoolPtr(true)
+			variables.Always_use_prebuilt_sdks = proptools.BoolPtr(true)
+			variables.BuildFlags = map[string]string{
+				"RELEASE_SDK_JAVA_VERSION": "17",
+			}
+		}),
+	).RunTestWithBp(t, `
+		java_sdk_library {
+			name: "foo",
+			srcs: ["a.java"],
+			api_packages: ["foo"],
+			sdk_version: "30",
+		}
+	`)
+
+	m := result.ModuleForTests(t, "foo.stubs.from-text", "android_common")
+	javac := m.Rule("javac")
+	android.AssertStringDoesContain(t, "javac command system modules", javac.Args["bootClasspath"],
+		`--system=out/soong/.intermediates/prebuilts/sdk/sdk_public_30_system_modules/android_common/jarsToSystemModulesOut/system`)
 }

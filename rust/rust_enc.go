@@ -21,6 +21,7 @@ func init() {
 	SourceProviderInfoGobRegId = gobtools.RegisterType(func() gobtools.CustomDec { return new(SourceProviderInfo) })
 	ProcMacroInfoGobRegId = gobtools.RegisterType(func() gobtools.CustomDec { return new(ProcMacroInfo) })
 	RustInfoGobRegId = gobtools.RegisterType(func() gobtools.CustomDec { return new(RustInfo) })
+	rustProtoInfoGobRegId = gobtools.RegisterType(func() gobtools.CustomDec { return new(rustProtoInfo) })
 	RustFlagExporterInfoGobRegId = gobtools.RegisterType(func() gobtools.CustomDec { return new(RustFlagExporterInfo) })
 	RustDepInSameApexCheckerGobRegId = gobtools.RegisterType(func() gobtools.CustomDec { return new(RustDepInSameApexChecker) })
 	RustImplementationDepInfoGobRegId = gobtools.RegisterType(func() gobtools.CustomDec { return new(RustImplementationDepInfo) })
@@ -142,12 +143,27 @@ func (r CompilerInfo) Encode(ctx gobtools.EncContext, buf *bytes.Buffer) error {
 	if err = r.CheckTarget.Encode(ctx, buf); err != nil {
 		return err
 	}
+
+	if r.Srcs == nil {
+		if err = gobtools.EncodeInt(buf, -1); err != nil {
+			return err
+		}
+	} else {
+		if err = gobtools.EncodeInt(buf, len(r.Srcs)); err != nil {
+			return err
+		}
+		for val3 := 0; val3 < len(r.Srcs); val3++ {
+			if err = gobtools.EncodeInterface(ctx, buf, r.Srcs[val3]); err != nil {
+				return err
+			}
+		}
+	}
 	return err
 }
 
 func (r CompilerInfo) CustomHash(hasher *proptools.Hasher) error {
 	hasher.WriteString(":rust.CompilerInfo")
-	hasher.WriteInt(11)
+	hasher.WriteInt(12)
 	hasher.WriteString(":rust.StdLinkage")
 	hasher.WriteString(":.int")
 	hasher.WriteUint64(uint64(int(r.StdLinkageForDevice)))
@@ -237,6 +253,34 @@ func (r CompilerInfo) CustomHash(hasher *proptools.Hasher) error {
 	if err := r.CheckTarget.CustomHash(hasher); err != nil {
 		return err
 	}
+	hasher.WriteString(":rust.android.Paths")
+	hasher.WriteString(":.[]Path")
+	hasher.WriteInt(len(r.Srcs))
+	for val10 := 0; val10 < len(r.Srcs); val10++ {
+		hasher.WriteString("android/soong/android:android.Path")
+		val11 := r.Srcs[val10] == nil
+		if val11 {
+			hasher.WriteByte(0)
+		} else {
+			if v := reflect.ValueOf(r.Srcs[val10]); v.Kind() == reflect.Ptr {
+				if v.IsNil() {
+					panic(fmt.Errorf("nil pointer is not supported in interface"))
+				} else {
+					val12 := r.Srcs[val10] == nil
+					if val12 {
+						hasher.WriteByte(0)
+					} else {
+						val13 := func(hasher *proptools.Hasher) error { return r.Srcs[val10].(proptools.CustomHash).CustomHash(hasher) }
+						if err := proptools.HashReference(hasher, uintptr(v.Pointer()), val13); err != nil {
+							return err
+						}
+					}
+				}
+			} else {
+				r.Srcs[val10].(proptools.CustomHash).CustomHash(hasher)
+			}
+		}
+	}
 	return nil
 }
 
@@ -321,6 +365,24 @@ func (r *CompilerInfo) Decode(ctx gobtools.EncContext, buf *bytes.Reader) error 
 
 	if err = r.CheckTarget.Decode(ctx, buf); err != nil {
 		return err
+	}
+
+	var val25 int
+	err = gobtools.DecodeInt(buf, &val25)
+	if err != nil {
+		return err
+	}
+	if val25 != -1 {
+		r.Srcs = make([]android.Path, val25)
+		for val26 := 0; val26 < int(val25); val26++ {
+			if val28, err := gobtools.DecodeInterface(ctx, buf); err != nil {
+				return err
+			} else if val28 == nil {
+				r.Srcs[val26] = nil
+			} else {
+				r.Srcs[val26] = val28.(android.Path)
+			}
+		}
 	}
 
 	return err
@@ -611,12 +673,16 @@ func (r RustInfo) Encode(ctx gobtools.EncContext, buf *bytes.Buffer) error {
 	if err = gobtools.EncodeBool(buf, r.CollectDoc); err != nil {
 		return err
 	}
+
+	if err = r.DocPartsDir.Encode(ctx, buf); err != nil {
+		return err
+	}
 	return err
 }
 
 func (r RustInfo) CustomHash(hasher *proptools.Hasher) error {
 	hasher.WriteString(":rust.RustInfo")
-	hasher.WriteInt(10)
+	hasher.WriteInt(11)
 	hasher.WriteString(":.string")
 	hasher.WriteString(r.AndroidMkSuffix)
 	hasher.WriteString(":.string")
@@ -728,6 +794,9 @@ func (r RustInfo) CustomHash(hasher *proptools.Hasher) error {
 	} else {
 		hasher.WriteByte(0)
 	}
+	if err := r.DocPartsDir.CustomHash(hasher); err != nil {
+		return err
+	}
 	return nil
 }
 
@@ -823,6 +892,10 @@ func (r *RustInfo) Decode(ctx gobtools.EncContext, buf *bytes.Reader) error {
 		return err
 	}
 
+	if err = r.DocPartsDir.Decode(ctx, buf); err != nil {
+		return err
+	}
+
 	return err
 }
 
@@ -830,6 +903,128 @@ var RustInfoGobRegId int16
 
 func (r RustInfo) GetTypeId() int16 {
 	return RustInfoGobRegId
+}
+
+func (r rustProtoInfo) Encode(ctx gobtools.EncContext, buf *bytes.Buffer) error {
+	var err error
+
+	if r.protoFiles == nil {
+		if err = gobtools.EncodeInt(buf, -1); err != nil {
+			return err
+		}
+	} else {
+		if err = gobtools.EncodeInt(buf, len(r.protoFiles)); err != nil {
+			return err
+		}
+		for val1 := 0; val1 < len(r.protoFiles); val1++ {
+			if err = gobtools.EncodeInterface(ctx, buf, r.protoFiles[val1]); err != nil {
+				return err
+			}
+		}
+	}
+
+	if r.includeDirs == nil {
+		if err = gobtools.EncodeInt(buf, -1); err != nil {
+			return err
+		}
+	} else {
+		if err = gobtools.EncodeInt(buf, len(r.includeDirs)); err != nil {
+			return err
+		}
+		for val2 := 0; val2 < len(r.includeDirs); val2++ {
+			if err = gobtools.EncodeString(buf, r.includeDirs[val2]); err != nil {
+				return err
+			}
+		}
+	}
+	return err
+}
+
+func (r rustProtoInfo) CustomHash(hasher *proptools.Hasher) error {
+	hasher.WriteString(":rust.rustProtoInfo")
+	hasher.WriteInt(2)
+	hasher.WriteString(":rust.android.Paths")
+	hasher.WriteString(":.[]Path")
+	hasher.WriteInt(len(r.protoFiles))
+	for val1 := 0; val1 < len(r.protoFiles); val1++ {
+		hasher.WriteString("android/soong/android:android.Path")
+		val2 := r.protoFiles[val1] == nil
+		if val2 {
+			hasher.WriteByte(0)
+		} else {
+			if v := reflect.ValueOf(r.protoFiles[val1]); v.Kind() == reflect.Ptr {
+				if v.IsNil() {
+					panic(fmt.Errorf("nil pointer is not supported in interface"))
+				} else {
+					val3 := r.protoFiles[val1] == nil
+					if val3 {
+						hasher.WriteByte(0)
+					} else {
+						val4 := func(hasher *proptools.Hasher) error {
+							return r.protoFiles[val1].(proptools.CustomHash).CustomHash(hasher)
+						}
+						if err := proptools.HashReference(hasher, uintptr(v.Pointer()), val4); err != nil {
+							return err
+						}
+					}
+				}
+			} else {
+				r.protoFiles[val1].(proptools.CustomHash).CustomHash(hasher)
+			}
+		}
+	}
+	hasher.WriteString(":.[]string")
+	hasher.WriteInt(len(r.includeDirs))
+	for val5 := 0; val5 < len(r.includeDirs); val5++ {
+		hasher.WriteString(":.string")
+		hasher.WriteString(r.includeDirs[val5])
+	}
+	return nil
+}
+
+func (r *rustProtoInfo) Decode(ctx gobtools.EncContext, buf *bytes.Reader) error {
+	var err error
+
+	var val3 int
+	err = gobtools.DecodeInt(buf, &val3)
+	if err != nil {
+		return err
+	}
+	if val3 != -1 {
+		r.protoFiles = make([]android.Path, val3)
+		for val4 := 0; val4 < int(val3); val4++ {
+			if val6, err := gobtools.DecodeInterface(ctx, buf); err != nil {
+				return err
+			} else if val6 == nil {
+				r.protoFiles[val4] = nil
+			} else {
+				r.protoFiles[val4] = val6.(android.Path)
+			}
+		}
+	}
+
+	var val8 int
+	err = gobtools.DecodeInt(buf, &val8)
+	if err != nil {
+		return err
+	}
+	if val8 != -1 {
+		r.includeDirs = make([]string, val8)
+		for val9 := 0; val9 < int(val8); val9++ {
+			err = gobtools.DecodeString(buf, &r.includeDirs[val9])
+			if err != nil {
+				return err
+			}
+		}
+	}
+
+	return err
+}
+
+var rustProtoInfoGobRegId int16
+
+func (r rustProtoInfo) GetTypeId() int16 {
+	return rustProtoInfoGobRegId
 }
 
 func (r RustFlagExporterInfo) Encode(ctx gobtools.EncContext, buf *bytes.Buffer) error {

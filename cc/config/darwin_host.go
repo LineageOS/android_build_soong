@@ -81,7 +81,7 @@ func init() {
 		pctx.VariableFunc("macSdkRoot", func(ctx android.PackageVarContext) string {
 			return getMacTools(ctx).sdkRoot
 		})
-		pctx.StaticVariable("macMinVersion", "10.14")
+		pctx.StaticVariable("macMinVersion", "11.0")
 		pctx.VariableFunc("MacArPath", func(ctx android.PackageVarContext) string {
 			return getMacTools(ctx).arPath
 		})
@@ -188,8 +188,8 @@ func (t *toolchainDarwinX86) Name() string {
 	return "x86_64"
 }
 
-func (t *toolchainDarwin) IncludeFlags() string {
-	return ""
+func (t *toolchainDarwin) IncludeFlags(ctx ToolchainFlagsContext) FlagsWithDeps {
+	return FlagsWithDeps{}
 }
 
 func (t *toolchainDarwinArm) ClangTriple() string {
@@ -200,17 +200,19 @@ func (t *toolchainDarwinX86) ClangTriple() string {
 	return "x86_64-apple-darwin"
 }
 
-func (t *toolchainDarwin) Cflags() string {
-	return "${config.DarwinCflags}"
+func (t *toolchainDarwin) Cflags(ctx ToolchainFlagsContext) FlagsWithDeps {
+	return FlagsWithDeps{
+		Flags: []string{"${config.DarwinCflags}"},
+	}
 }
 
-func (t *toolchainDarwin) Cppflags() string {
-	return ""
+func (t *toolchainDarwin) Cppflags(ctx ToolchainFlagsContext) FlagsWithDeps {
+	return FlagsWithDeps{}
 }
 
 func (t *toolchainDarwin) Ldflags(ctx ToolchainFlagsContext) FlagsWithDeps {
 	return FlagsWithDeps{
-		Flags: "${config.DarwinLdflags}",
+		Flags: []string{"${config.DarwinLdflags}"},
 	}
 }
 
@@ -230,13 +232,15 @@ func (t *toolchainDarwin) AvailableLibraries() []string {
 	return darwinAvailableLibraries
 }
 
-func (t *toolchainDarwin) ToolchainCflags() string {
-	return "-B${config.MacToolPath}"
+func (t *toolchainDarwin) ToolchainCflags() FlagsWithDeps {
+	return FlagsWithDeps{
+		Flags: []string{"-B${config.MacToolPath}"},
+	}
 }
 
 func (t *toolchainDarwin) ToolchainLdflags() FlagsWithDeps {
 	return FlagsWithDeps{
-		Flags: "-B${config.MacToolPath}",
+		Flags: []string{"-B${config.MacToolPath}"},
 	}
 }
 

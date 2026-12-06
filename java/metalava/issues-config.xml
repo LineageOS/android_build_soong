@@ -1,0 +1,47 @@
+<!--
+  ~ Copyright (C) 2026 The Android Open Source Project
+  ~
+  ~ Licensed under the Apache License, Version 2.0 (the "License");
+  ~ you may not use this file except in compliance with the License.
+  ~ You may obtain a copy of the License at
+  ~
+  ~      http://www.apache.org/licenses/LICENSE-2.0
+  ~
+  ~ Unless required by applicable law or agreed to in writing, software
+  ~ distributed under the License is distributed on an "AS IS" BASIS,
+  ~ WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+  ~ See the License for the specific language governing permissions and
+  ~ limitations under the License.
+  -->
+
+<config xmlns="http://www.google.com/tools/metalava/config"
+    xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"
+    xsi:schemaLocation="http://www.google.com/tools/metalava/config ../../../../tools/metalava/metalava/src/main/resources/schemas/config.xsd">
+  <issues>
+    <!-- Add <issue...> elements here to apply across all Metalava invocations in Android. -->
+
+    <!-- Prevent anyone from using @hide with @SystemApi or @TestApi -->
+    <issue name="HiddenShowAnnotation" severity="error"/>
+
+    <!-- Prevent anyone from mixing @TestApi and @SystemApi(PRIVILEGED_APPS) on the same item -->
+    <issue name="OverlappingApiSurfaces" severity="error"/>
+
+    <!-- Prevent anyone from added new uses of @hide -->
+    <issue name="DeprecatedSurfaceDocTag" severity="error"/>
+
+    <!-- Treat unflagged APIs as errors -->
+    <issue name="UnflaggedApi" severity="error"/>
+
+    <!--
+     ! Treat EmptyBuilder as warning-error-when-new as the default severity of
+     ! warning is treated as an error by Android.
+     !-->
+    <issue name="EmptyBuilder" severity="error-when-new"/>
+
+    <!-- Prohibit hiding override of API method. -->
+    <issue name="HidingApiMethodOverride" severity="error"/>
+
+    <!-- Treat malformed doc references as errors -->
+    <issue name="MalformedDocReference" severity="error"/>
+  </issues>
+</config>

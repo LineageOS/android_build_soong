@@ -63,13 +63,16 @@ func (t *toolchainLinuxBionicX8664) RustTriple() string {
 func (t *toolchainLinuxBionicX8664) ToolchainLinkFlags(ctx ToolchainFlagsContext) cc_config.FlagsWithDeps {
 	// Prepend the lld flags from cc_config so we stay in sync with cc
 	return cc_config.FlagsWithDeps{
-		Flags: "${cc_config.LinuxBionicLdflags} ${config.LinuxBionicToolchainLinkFlags}",
+		Flags: []string{
+			"${cc_config.LinuxBionicLdflags}",
+			"${config.LinuxBionicToolchainLinkFlags}",
+		},
 	}
 }
 
 func (t *toolchainLinuxBionicX8664) ToolchainRustFlags(ctx ToolchainFlagsContext) cc_config.FlagsWithDeps {
 	return cc_config.FlagsWithDeps{
-		Flags: "${config.LinuxBionicToolchainRustFlags}",
+		Flags: []string{"${config.LinuxBionicToolchainRustFlags}"},
 	}
 }
 

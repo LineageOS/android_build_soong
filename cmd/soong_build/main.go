@@ -35,14 +35,12 @@ import (
 	"github.com/google/blueprint/bootstrap"
 	"github.com/google/blueprint/deptools"
 	"github.com/google/blueprint/metrics"
-	"github.com/google/blueprint/pathtools"
 	"github.com/google/blueprint/proptools"
 )
 
 var (
 	topDir           string
 	availableEnvFile string
-	usedEnvFile      string
 
 	delveListen string
 	delvePath   string
@@ -53,7 +51,7 @@ var (
 const configCacheFile = "config.cache"
 
 type ConfigCache struct {
-	EnvDepsHash                  proptools.Hash
+	AvailableEnvHash             proptools.Hash
 	ProductVariableFileTimestamp int64
 	SoongBuildFileTimestamp      int64
 }
@@ -63,7 +61,6 @@ func init() {
 	flag.StringVar(&topDir, "top", "", "Top directory of the Android source tree")
 	flag.StringVar(&cmdlineArgs.SoongOutDir, "soong_out", "", "Soong output directory (usually $TOP/out/soong)")
 	flag.StringVar(&availableEnvFile, "available_env", "", "File containing available environment variables")
-	flag.StringVar(&usedEnvFile, "used_env", "", "File containing used environment variables")
 	flag.StringVar(&cmdlineArgs.OutDir, "out", "", "the ninja builddir directory")
 	flag.StringVar(&cmdlineArgs.ModuleListFile, "l", "", "file that lists filepaths to parse")
 	flag.StringVar(&cmdlineArgs.KatiSuffix, "kati_suffix", "", "the suffix for kati and ninja files, so that different configurations don't clobber each other")
@@ -83,13 +80,14 @@ func init() {
 	flag.StringVar(&cmdlineArgs.SoongVariables, "soong_variables", "soong.variables", "the file contains all build variables")
 	flag.BoolVar(&cmdlineArgs.EmptyNinjaFile, "empty-ninja-file", false, "write out a 0-byte ninja file")
 	flag.BoolVar(&cmdlineArgs.BuildFromSourceStub, "build-from-source-stub", false, "build Java stubs from source files instead of API text files")
-	flag.BoolVar(&cmdlineArgs.EnsureAllowlistIntegrity, "ensure-allowlist-integrity", false, "verify that allowlisted modules are mixed-built")
 	flag.StringVar(&cmdlineArgs.ModuleDebugFile, "soong_module_debug", "", "soong module debug info file to write")
+	flag.BoolVar(&cmdlineArgs.Checkbuild, "checkbuild", false, "checkbuild")
 	// Flags that probably shouldn't be flags of soong_build, but we haven't found
 	// the time to remove them yet
 	flag.BoolVar(&cmdlineArgs.RunGoTests, "t", false, "build and run go tests during bootstrap")
 	flag.BoolVar(&cmdlineArgs.IncrementalBuildActions, "incremental-build-actions", false, "generate build actions incrementally")
 	flag.StringVar(&cmdlineArgs.PartialAnalysisTargets, "partial-analysis-targets", "", "partial analysis targets")
+	flag.StringVar(&cmdlineArgs.PartialAnalysisTargetsFromFile, "partial-analysis-targets-from-file", "", "partial analysis targets from file")
 	flag.BoolVar(&cmdlineArgs.IncrementalProviderTest, "incremental-provider-test", false, "test incremental providers restoring")
 	flag.StringVar(&cmdlineArgs.IncrementalDebugFile, "incremental-debug-file", "", "incremental debug file")
 
@@ -171,12 +169,12 @@ func writeNinjaHint(ctx *android.Context) error {
 	return nil
 }
 
-func writeMetrics(ctx *android.Context, configuration android.Config, eventHandler *metrics.EventHandler, metricsDir string) {
-	if len(metricsDir) < 1 {
-		fmt.Fprintf(os.Stderr, "\nMissing required env var for generating soong metrics: LOG_DIR\n")
-		os.Exit(1)
+// Writes metrics to out/soong_build_metrics.pb. soong_ui will copy this file to $DIST_DIR/logs on a dist build.
+func writeMetrics(ctx *android.Context, configuration android.Config, eventHandler *metrics.EventHandler) {
+	metricsFile := filepath.Join(ctx.Config().OutDir(), "soong_build_metrics.pb")
+	if !filepath.IsAbs(metricsFile) {
+		metricsFile = filepath.Join(topDir, metricsFile)
 	}
-	metricsFile := filepath.Join(metricsDir, "soong_build_metrics.pb")
 	err := android.WriteMetrics(ctx, configuration, eventHandler, metricsFile)
 	maybeQuit(err, "error writing soong_build metrics %s", metricsFile)
 }
@@ -190,27 +188,13 @@ func writeDepFile(outputFile string, eventHandler *metrics.EventHandler, ninjaDe
 }
 
 // Check if there are changes to the environment file, product variable file and
-// soong_build binary, in which case no incremental will be performed. For env
-// variables we check the used env file, which will be removed in soong ui if
-// there is any changes to the env variables used last time, in which case the
-// check below will fail and a full build will be attempted. If any new env
-// variables are added in the new run, soong ui won't be able to detect it, the
-// used env file check below will pass. But unless there is a soong build code
-// change, in which case the soong build binary check will fail, otherwise the
-// new env variables shouldn't have any affect.
+// soong_build binary, in which case no incremental will be performed.
 func incrementalValid(config android.Config, configCacheFile string) (*ConfigCache, bool) {
 	var newConfigCache ConfigCache
-	data, err := os.ReadFile(shared.JoinPath(topDir, usedEnvFile))
-	if err != nil {
-		// Clean build
-		if os.IsNotExist(err) {
-			data = []byte{}
-		} else {
-			maybeQuit(err, "")
-		}
-	}
+	data, err := os.ReadFile(shared.JoinPath(topDir, availableEnvFile))
+	maybeQuit(err, "")
 
-	newConfigCache.EnvDepsHash, err = proptools.CalculateHashReflection(data)
+	newConfigCache.AvailableEnvHash, err = proptools.CalculateHashReflection(data)
 	newConfigCache.ProductVariableFileTimestamp = getFileTimestamp(filepath.Join(topDir, cmdlineArgs.SoongVariables))
 	newConfigCache.SoongBuildFileTimestamp = getFileTimestamp(filepath.Join(topDir, config.HostToolDir(), "soong_build"))
 	//TODO(b/344917959): out/soong/dexpreopt.config might need to be checked as well.
@@ -293,17 +277,8 @@ func runSoongOnlyBuild(ctx *android.Context) (string, []string) {
 // soong_ui dumps the available environment variables to
 // soong.environment.available . Then soong_build itself is run with an empty
 // environment so that the only way environment variables can be accessed is
-// using Config, which tracks access to them.
-
-// At the end of the build, a file called soong.environment.used is written
-// containing the current value of all used environment variables. The next
-// time soong_ui is run, it checks whether any environment variables that was
-// used had changed and if so, it deletes soong.environment.used to cause a
-// rebuild.
-//
-// The dependency of build.ninja on soong.environment.used is declared in
-// build.ninja.d
-func parseAvailableEnv() map[string]string {
+// though this file, and thus ninja can track the dependency on it.
+func parseAvailableEnv() shared.EnvFileData {
 	if availableEnvFile == "" {
 		fmt.Fprintf(os.Stderr, "--available_env not set\n")
 		os.Exit(1)
@@ -329,20 +304,11 @@ func main() {
 
 	availableEnv := parseAvailableEnv()
 
-	if availableEnv["SOONG_ENFORCE_NO_REANALYSIS"] == "true" {
-		fmt.Fprintln(os.Stderr, "Reanalysis will run due to build graph or product configuration change.")
-		os.Exit(1)
-	}
-
 	configuration, err := android.NewConfig(cmdlineArgs, availableEnv)
 	maybeQuit(err, "")
 	if configuration.Getenv("ALLOW_MISSING_DEPENDENCIES") == "true" {
 		configuration.SetAllowMissingDependencies()
 	}
-
-	// Bypass configuration.Getenv, as LOG_DIR does not need to be dependency tracked. By definition, it will
-	// change between every CI build, so tracking it would require re-running Soong for every build.
-	metricsDir := availableEnv["LOG_DIR"]
 
 	ctx := newContext(configuration)
 	android.StartBackgroundMetrics(configuration)
@@ -358,24 +324,29 @@ func main() {
 	}
 	ctx.SetIncrementalAnalysis(incremental)
 	ctx.SetPartialAnalysisTargets(cmdlineArgs.PartialAnalysisTargets)
+	ctx.SetPartialAnalysisTargetsFromFile(cmdlineArgs.PartialAnalysisTargetsFromFile)
+	ctx.SetMandatoryAnalysisTargets(android.FirstUniqueStrings(android.MandatoryTargets()))
 	ctx.SetIncrementalDebugFile(cmdlineArgs.IncrementalDebugFile)
 
 	if configuration.Getenv("SOONG_SPLIT_ALL_VARIANTS") == "true" ||
-		configuration.Getenv("RUN_BUILD_TESTS") == "true" ||
+		cmdlineArgs.Checkbuild ||
 		// Soong does not have sufficient information to determine if an androidmk module
 		// has a dependency on a non primary soong module variant.
 		// Analyze all variants in soong+make builds.
-		cmdlineArgs.KatiEnabled ||
-		// TODO (b/477627661): Enable on demand variants with AllowMissingDependencies
-		configuration.AllowMissingDependencies() {
+		cmdlineArgs.KatiEnabled {
 		ctx.SetSplitAllVariants(true)
 	}
 
-	ctx.Register()
+	cipdOnly := false
+	if configuration.IsEnvTrue("SOONG_CIPD_ONLY_MODE") {
+		ctx.SetIgnoreUnknownModuleTypes(true)
+		cipdOnly = true
+	}
+
+	ctx.Register(cipdOnly)
 	finalOutputFile, ninjaDeps := runSoongOnlyBuild(ctx)
 
 	ninjaDeps = append(ninjaDeps, configuration.ProductVariablesFileName)
-	ninjaDeps = append(ninjaDeps, usedEnvFile)
 	if shared.IsDebugging() {
 		// Add a non-existent file to the dependencies so that soong_build will rerun when the debugger is
 		// enabled even if it completed successfully.
@@ -385,16 +356,10 @@ func main() {
 	writeDepFile(finalOutputFile, ctx.EventHandler, ninjaDeps)
 
 	if ctx.GetIncrementalEnabled() {
-		data, err := shared.EnvFileContents(configuration.EnvDeps())
-		maybeQuit(err, "")
-		configCache.EnvDepsHash, err = proptools.CalculateHashReflection(data)
-		maybeQuit(err, "")
 		writeConfigCache(configCache, configFile)
 	}
 
-	writeMetrics(ctx, configuration, ctx.EventHandler, metricsDir)
-
-	writeUsedEnvironmentFile(configuration)
+	writeMetrics(ctx, configuration, ctx.EventHandler)
 
 	ctx.EventHandler.Begin("writeGlobFile")
 	err = ctx.WriteGlobFile(shared.JoinPath(topDir, finalOutputFile), soongStartTime)
@@ -406,19 +371,6 @@ func main() {
 	// are ninja inputs to the main output file, then ninja would superfluously
 	// rebuild this output file on the next build invocation.
 	touch(shared.JoinPath(topDir, finalOutputFile))
-}
-
-func writeUsedEnvironmentFile(configuration android.Config) {
-	if usedEnvFile == "" {
-		return
-	}
-
-	path := shared.JoinPath(topDir, usedEnvFile)
-	data, err := shared.EnvFileContents(configuration.EnvDeps())
-	maybeQuit(err, "error writing used environment file '%s'\n", usedEnvFile)
-
-	err = pathtools.WriteFileIfChanged(path, data, 0666)
-	maybeQuit(err, "error writing used environment file '%s'", usedEnvFile)
 }
 
 func touch(path string) {

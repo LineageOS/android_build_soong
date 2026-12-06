@@ -53,6 +53,10 @@ type DtboImgInfo struct {
 
 var DtboImgInfoProvider = blueprint.NewProvider[DtboImgInfo]()
 
+func (p *prebuiltDtboImg) DepsMutator(ctx android.BottomUpMutatorContext) {
+	ctx.AddHostToolDependencies("avbtool")
+}
+
 func (p *prebuiltDtboImg) GenerateAndroidBuildActions(ctx android.ModuleContext) {
 	input := android.PathForModuleSrc(ctx, proptools.String(p.properties.Src))
 	output := p.avbAddHash(ctx, input)
@@ -75,18 +79,23 @@ func (p *prebuiltDtboImg) avbAddHash(ctx android.ModuleContext, input android.Pa
 		// Do not sign if Use_avb is explicitly turned off.
 		return input
 	}
-	builder := android.NewRuleBuilder(pctx, ctx).SandboxDisabled()
+	builder := android.NewRuleBuilder(pctx, ctx)
 	filename := proptools.StringDefault(p.properties.Stem, input.Base())
 	output := android.PathForModuleOut(ctx, filename)
-	builder.Command().Text("cp").Input(input).Output(output)
-	builder.Command().Text("chmod").FlagWithArg("+w ", output.String())
+	builder.Command().BuiltTool("cp").Input(input).Output(output)
+	builder.Command().BuiltTool("chmod").FlagWithArg("+w ", output.String())
 
 	cmd := builder.Command().
 		BuiltTool("avbtool").
 		Text("add_hash_footer").
 		FlagWithArg("--image ", output.String()).
 		Flag("--partition_name dtbo").
-		Textf(`--salt $(sha256sum "%s" "%s" | cut -d " " -f 1 | tr -d '\n')`, ctx.Config().BuildNumberFile(ctx), ctx.Config().Getenv("BUILD_DATETIME_FILE"))
+		Textf(`--salt $(sha256sum "%s" "%s" | cut -d " " -f 1 | tr -d '\n')`, ctx.Config().BuildNumberFile(ctx), ctx.Config().BuildDateFile(ctx)).
+		OrderOnly(ctx.Config().BuildNumberFile(ctx)).
+		OrderOnly(ctx.Config().BuildDateFile(ctx)).
+		ImplicitBuiltTool("sha256sum").
+		ImplicitBuiltTool("cut").
+		ImplicitBuiltTool("tr")
 
 	if p.properties.Partition_size == nil {
 		cmd.Flag("--dynamic_partition_size")
@@ -94,7 +103,9 @@ func (p *prebuiltDtboImg) avbAddHash(ctx android.ModuleContext, input android.Pa
 		cmd.FlagWithArg("--partition_size ", strconv.FormatInt(*p.properties.Partition_size, 10))
 	}
 	fingerprintFile := ctx.Config().BuildFingerprintFile(ctx)
-	cmd.FlagWithArg("--prop ", fmt.Sprintf("com.android.build.dtbo.fingerprint:$(cat %s)", fingerprintFile.String())).Implicit(fingerprintFile)
+	cmd.FlagWithArg("--prop ", fmt.Sprintf("com.android.build.dtbo.fingerprint:$(cat %s)", fingerprintFile.String())).
+		Implicit(fingerprintFile).
+		ImplicitBuiltTool("cat")
 
 	builder.Build("add_hash_footer", "add_hash_footer")
 

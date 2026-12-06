@@ -3,7 +3,8 @@ package dexpreopt
 import "android/soong/android"
 
 func init() {
-	android.InitRegistrationContext.RegisterParallelSingletonType("system_server_zip_singleton", systemServerZipSingletonFactory)
+	android.InitRegistrationContext.RegisterParallelSingletonType("system_server_zip_singleton", systemServerZipSingletonFactory).
+		AddToolDeps("soong_zip")
 }
 
 func systemServerZipSingletonFactory() android.Singleton {
@@ -21,7 +22,7 @@ func (s *systemServerZipSingleton) GenerateBuildActions(ctx android.SingletonCon
 	systemServerDexjarsDir := android.PathForOutput(ctx, SystemServerDexjarsDir)
 
 	out := android.PathForOutput(ctx, "system_server.zip")
-	builder := android.NewRuleBuilder(pctx, ctx).SandboxDisabled()
+	builder := android.NewRuleBuilder(pctx, ctx)
 	cmd := builder.Command().BuiltTool("soong_zip").
 		FlagWithOutput("-o ", out).
 		FlagWithArg("-C ", systemServerDexjarsDir.String())

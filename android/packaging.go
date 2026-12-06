@@ -17,10 +17,10 @@ package android
 import (
 	"fmt"
 	"path/filepath"
+	"slices"
 	"sort"
 
 	"github.com/google/blueprint"
-	"github.com/google/blueprint/depset"
 	"github.com/google/blueprint/proptools"
 	"github.com/google/blueprint/uniquelist"
 )
@@ -87,10 +87,21 @@ type PackagingSpec struct {
 
 	// Extra files zip to be installed with this packaging spec.
 	extraZip OptionalPath
+
+	// The directory of the module that owns this packaging spec
+	ownerDir string
+
+	// Use this packaging spec as "high priority", which can override "regular priority" at the same
+	// install path. This is reserved for the internal usages only: fsgen, cc_library_bundle.
+	highPriority bool
 }
 
 func (p *PackagingSpec) Owner() string {
 	return p.owner
+}
+
+func (p *PackagingSpec) OwnerDir() string {
+	return p.ownerDir
 }
 
 func (p *PackagingSpec) Variation() string {
@@ -204,7 +215,7 @@ type PackageModule interface {
 	// GatherPackagingSpecs gathers PackagingSpecs of transitive dependencies.
 	GatherPackagingSpecs(ctx ModuleContext) map[string]PackagingSpec
 	GatherPackagingSpecsWithFilter(ctx ModuleContext, filter func(PackagingSpec) bool) map[string]PackagingSpec
-	GatherPackagingSpecsWithFilterAndModifier(ctx ModuleContext, setFilter func(depset.DepSet[PackagingSpec]) depset.DepSet[PackagingSpec], filter func(PackagingSpec) bool, modifier func(*PackagingSpec)) map[string]PackagingSpec
+	GatherPackagingSpecsWithFilterAndModifier(ctx ModuleContext, filter func(PackagingSpec) bool, modifier func(*PackagingSpec)) map[string]PackagingSpec
 
 	// CopyDepsToZip zips the built artifacts of the dependencies into the given zip file and
 	// returns zip entries in it. This is expected to be called in GenerateAndroidBuildActions,
@@ -247,7 +258,8 @@ type DepsProperty struct {
 	Deps proptools.Configurable[[]string] `android:"arch_variant"`
 
 	// Product specific list of modules that are overridden by other partitions. Install files
-	// of the modules listed here and its transitive dependencies are not packaged.
+	// of the modules listed here and its transitive dependencies are not packaged, unless it is
+	// a transitive dependency of another installed module
 	Overridden_deps []string `android:"arch_variant"`
 }
 
@@ -484,12 +496,12 @@ const (
 
 // See PackageModule.AddDeps
 func (p *PackagingBase) AddDeps(ctx BottomUpMutatorContext, depTag blueprint.DependencyTag) {
+	ctx.AddHostToolDependencies("soong_zip", "zipsync")
 	addDep := func(t Target, dep string, depType depType) {
 		if p.IgnoreMissingDependencies && !ctx.OtherModuleExists(dep) {
 			return
 		}
 		targetVariation := t.Variations()
-
 		sharedVariation := blueprint.Variation{
 			Mutator:   "link",
 			Variation: "shared",
@@ -524,10 +536,10 @@ func (p *PackagingBase) AddDeps(ctx BottomUpMutatorContext, depTag blueprint.Dep
 	}
 	for _, t := range getSupportedTargets(ctx) {
 		normalDeps, highPriorityDeps, overriddenDeps := p.getDepsForTarget(ctx, t)
-		for _, dep := range normalDeps {
+		for _, dep := range RemoveListFromList(normalDeps, overriddenDeps) {
 			addDep(t, dep, regular)
 		}
-		for _, dep := range highPriorityDeps {
+		for _, dep := range RemoveListFromList(highPriorityDeps, overriddenDeps) {
 			addDep(t, dep, highPriority)
 		}
 		for _, dep := range overriddenDeps {
@@ -538,7 +550,7 @@ func (p *PackagingBase) AddDeps(ctx BottomUpMutatorContext, depTag blueprint.Dep
 
 // See PackageModule.GatherPackagingSpecs
 // Registers transitive UniqueVintfFragmentsPaths as a side-effect.
-func (p *PackagingBase) GatherPackagingSpecsWithFilterAndModifier(ctx ModuleContext, setFilter func(depset.DepSet[PackagingSpec]) depset.DepSet[PackagingSpec], filter func(PackagingSpec) bool, modifier func(*PackagingSpec)) map[string]PackagingSpec {
+func (p *PackagingBase) GatherPackagingSpecsWithFilterAndModifier(ctx ModuleContext, filter func(PackagingSpec) bool, modifier func(*PackagingSpec)) map[string]PackagingSpec {
 	// packaging specs gathered from the dep that are not high priorities.
 	var regularPriorities []PackagingSpec
 
@@ -572,21 +584,22 @@ func (p *PackagingBase) GatherPackagingSpecsWithFilterAndModifier(ctx ModuleCont
 		return commonInfo.Target.NativeBridge == NativeBridgeEnabled
 	}
 
-	filteredTransitivePackagingSpecs := func(transitivePackagingSpecs depset.DepSet[PackagingSpec]) depset.DepSet[PackagingSpec] {
-		if setFilter == nil {
-			return transitivePackagingSpecs
-		}
-		return setFilter(transitivePackagingSpecs)
-	}
-
 	// find all overridden modules and packaging specs
 	ctx.VisitDirectDepsProxy(func(child ModuleProxy) {
 		depTag := ctx.OtherModuleDependencyTag(child)
+		// Gather module names that are explicitly overridden via overridden_deps.
+		if depTag == OverriddenModuleDepTag {
+			if !isNativeBridgeVariant(child) {
+				overridden[ctx.OtherModuleName(child)] = true
+			} else {
+				nativeBridgeOverridden[ctx.OtherModuleName(child)] = true
+			}
+			return
+		}
 		if pi, ok := depTag.(PackagingItem); !ok || !pi.IsPackagingItem() {
 			return
 		}
-		for _, ps := range filteredTransitivePackagingSpecs(GetInstallFiles(
-			ctx, child).TransitivePackagingSpecs).ToList() {
+		for _, ps := range GetInstallFiles(ctx, child).TransitivePackagingSpecs.ToList() {
 			if !filterArch(ps) {
 				continue
 			}
@@ -603,10 +616,13 @@ func (p *PackagingBase) GatherPackagingSpecsWithFilterAndModifier(ctx ModuleCont
 
 			if _, ok := depTag.(highPriorityDepTag); ok {
 				highPriorities = append(highPriorities, ps)
+			} else if ps.highPriority {
+				highPriorities = append(highPriorities, ps)
 			} else {
 				regularPriorities = append(regularPriorities, ps)
 			}
 
+			// Gather module names that are overridden by the dependencies being packaged (e.g. via overrides).
 			for o := range ps.overrides.Iter() {
 				if !isNativeBridgeVariant(child) {
 					overridden[o] = true
@@ -645,6 +661,17 @@ func (p *PackagingBase) GatherPackagingSpecsWithFilterAndModifier(ctx ModuleCont
 		}
 		if interPartitionDepTag, ok := depTag.(InterPartitionIncludeVintfsInterface); ok {
 			return interPartitionDepTag.IncludeVintfs()
+		}
+		if filter != nil {
+			childPartition := OtherModulePointerProviderOrDefault(ctx, child, CommonModuleInfoProvider).PartitionTag
+			if childPartition == "" {
+				childPartition = "system"
+			}
+			var ps PackagingSpec
+			ps.SetPartition(childPartition)
+			if !filter(ps) {
+				return true
+			}
 		}
 		owner := OtherModuleNameWithPossibleOverride(ctx, child)
 		modulesToVintfFragmentsPaths[owner] = getVintFragmentsPaths(ctx, child)
@@ -720,7 +747,7 @@ func getVintFragmentsPaths(ctx ModuleContext, m ModuleProxy) Paths {
 
 // See PackageModule.GatherPackagingSpecs
 func (p *PackagingBase) GatherPackagingSpecsWithFilter(ctx ModuleContext, filter func(PackagingSpec) bool) map[string]PackagingSpec {
-	return p.GatherPackagingSpecsWithFilterAndModifier(ctx, nil, filter, nil)
+	return p.GatherPackagingSpecsWithFilterAndModifier(ctx, filter, nil)
 }
 
 // See PackageModule.GatherPackagingSpecs
@@ -730,15 +757,15 @@ func (p *PackagingBase) GatherPackagingSpecs(ctx ModuleContext) map[string]Packa
 
 // CopySpecsToDir is a helper that will add commands to the rule builder to copy the PackagingSpec
 // entries into the specified directory.
-func (p *PackagingBase) CopySpecsToDir(ctx ModuleContext, builder *RuleBuilder, specs map[string]PackagingSpec, dir WritablePath) (entries []string) {
-	dirsToSpecs := make(map[WritablePath]map[string]PackagingSpec)
+func (p *PackagingBase) CopySpecsToDir(ctx ModuleContext, builder *RuleBuilder, specs map[string]PackagingSpec, dir WritableDirectoryPath) (entries []string) {
+	dirsToSpecs := make(map[WritableDirectoryPath]map[string]PackagingSpec)
 	dirsToSpecs[dir] = specs
 	return p.CopySpecsToDirs(ctx, builder, dirsToSpecs, false)
 }
 
 // CopySpecsToDirs is a helper that will add commands to the rule builder to copy the PackagingSpec
 // entries into corresponding directories.
-func (p *PackagingBase) CopySpecsToDirs(ctx ModuleContext, builder *RuleBuilder, dirsToSpecs map[WritablePath]map[string]PackagingSpec, preserveTimestamps bool) (entries []string) {
+func (p *PackagingBase) CopySpecsToDirs(ctx ModuleContext, builder *RuleBuilder, dirsToSpecs map[WritableDirectoryPath]map[string]PackagingSpec, preserveTimestamps bool) (entries []string) {
 	empty := true
 	for _, specs := range dirsToSpecs {
 		if len(specs) > 0 {
@@ -750,15 +777,25 @@ func (p *PackagingBase) CopySpecsToDirs(ctx ModuleContext, builder *RuleBuilder,
 		return entries
 	}
 
-	seenDir := make(map[string]bool)
-
-	dirs := make([]WritablePath, 0, len(dirsToSpecs))
-	for dir, _ := range dirsToSpecs {
+	dirs := make([]WritableDirectoryPath, 0, len(dirsToSpecs))
+	for dir := range dirsToSpecs {
 		dirs = append(dirs, dir)
 	}
 	sort.Slice(dirs, func(i, j int) bool {
 		return dirs[i].String() < dirs[j].String()
 	})
+
+	type destDirInfo struct {
+		destDir      string
+		batchCopies  Paths
+		singleCopies []PackagingSpec
+		symlinks     []PackagingSpec
+		executables  []string
+		extraZips    []PackagingSpec
+	}
+
+	destDirsMap := make(map[string]*destDirInfo)
+	var destDirOrder []string
 
 	for _, dir := range dirs {
 		specs := dirsToSpecs[dir]
@@ -767,27 +804,83 @@ func (p *PackagingBase) CopySpecsToDirs(ctx ModuleContext, builder *RuleBuilder,
 			destPath := filepath.Join(dir.String(), ps.relPathInPackage)
 			destDir := filepath.Dir(destPath)
 			entries = append(entries, ps.relPathInPackage)
-			if _, ok := seenDir[destDir]; !ok {
-				seenDir[destDir] = true
-				builder.Command().Textf("mkdir -p %s", destDir)
+
+			info, ok := destDirsMap[destDir]
+			if !ok {
+				info = &destDirInfo{destDir: destDir}
+				destDirsMap[destDir] = info
+				destDirOrder = append(destDirOrder, destDir)
 			}
-			if ps.symlinkTarget == "" {
-				cmd := builder.Command().Text("cp").Text(ctx.Config().CpPreserveSymlinksFlags())
-				if preserveTimestamps {
-					cmd.Flag("-p")
-				}
-				cmd.Input(ps.srcPath).Text(destPath)
+
+			if ps.symlinkTarget != "" {
+				info.symlinks = append(info.symlinks, ps)
+			} else if filepath.Base(ps.srcPath.String()) == ps.FileName() {
+				info.batchCopies = append(info.batchCopies, ps.srcPath)
 			} else {
-				builder.Command().Textf("ln -sf %s %s", ps.symlinkTarget, destPath)
+				info.singleCopies = append(info.singleCopies, ps)
 			}
+
 			if ps.executable {
-				builder.Command().Textf("chmod a+x %s", destPath)
+				info.executables = append(info.executables, destPath)
 			}
 			if ps.extraZip.Valid() {
-				builder.Command().BuiltTool("zipsync").
-					Textf("--keep-existing-files -d '%s'", destDir).
-					Input(ps.extraZip.Path())
+				info.extraZips = append(info.extraZips, ps)
 			}
+		}
+	}
+
+	sort.Strings(destDirOrder)
+
+	// 1. Batch mkdir -p for all unique destination directories
+	for chunk := range slices.Chunk(destDirOrder, 100) {
+		cmd := builder.Command().BuiltTool("mkdir").Flag("-p")
+		for _, d := range chunk {
+			cmd.Text(d)
+		}
+	}
+
+	// 2. For each destination directory, emit coalesced copy and other commands
+	for _, destDir := range destDirOrder {
+		info := destDirsMap[destDir]
+
+		// Batch copy regular files where src basename matches destination filename
+		for chunk := range slices.Chunk(info.batchCopies, 200) {
+			cmd := builder.Command().BuiltTool("cp").Flag("-d")
+			if preserveTimestamps {
+				cmd.Flag("-p")
+			}
+			cmd.FlagWithArg("-t ", destDir).Inputs(chunk)
+		}
+
+		// Single copy for renamed files
+		for _, ps := range info.singleCopies {
+			cmd := builder.Command().BuiltTool("cp").Flag("-d")
+			if preserveTimestamps {
+				cmd.Flag("-p")
+			}
+			destPath := filepath.Join(destDir, ps.FileName())
+			cmd.Input(ps.srcPath).Text(destPath)
+		}
+
+		// Symlinks
+		for _, ps := range info.symlinks {
+			destPath := filepath.Join(destDir, ps.FileName())
+			builder.Command().BuiltTool("ln").Flag("-sf").Text(ps.symlinkTarget).Text(destPath)
+		}
+
+		// Batch chmod for executables
+		for chunk := range slices.Chunk(info.executables, 200) {
+			cmd := builder.Command().BuiltTool("chmod").Text("a+x")
+			for _, exePath := range chunk {
+				cmd.Text(exePath)
+			}
+		}
+
+		// Extra zips
+		for _, ps := range info.extraZips {
+			builder.Command().BuiltTool("zipsync").
+				Textf("--keep-existing-files -d '%s'", destDir).
+				Input(ps.extraZip.Path())
 		}
 	}
 
@@ -798,7 +891,7 @@ func (p *PackagingBase) CopySpecsToDirs(ctx ModuleContext, builder *RuleBuilder,
 func (p *PackagingBase) CopyDepsToZip(ctx ModuleContext, specs map[string]PackagingSpec, zipOut WritablePath) (entries []string) {
 	builder := NewRuleBuilder(pctx, ctx).SandboxDisabled()
 
-	dir := PathForModuleOut(ctx, ".zip")
+	dir := PathForModuleOutDir(ctx, ".zip")
 	builder.Command().Text("rm").Flag("-rf").Text(dir.String())
 	builder.Command().Text("mkdir").Flag("-p").Text(dir.String())
 	entries = p.CopySpecsToDir(ctx, builder, specs, dir)

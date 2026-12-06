@@ -47,6 +47,7 @@ func (m *AdbKeysModule) GenerateAndroidBuildActions(ctx android.ModuleContext) {
 	}
 
 	outputPath := android.PathForModuleOut(ctx, "adb_keys")
+	ctx.SetOutputFiles([]android.Path{outputPath}, "")
 	input := android.ExistentPathForSource(ctx, android.String(productVariables.AdbKeys))
 	ctx.Build(pctx, android.BuildParams{
 		Rule:   android.CpRule,

@@ -33,10 +33,10 @@ type TestWorkflow struct {
 // @auto-generate: gob
 type TestWorkflowProperties struct {
 	// The execution plan utilized for the test workflow.
-	Execution_plan TestExecutionPlanInlinable
+	Execution_plan TestExecutionPlanInlinable `json:"execution_plan,omitempty"`
 
 	// The scheduling plan utilized for the test workflow.
-	Scheduling_plan TestSchedulingPlanInlinable
+	Scheduling_plan TestSchedulingPlanInlinable `json:"scheduling_plan,omitempty"`
 }
 
 func (workflow *TestWorkflowProperties) Validate(ctx android.ModuleContext) {

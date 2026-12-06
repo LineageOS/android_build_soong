@@ -160,18 +160,18 @@ func getArguments(ctx android.SingletonContext, src android.Path, ccModule *CcIn
 		clangPath = ccPath
 	}
 	args = append(args, clangPath)
-	args = append(args, expandAllVars(ctx, ccModule.GlobalFlags.CommonFlags)...)
-	args = append(args, expandAllVars(ctx, ccModule.LocalFlags.CommonFlags)...)
-	args = append(args, expandAllVars(ctx, ccModule.GlobalFlags.CFlags)...)
-	args = append(args, expandAllVars(ctx, ccModule.LocalFlags.CFlags)...)
+	args = append(args, expandAllVars(ctx, ccModule.GlobalFlags.CommonFlags.Flags)...)
+	args = append(args, expandAllVars(ctx, ccModule.LocalFlags.CommonFlags.Flags)...)
+	args = append(args, expandAllVars(ctx, ccModule.GlobalFlags.CFlags.Flags)...)
+	args = append(args, expandAllVars(ctx, ccModule.LocalFlags.CFlags.Flags)...)
 	if isCpp {
-		args = append(args, expandAllVars(ctx, ccModule.GlobalFlags.CppFlags)...)
-		args = append(args, expandAllVars(ctx, ccModule.LocalFlags.CppFlags)...)
+		args = append(args, expandAllVars(ctx, ccModule.GlobalFlags.CppFlags.Flags)...)
+		args = append(args, expandAllVars(ctx, ccModule.LocalFlags.CppFlags.Flags)...)
 	} else if !isAsm {
-		args = append(args, expandAllVars(ctx, ccModule.GlobalFlags.ConlyFlags)...)
-		args = append(args, expandAllVars(ctx, ccModule.LocalFlags.ConlyFlags)...)
+		args = append(args, expandAllVars(ctx, ccModule.GlobalFlags.ConlyFlags.Flags)...)
+		args = append(args, expandAllVars(ctx, ccModule.LocalFlags.ConlyFlags.Flags)...)
 	}
-	args = append(args, expandAllVars(ctx, ccModule.SystemIncludeFlags)...)
+	args = append(args, expandAllVars(ctx, ccModule.SystemIncludeFlags.Flags)...)
 	args = append(args, expandAllVars(ctx, ccModule.NoOverrideFlags)...)
 	args = append(args, src.String())
 	return args

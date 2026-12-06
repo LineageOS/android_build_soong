@@ -14,4 +14,9 @@ spandandas@google.com
 weiwli@google.com
 yudiliu@google.com
 
+# APAC
+# Not familiar enough with Soong to approve regular changes,
+# but can approve reverts and emergent fixes during APAC time.
+liaoyuke@google.com #{LAST_RESORT_SUGGESTION}
+
 # LINT.ThenChange(OWNERS_lastresort)

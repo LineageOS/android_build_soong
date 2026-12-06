@@ -141,6 +141,8 @@ func (r *robolectricTest) DepsMutator(ctx android.BottomUpMutatorContext) {
 	for _, lib := range r.robolectricProperties.Jni_libs.GetOrDefault(ctx, nil) {
 		ctx.AddVariationDependencies(ctx.Config().BuildOSTarget.Variations(), jniLibTag, lib)
 	}
+
+	ctx.AddHostToolDependencies("soong_zip")
 }
 
 func (r *robolectricTest) GenerateAndroidBuildActions(ctx android.ModuleContext) {
@@ -227,7 +229,7 @@ func (r *robolectricTest) GenerateAndroidBuildActions(ctx android.ModuleContext)
 		r.extraDepCombinedJars = append(r.extraDepCombinedJars, instrumentedApp.ImplementationAndResourcesJars...)
 	}
 
-	r.stem = proptools.StringDefault(r.overridableProperties.Stem, ctx.ModuleName())
+	r.stem = r.overridableProperties.Stem.GetOrDefault(ctx, ctx.ModuleName())
 	r.classLoaderContexts = r.usesLibrary.classLoaderContextForUsesLibDeps(ctx)
 	r.dexpreopter.disableDexpreopt()
 	javaInfo := r.compile(ctx)
@@ -286,8 +288,15 @@ func (r *robolectricTest) GenerateAndroidBuildActions(ctx android.ModuleContext)
 		moduleInfoJSON.CompatibilitySuites = append(moduleInfoJSON.CompatibilitySuites, "null-suite")
 	}
 
+	var testData []android.DataPath
+	for _, data := range r.data {
+		testData = append(testData, android.DataPath{SrcPath: data})
+	}
+
 	android.SetProvider(ctx, android.TestSuiteInfoProvider, android.TestSuiteInfo{
-		TestSuites: r.TestSuites(),
+		TestSuites:  r.TestSuites(),
+		ConfigFile:  r.testConfig,
+		NonArchData: testData,
 	})
 
 	ctx.SetTestModuleInfo(&android.TestModuleInformation{
@@ -297,17 +306,17 @@ func (r *robolectricTest) GenerateAndroidBuildActions(ctx android.ModuleContext)
 }
 
 func generateSameDirRoboTestConfigJar(ctx android.ModuleContext, outputFile android.ModuleOutPath) {
-	rule := android.NewRuleBuilder(pctx, ctx).SandboxDisabled()
+	rule := android.NewRuleBuilder(pctx, ctx)
 
 	outputDir := outputFile.InSameDir(ctx)
 	configFile := outputDir.Join(ctx, "com/android/tools/test_config.properties")
 	rule.Temporary(configFile)
-	rule.Command().Text("rm -f").Output(outputFile).Output(configFile)
-	rule.Command().Textf("mkdir -p $(dirname %s)", configFile.String())
+	rule.Command().BuiltTool("rm").Text("-f").Output(outputFile).Output(configFile)
+	rule.Command().BuiltTool("mkdir").Text("-p $(").BuiltTool("dirname").Textf("%s)", configFile.String())
 	rule.Command().
 		Text("(").
-		Textf(`echo "android_merged_manifest=%s-AndroidManifest.xml" &&`, ctx.ModuleName()).
-		Textf(`echo "android_resource_apk=%s.apk"`, ctx.ModuleName()).
+		BuiltTool("echo").Textf(`"android_merged_manifest=%s-AndroidManifest.xml" &&`, ctx.ModuleName()).
+		BuiltTool("echo").Textf(`"android_resource_apk=%s.apk"`, ctx.ModuleName()).
 		Text(") >>").Output(configFile)
 	rule.Command().
 		BuiltTool("soong_zip").

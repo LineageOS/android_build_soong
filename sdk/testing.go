@@ -69,7 +69,7 @@ var prepareForSdkTestWithApex = android.GroupFixturePreparers(
 var prepareForSdkTest = android.GroupFixturePreparers(
 	cc.PrepareForTestWithCcDefaultModules,
 	genrule.PrepareForTestWithGenRuleBuildComponents,
-	java.PrepareForTestWithJavaBuildComponents,
+	java.PrepareForTestWithJavaDefaultModules,
 	PrepareForTestWithSdkBuildComponents,
 
 	prepareForSdkTestWithApex,
@@ -148,7 +148,7 @@ func getSdkSnapshotBuildInfo(t *testing.T, result *android.TestResult, sdk *sdk)
 	seenBuildNumberFile := false
 	for _, bp := range buildParams {
 		switch bp.Rule.String() {
-		case android.CpRule.String(), android.CpWithBash.String():
+		case android.CpRule.String():
 			output := bp.Output
 			// Get destination relative to the snapshot root
 			dest := output.Rel()
@@ -180,7 +180,7 @@ func getSdkSnapshotBuildInfo(t *testing.T, result *android.TestResult, sdk *sdk)
 			// is processed.
 			info.outputZip = android.NormalizePathForTesting(bp.Output)
 
-		case mergeZips.String():
+		case android.MergeZipsRule.String():
 			// Copy the current outputZip to the intermediateZip.
 			info.intermediateZip = info.outputZip
 			mergeInput := android.NormalizePathForTesting(bp.Input)

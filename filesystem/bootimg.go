@@ -194,6 +194,7 @@ func (b *bootimg) DepsMutator(ctx android.BottomUpMutatorContext) {
 	for _, fragment := range b.properties.Ramdisk_fragment_modules {
 		ctx.AddDependency(ctx.Module(), bootimgRamdiskFragmentDep, fragment)
 	}
+	ctx.AddHostToolDependencies("mkbootimg", "avbtool", "verity_utils", "avb_openssl")
 }
 
 func (b *bootimg) installFileName() string {
@@ -273,12 +274,14 @@ func (b *bootimg) GenerateAndroidBuildActions(ctx android.ModuleContext) {
 		HeaderVersion:       proptools.String(b.commonProperties.Header_version),
 	})
 
-	extractedPublicKey := android.PathForModuleOut(ctx, b.partitionName()+".avbpubkey")
+	var privateKey android.Path
+	var extractedPublicKey android.WritablePath
 	if b.commonProperties.Avb_private_key != nil {
-		key := android.PathForModuleSrc(ctx, proptools.String(b.commonProperties.Avb_private_key))
+		privateKey = android.PathForModuleSrc(ctx, proptools.String(b.commonProperties.Avb_private_key))
+		extractedPublicKey = android.PathForModuleOut(ctx, b.partitionName()+".avbpubkey")
 		ctx.Build(pctx, android.BuildParams{
 			Rule:   extractPublicKeyRule,
-			Input:  key,
+			Input:  privateKey,
 			Output: extractedPublicKey,
 		})
 	}
@@ -291,6 +294,7 @@ func (b *bootimg) GenerateAndroidBuildActions(ctx android.ModuleContext) {
 		Name:                  b.partitionName(),
 		RollbackIndexLocation: ril,
 		PublicKey:             extractedPublicKey,
+		PrivateKey:            privateKey,
 		Output:                output,
 	})
 
@@ -336,8 +340,12 @@ type ramdiskFragmentInfo struct {
 	// Will be used as --ramdisk_name
 	Ramdisk_name string
 
+	// Type of the ramdisk fragment (e.g. DLKM, PLATFORM).
+	// Will be used as --ramdisk_type
+	Ramdisk_type string
+
 	// The root staging directory of the filesystem.
-	RootDir android.Path
+	RootDir android.WritableDirectoryPath
 }
 
 // @auto-generate: gob
@@ -376,7 +384,7 @@ func (b *bootimg) getBootconfigPath(ctx android.ModuleContext) android.Path {
 func (b *bootimg) buildBootImage(ctx android.ModuleContext, kernel android.Path) android.Path {
 	output := android.PathForModuleOut(ctx, "unsigned", b.installFileName())
 
-	builder := android.NewRuleBuilder(pctx, ctx).SandboxDisabled()
+	builder := android.NewRuleBuilder(pctx, ctx)
 	cmd := builder.Command().BuiltTool("mkbootimg")
 
 	if kernel != nil {
@@ -453,6 +461,10 @@ func (b *bootimg) buildBootImage(ctx android.ModuleContext, kernel android.Path)
 	for _, fragment := range b.properties.Ramdisk_fragment_modules {
 		fragmentModule := ctx.GetDirectDepProxyWithTag(fragment, bootimgRamdiskFragmentDep)
 		if info, exists := android.OtherModuleProvider(ctx, fragmentModule, ramdiskFragmentInfoProvider); exists {
+			// We only want to add the --ramdisk_type flag to the build command if it was explicitly configured on the module (i.e., it is non-empty).
+			if info.Ramdisk_type != "" {
+				cmd.FlagWithArg("--ramdisk_type ", info.Ramdisk_type)
+			}
 			cmd.FlagWithArg("--ramdisk_name ", info.Ramdisk_name)
 			cmd.FlagWithInput("--vendor_ramdisk_fragment ", info.Output)
 			rfi = append(rfi, info)
@@ -480,11 +492,12 @@ func (b *bootimg) buildBootImage(ctx android.ModuleContext, kernel android.Path)
 
 func (b *bootimg) addAvbFooter(ctx android.ModuleContext, unsignedImage android.Path, kernel android.Path) android.Path {
 	output := android.PathForModuleOut(ctx, b.installFileName())
-	builder := android.NewRuleBuilder(pctx, ctx).SandboxDisabled()
-	builder.Command().Text("cp").Input(unsignedImage).Output(output)
+	builder := android.NewRuleBuilder(pctx, ctx)
+	builder.Command().BuiltTool("cp").Input(unsignedImage).Output(output)
 	cmd := builder.Command().BuiltTool("avbtool").
 		Text("add_hash_footer").
-		FlagWithInput("--image ", output)
+		FlagWithInput("--image ", output).
+		ImplicitBuiltTool("avb_openssl")
 
 	if s := b.commonProperties.Partition_size.Get(ctx); s.IsPresent() {
 		cmd.FlagWithArg("--partition_size ", strconv.FormatInt(s.Get(), 10))
@@ -500,10 +513,15 @@ func (b *bootimg) addAvbFooter(ctx android.ModuleContext, unsignedImage android.
 	if kernel != nil {
 		cmd.Textf(`--salt $(sha256sum "%s" | cut -d " " -f 1)`, kernel.String())
 		cmd.Implicit(kernel)
+		cmd.ImplicitBuiltTool("sha256sum")
+		cmd.ImplicitBuiltTool("cut")
 	} else {
-		cmd.Textf(`--salt $(sha256sum "%s" "%s" | cut -d " " -f 1 | tr -d '\n')`, ctx.Config().BuildNumberFile(ctx), ctx.Config().BuildDateFile(ctx))
-		cmd.OrderOnly(ctx.Config().BuildNumberFile(ctx))
-		cmd.OrderOnly(ctx.Config().BuildDateFile(ctx))
+		fingerprintFile := ctx.Config().BuildFingerprintFile(ctx)
+		cmd.Textf(`--salt $(tr -d '\n' < "%s" | sha256sum | cut -d " " -f 1)`, fingerprintFile.String())
+		cmd.OrderOnly(fingerprintFile)
+		cmd.ImplicitBuiltTool("sha256sum")
+		cmd.ImplicitBuiltTool("cut")
+		cmd.ImplicitBuiltTool("tr")
 	}
 
 	cmd.FlagWithArg("--partition_name ", b.bootImageType.String())
@@ -525,6 +543,7 @@ func (b *bootimg) addAvbFooter(ctx android.ModuleContext, unsignedImage android.
 	fingerprintFile := ctx.Config().BuildFingerprintFile(ctx)
 	cmd.FlagWithArg("--prop ", fmt.Sprintf("com.android.build.%s.fingerprint:$(cat %s)", b.bootImageType.String(), fingerprintFile.String()))
 	cmd.Implicit(fingerprintFile)
+	cmd.ImplicitBuiltTool("cat")
 
 	if b.commonProperties.Security_patch != nil {
 		cmd.FlagWithArg("--prop ", proptools.NinjaAndShellEscape(fmt.Sprintf(
@@ -543,12 +562,13 @@ func (b *bootimg) signImage(ctx android.ModuleContext, unsignedImage android.Pat
 	propFile, toolDeps := b.buildPropFile(ctx)
 
 	output := android.PathForModuleOut(ctx, b.installFileName())
-	builder := android.NewRuleBuilder(pctx, ctx).SandboxDisabled()
-	builder.Command().Text("cp").Input(unsignedImage).Output(output)
+	builder := android.NewRuleBuilder(pctx, ctx)
+	builder.Command().BuiltTool("cp").Input(unsignedImage).Output(output)
 	builder.Command().BuiltTool("verity_utils").
 		Input(propFile).
 		Implicits(toolDeps).
-		Output(output)
+		Output(output).
+		ImplicitBuiltTool("du")
 
 	builder.Build("sign_bootimg", fmt.Sprintf("Signing %s", b.BaseModuleName()))
 	return output
@@ -567,6 +587,7 @@ func (b *bootimg) buildPropFile(ctx android.ModuleContext) (android.Path, androi
 
 	addStr("avb_hash_enable", "true")
 	addPath("avb_avbtool", ctx.Config().HostToolPath(ctx, "avbtool"))
+	deps = append(deps, ctx.Config().HostToolPath(ctx, "avb_openssl"))
 	algorithm := proptools.StringDefault(b.commonProperties.Avb_algorithm, "SHA256_RSA4096")
 	addStr("avb_algorithm", algorithm)
 	key := android.PathForModuleSrc(ctx, proptools.String(b.commonProperties.Avb_private_key))
@@ -708,6 +729,10 @@ func PrebuiltBootimgFactory() android.Module {
 	return module
 }
 
+func (b *prebuiltBootImg) DepsMutator(ctx android.BottomUpMutatorContext) {
+	ctx.AddHostToolDependencies("avbtool", "unpack_bootimg", "avb_openssl")
+}
+
 func (b *prebuiltBootImg) GenerateAndroidBuildActions(ctx android.ModuleContext) {
 	b.bootImageType = toBootImageType(ctx, proptools.StringDefault(b.commonProperties.Boot_image_type, "boot"))
 	if b.bootImageType == unsupported {
@@ -735,12 +760,14 @@ func (b *prebuiltBootImg) GenerateAndroidBuildActions(ctx android.ModuleContext)
 		IsPrebuilt:          true,
 	})
 
-	extractedPublicKey := android.PathForModuleOut(ctx, b.bootImageType.String()+".avbpubkey")
+	var privateKey android.Path
+	var extractedPublicKey android.WritablePath
 	if b.commonProperties.Avb_private_key != nil {
-		key := android.PathForModuleSrc(ctx, proptools.String(b.commonProperties.Avb_private_key))
+		privateKey = android.PathForModuleSrc(ctx, proptools.String(b.commonProperties.Avb_private_key))
+		extractedPublicKey = android.PathForModuleOut(ctx, b.bootImageType.String()+".avbpubkey")
 		ctx.Build(pctx, android.BuildParams{
 			Rule:   extractPublicKeyRule,
-			Input:  key,
+			Input:  privateKey,
 			Output: extractedPublicKey,
 		})
 	}
@@ -753,6 +780,7 @@ func (b *prebuiltBootImg) GenerateAndroidBuildActions(ctx android.ModuleContext)
 		Name:                  b.bootImageType.String(),
 		RollbackIndexLocation: ril,
 		PublicKey:             extractedPublicKey,
+		PrivateKey:            privateKey,
 		Output:                b.output,
 	})
 }
@@ -764,8 +792,8 @@ func (b *prebuiltBootImg) signWithAvb(ctx android.ModuleContext, src android.Pat
 	unpackDir := android.PathForModuleOut(ctx, "avb", "unpack")
 	kernel := unpackDir.Join(ctx, "kernel")
 
-	builder := android.NewRuleBuilder(pctx, ctx).SandboxDisabled()
-	builder.Command().Text("cp").Input(src).Output(signed)
+	builder := android.NewRuleBuilder(pctx, ctx)
+	builder.Command().BuiltTool("cp").Input(src).Output(signed)
 
 	builder.Command().
 		BuiltTool("unpack_bootimg").
@@ -778,7 +806,10 @@ func (b *prebuiltBootImg) signWithAvb(ctx android.ModuleContext, src android.Pat
 		Flag("add_hash_footer").
 		FlagWithArg("--image ", signed.String()).
 		Textf(`--salt $(sha256sum "%s" | cut -d " " -f 1)`, unpackDir.Join(ctx, "kernel")).
-		FlagWithArg("--partition_name ", b.bootImageType.String())
+		FlagWithArg("--partition_name ", b.bootImageType.String()).
+		ImplicitBuiltTool("avb_openssl")
+	cmd.ImplicitBuiltTool("sha256sum")
+	cmd.ImplicitBuiltTool("cut")
 
 	if s := b.commonProperties.Partition_size.Get(ctx); s.IsPresent() {
 		cmd.FlagWithArg("--partition_size ", strconv.FormatInt(s.Get(), 10))
@@ -803,6 +834,7 @@ func (b *prebuiltBootImg) signWithAvb(ctx android.ModuleContext, src android.Pat
 	fingerprintFile := ctx.Config().BuildFingerprintFile(ctx)
 	cmd.FlagWithArg("--prop ", fmt.Sprintf("com.android.build.%s.fingerprint:$(cat %s)", b.bootImageType.String(), fingerprintFile.String()))
 	cmd.Implicit(fingerprintFile)
+	cmd.ImplicitBuiltTool("cat")
 
 	if b.commonProperties.Security_patch != nil {
 		cmd.FlagWithArg("--prop ", proptools.NinjaAndShellEscape(fmt.Sprintf(

@@ -74,6 +74,7 @@ func (m *VintfFragmentModule) GenerateAndroidBuildActions(ctx ModuleContext) {
 
 	m.installDirPath = PathForModuleInstall(ctx, "etc", "vintf", "manifest")
 	m.outputFilePath = processedVintfFragment
+	ctx.SetOutputFiles(Paths{m.outputFilePath}, "")
 
 	ctx.InstallFile(m.installDirPath, processedVintfFragment.Base(), processedVintfFragment)
 

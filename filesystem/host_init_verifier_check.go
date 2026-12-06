@@ -25,35 +25,6 @@ import (
 // to host_init_verifier.  The list is copied from build/make/core/tasks/host_init_verifier.mk.
 var hostInitVerifierPartitionsToCheck = []string{"system", "system_ext", "vendor", "odm", "product"}
 
-// partitionStagingPath returns the string path to the staging directory for a partition and the path
-// to the output file that causes the staging directory to be built.  If the partition is optional
-// and not being built it returns the directory inside the partition that contains the optional partition
-// (e.g. system/product if product is not built).
-func partitionStagingPath(ctx android.ModuleContext, partitions map[string]FilesystemInfo,
-	partitionType string) (android.OutputPath, android.Path, bool) {
-
-	fsInfo, ok := partitions[partitionType]
-
-	if ok {
-		return fsInfo.RebasedDir, fsInfo.Output, true
-	}
-
-	switch partitionType {
-	case "odm":
-		if vendorFsInfo, ok := partitions["vendor"]; ok {
-			partitionStagingDir := vendorFsInfo.RebasedDir.Join(ctx, partitionType)
-			return partitionStagingDir, vendorFsInfo.Output, true
-		}
-	case "product", "system_ext":
-		if systemFsInfo, ok := partitions["system"]; ok {
-			partitionStagingDir := systemFsInfo.RebasedDir.Join(ctx, partitionType)
-			return partitionStagingDir, systemFsInfo.Output, true
-		}
-	}
-
-	return android.OutputPath{}, nil, false
-}
-
 func propertyContextsModuleName(partitionType string) string {
 	if partitionType == "system" {
 		return "plat_property_contexts"
@@ -78,20 +49,21 @@ func (a *androidDevice) hostInitVerifierCheckDepsMutator(ctx android.BottomUpMut
 		ctx.AddVariationDependencies(firstVariations, passwdFileDepTag, passwdFileModuleName(typ))
 		ctx.AddVariationDependencies(firstVariations, propertyContextsDepTag, propertyContextsModuleName(typ))
 	}
+	ctx.AddHostToolDependencies("host_init_verifier")
 }
 func (a *androidDevice) hostInitVerifierCheck(ctx android.ModuleContext) {
 	fsInfoMap := a.getFsInfos(ctx)
 
-	rule := android.NewRuleBuilder(pctx, ctx).SandboxDisabled()
+	rule := android.NewRuleBuilder(pctx, ctx)
 	cmd := rule.Command().BuiltTool("host_init_verifier")
 
 	outputFile := android.PathForModuleOut(ctx, "host_init_verifier_output.txt")
 
 	for _, typ := range hostInitVerifierPartitionsToCheck {
-		partitionStagingDir, partitionOutput, ok := partitionStagingPath(ctx, fsInfoMap, typ)
+		info, ok := partitionStagingInfo(ctx, fsInfoMap, typ)
 		if ok {
-			cmd.FlagWithArg("--out_"+typ+" ", partitionStagingDir.String())
-			cmd.Implicit(partitionOutput)
+			cmd.FlagWithArg("--out_"+typ+" ", info.RebasedDir.String())
+			cmd.ImplicitDirectory(info.RootDir)
 		}
 	}
 

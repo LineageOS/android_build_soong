@@ -41,6 +41,13 @@ func NewRustAconfigLibrary(hod android.HostOrDeviceSupported) (*rust.Module, *ac
 	}
 
 	module := rust.NewSourceProviderModule(android.HostAndDeviceSupported, aconfig, false, false)
+	android.AddLoadHook(module, func(ctx android.LoadHookContext) {
+		ctx.AppendProperties(&struct {
+			Use_expansive_default_srcs *bool
+		}{
+			proptools.BoolPtr(false),
+		})
+	})
 	return module, aconfig
 }
 
@@ -80,13 +87,15 @@ func (a *aconfigDecorator) GenerateSource(ctx rust.ModuleContext, deps rust.Path
 		},
 		Description: "rust_aconfig_library",
 		Args: map[string]string{
-			"gendir": generatedDir.String(),
-			"mode":   mode,
+			"gendir":  generatedDir.String(),
+			"mode":    mode,
+			"package": declarations.Package,
 		},
 	})
 	a.BaseSourceProvider.OutputFiles = android.Paths{generatedSource}
 
 	android.SetProvider(ctx, android.CodegenInfoProvider, android.CodegenInfo{
+		AconfigDeclarations: []string{declarationsModules[0].Name()},
 		ModeInfos: map[string]android.ModeInfo{
 			ctx.ModuleName(): {
 				Container: declarations.Container,

@@ -40,6 +40,9 @@ func TestProtoStream(t *testing.T) {
 				"b.proto",
 			],
 		}
+		cc_binary_host {
+			name: "protoc-gen-javastream",
+		}
 	`
 
 	ctx := android.GroupFixturePreparers(

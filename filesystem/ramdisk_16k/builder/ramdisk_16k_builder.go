@@ -24,6 +24,9 @@ var (
 	extractKernel = flag.String("extract_kernel", "", "path to extract_kernel executable")
 	lz4           = flag.String("lz4", "", "path to lz4 executable")
 	mkbootfs      = flag.String("mkbootfs", "", "path to mkbootfs executable")
+	gzip          = flag.String("gzip", "", "path to gzip executable")
+	xz            = flag.String("xz", "", "path to xz executable")
+	bzip2         = flag.String("bzip2", "", "path to bzip2 executable")
 	tempDir       string
 )
 
@@ -50,8 +53,27 @@ func main() {
 	var props common.Ramdisk16kImgPropertiesJSON
 	must(json.Unmarshal(must2(os.ReadFile(propsFile)), &props))
 
-	kernelRelease := cmdOutput(*extractKernel, "--tools", "lz4:"+*lz4, "--input", *props.Kernel, "--output-release")
-	kernelConfigs := cmdOutput(*extractKernel, "--tools", "lz4:"+*lz4, "--input", *props.Kernel, "--output-config")
+	var tools []string
+	for _, tool := range []struct {
+		name, path string
+	}{
+		{"lz4", *lz4},
+		{"gzip", *gzip},
+		{"xz", *xz},
+		{"bzip2", *bzip2},
+	} {
+		if tool.path != "" {
+			tools = append(tools, tool.name+":"+tool.path)
+		}
+	}
+
+	getExtractKernelOutput := func(modeFlag string) string {
+		args := append([]string{"--input", *props.Kernel, modeFlag, "--tools"}, tools...)
+		return cmdOutput(*extractKernel, args...)
+	}
+
+	kernelRelease := getExtractKernelOutput("--output-release")
+	kernelConfigs := getExtractKernelOutput("--output-config")
 	if strings.Contains(kernelConfigs, "CONFIG_ARM64_16K_PAGES=y") {
 		kernelRelease += "_16k"
 	}

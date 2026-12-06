@@ -65,7 +65,7 @@ func genProto(ctx android.ModuleContext, protoFile android.Path, flags builderFl
 	depFile := ccFile.ReplaceExtension(ctx, "d")
 	outputs := android.WritablePaths{ccFile, headerFile}
 
-	rule := android.NewRuleBuilder(pctx, ctx).SandboxDisabled()
+	rule := android.NewRuleBuilder(pctx, ctx)
 
 	android.ProtoRule(rule, protoFile, flags.proto, protoDeps, outDir, depFile, outputs)
 
@@ -129,13 +129,13 @@ func protoDeps(ctx DepsContext, deps Deps, p *android.ProtoProperties, static bo
 }
 
 func protoFlags(ctx ModuleContext, flags Flags, p *android.ProtoProperties) Flags {
-	flags.Local.CFlags = append(flags.Local.CFlags, "-DGOOGLE_PROTOBUF_NO_RTTI")
+	flags.Local.CFlags = flags.Local.CFlags.AppendNoDeps("-DGOOGLE_PROTOBUF_NO_RTTI")
 
 	flags.proto = android.GetProtoFlags(ctx, p)
 	if flags.proto.CanonicalPathFromRoot {
-		flags.Local.CommonFlags = append(flags.Local.CommonFlags, "-I"+flags.proto.SubDir.String())
+		flags.Local.CommonFlags = flags.Local.CommonFlags.AppendNoDeps("-I" + flags.proto.SubDir.String())
 	}
-	flags.Local.CommonFlags = append(flags.Local.CommonFlags, "-I"+flags.proto.Dir.String())
+	flags.Local.CommonFlags = flags.Local.CommonFlags.AppendNoDeps("-I" + flags.proto.Dir.String())
 
 	if String(p.Proto.Plugin) == "" {
 		var plugin string

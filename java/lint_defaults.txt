@@ -53,6 +53,7 @@
 --warning_check AppLinkUrlError                    # 111 occurences in 53 modules
 --warning_check BinderGetCallingInMainThread
 --warning_check ByteOrderMark                      # 2 occurences in 2 modules
+--warning_check CompileTimeConstant
 --warning_check DuplicateActivity                  # 3 occurences in 3 modules
 --warning_check DuplicateDefinition                # 3623 occurences in 48 modules
 --warning_check DuplicateIds                       # 207 occurences in 22 modules
@@ -60,6 +61,7 @@
 --warning_check ExtraTranslation                   # 21276 occurences in 27 modules
 --warning_check FontValidationError                # 4 occurences in 1 modules
 --warning_check FullBackupContent                  # 16 occurences in 1 modules
+--warning_check GestureBackNavigation
 --warning_check GetContentDescriptionOverride      # 3 occurences in 2 modules
 --warning_check HalfFloat                          # 31 occurences in 1 modules
 --warning_check HardcodedDebugMode                 # 99 occurences in 95 modules
@@ -111,7 +113,7 @@
 --warning_check WrongCall                          # 21 occurences in 3 modules
 --warning_check WrongConstant                      # 894 occurences in 126 modules
 --warning_check WrongManifestParent                # 10 occurences in 4 modules
---warning_check WrongThread                        # 14 occurences in 6 modules
+--warning_check ThreadConstraint                   # 14 occurences in 6 modules
 --warning_check WrongViewCast                      # 1 occurences in 1 modules
 
 --warning_check CoarseFineLocation
@@ -123,9 +125,6 @@
 --warning_check SupportAnnotationUsage
 --warning_check UniqueConstants
 --warning_check UseSdkSuppress
-# TODO(b/303434307) The intent is for this to be set to error severity
-# once existing violations are cleaned up
---warning_check FlaggedApi
 
 --warning_check ExactAlarm
 --warning_check ExpiredTargetSdkVersion

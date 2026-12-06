@@ -44,7 +44,7 @@ func TestAconfigDeclarations(t *testing.T) {
 	android.AssertStringEquals(t, "package", depData.Package, "com.example.package")
 	android.AssertStringEquals(t, "container", depData.Container, "com.android.foo")
 	android.AssertBoolEquals(t, "exportable", depData.Exportable, true)
-	if !strings.HasSuffix(depData.IntermediateCacheOutputPath.String(), "/aconfig-cache.pb") {
+	if !strings.HasSuffix(depData.IntermediateCacheOutputPath.String(), "/module_name.aconfig.pb") {
 		t.Errorf("Missing intermediates proto path in provider: %s", depData.IntermediateCacheOutputPath.String())
 	}
 	if !strings.HasSuffix(depData.IntermediateDumpOutputPath.String(), "/aconfig-flags.txt") {
@@ -218,7 +218,7 @@ func TestGenerateAndroidBuildActions(t *testing.T) {
 		slices.Sort(actualKeys)
 		android.AssertStringEquals(t, "provider keys", strings.Join(expectedKeys, " "), strings.Join(actualKeys, " "))
 		for _, rc := range actualKeys {
-			if !strings.HasSuffix(depData.Data[rc].IntermediateCacheOutputPath.String(), assembleFileName(rc, "/aconfig-cache.pb")) {
+			if !strings.HasSuffix(depData.Data[rc].IntermediateCacheOutputPath.String(), assembleFileName(rc, "/module_name.aconfig.pb")) {
 				t.Errorf("Incorrect intermediates proto path in provider for release config %s: %s", rc, depData.Data[rc].IntermediateCacheOutputPath.String())
 			}
 			if !strings.HasSuffix(depData.Data[rc].IntermediateDumpOutputPath.String(), assembleFileName(rc, "/aconfig-flags.txt")) {
@@ -226,4 +226,175 @@ func TestGenerateAndroidBuildActions(t *testing.T) {
 			}
 		}
 	}
+}
+
+func TestAconfigDeclarationsWithGroupDeclarations(t *testing.T) {
+	t.Run("valid export", func(t *testing.T) {
+		bp := `
+			aconfig_declarations {
+				name: "module_name",
+				package: "com.example.package",
+				container: "com.android.foo",
+				exportable: true,
+				srcs: [
+					"foo.aconfig",
+				],
+				group_declarations: [
+					"exported_group",
+				],
+			}
+
+			aconfig_declarations {
+				name: "exported_group",
+				package: "com.example.package.exported",
+				container: "com.android.foo",
+				exportable: true,
+				srcs: [
+					"bar.aconfig",
+				],
+			}
+		`
+		result := runTest(t, android.FixtureExpectsNoErrors, bp)
+
+		module := result.ModuleForTests(t, "module_name", "")
+		rule := module.Rule("aconfig")
+		android.AssertStringDoesContain(t, "rule must contain group-cache", rule.Args["group_caches"], "--group-cache ")
+	})
+
+	t.Run("container mismatch", func(t *testing.T) {
+		bp := `
+			aconfig_declarations {
+				name: "module_name",
+				package: "com.example.package",
+				container: "com.android.foo",
+				exportable: true,
+				srcs: [
+					"foo.aconfig",
+				],
+				group_declarations: [
+					"exported_group",
+				],
+			}
+
+			aconfig_declarations {
+				name: "exported_group",
+				package: "com.example.package.exported",
+				container: "com.android.bar",
+				exportable: true,
+				srcs: [
+					"bar.aconfig",
+				],
+			}
+		`
+		errorHandler := android.FixtureExpectsAtLeastOneErrorMatchingPattern("does not match")
+		android.GroupFixturePreparers(PrepareForTestWithAconfigBuildComponents).
+			ExtendWithErrorHandler(errorHandler).
+			RunTestWithBp(t, bp)
+	})
+}
+
+func TestAconfigDeclarationsWithValuesProperty(t *testing.T) {
+	bp := `
+		aconfig_declarations {
+			name: "module_name",
+			package: "com.example.package",
+			container: "com.android.foo",
+			srcs: [
+				"foo.aconfig",
+			],
+			values: [
+				"foo.textproto",
+			],
+		}
+	`
+
+	t.Run("allowed path - build/soong/aconfig", func(t *testing.T) {
+		errorHandler := android.FixtureExpectsNoErrors
+		android.GroupFixturePreparers(
+			PrepareForTestWithAconfigBuildComponents,
+			android.FixtureAddTextFile("build/soong/aconfig/Android.bp", bp),
+			android.FixtureAddTextFile("build/soong/aconfig/foo.aconfig", ""),
+			android.FixtureAddTextFile("build/soong/aconfig/foo.textproto", ""),
+		).
+			ExtendWithErrorHandler(errorHandler).
+			RunTest(t)
+	})
+
+	t.Run("allowed path - build/make/tools/aconfig", func(t *testing.T) {
+		errorHandler := android.FixtureExpectsNoErrors
+		android.GroupFixturePreparers(
+			PrepareForTestWithAconfigBuildComponents,
+			android.FixtureAddTextFile("build/make/tools/aconfig/Android.bp", bp),
+			android.FixtureAddTextFile("build/make/tools/aconfig/foo.aconfig", ""),
+			android.FixtureAddTextFile("build/make/tools/aconfig/foo.textproto", ""),
+		).
+			ExtendWithErrorHandler(errorHandler).
+			RunTest(t)
+	})
+
+	t.Run("disallowed path", func(t *testing.T) {
+		errorHandler := android.FixtureExpectsAtLeastOneErrorMatchingPattern("strictly restricted to aconfig internal testing")
+		android.GroupFixturePreparers(
+			PrepareForTestWithAconfigBuildComponents,
+			android.FixtureAddTextFile("frameworks/base/Android.bp", bp),
+			android.FixtureAddTextFile("frameworks/base/foo.aconfig", ""),
+			android.FixtureAddTextFile("frameworks/base/foo.textproto", ""),
+		).
+			ExtendWithErrorHandler(errorHandler).
+			RunTest(t)
+	})
+}
+
+func TestAconfigDeclarationsOutputFileProducer(t *testing.T) {
+	bp := `
+		aconfig_declarations {
+			name: "module_name",
+			package: "com.example.package",
+			container: "com.android.foo",
+			srcs: [
+				"foo.aconfig",
+			],
+		}
+
+		filegroup {
+			name: "my_filegroup",
+			srcs: [
+				":module_name",
+			],
+		}
+	`
+	android.GroupFixturePreparers(
+		PrepareForTestWithAconfigBuildComponents,
+		android.PrepareForTestWithFilegroup,
+	).
+		ExtendWithErrorHandler(android.FixtureExpectsNoErrors).
+		RunTestWithBp(t, bp)
+}
+
+func TestExportedJavaAconfigLibrary(t *testing.T) {
+	bp := `
+		aconfig_declarations {
+			name: "module_name",
+			package: "com.example.package",
+			container: "com.android.foo",
+			srcs: [
+				"foo.aconfig",
+			],
+		}
+	`
+	result := runTest(t, android.FixtureExpectsNoErrors, bp)
+
+	singleton := result.SingletonForTests(t, "exported_java_aconfig_library")
+
+	var srcJarOutput android.TestingBuildParams
+	found := false
+	for _, out := range singleton.AllOutputs() {
+		if strings.HasSuffix(out, "module_name.aconfig.srcjar") {
+			srcJarOutput = singleton.Output(out)
+			found = true
+			break
+		}
+	}
+	android.AssertBoolEquals(t, "found srcjar output", true, found)
+	android.AssertStringEquals(t, "package arg", srcJarOutput.Args["package"], "com.example.package")
 }

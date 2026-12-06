@@ -29,13 +29,14 @@ var _ android.ImageInterface = (*Module)(nil)
 type ImageVariantType string
 
 const (
-	coreImageVariant          ImageVariantType = "core"
-	vendorImageVariant        ImageVariantType = "vendor"
-	productImageVariant       ImageVariantType = "product"
-	ramdiskImageVariant       ImageVariantType = "ramdisk"
-	vendorRamdiskImageVariant ImageVariantType = "vendor_ramdisk"
-	recoveryImageVariant      ImageVariantType = "recovery"
-	hostImageVariant          ImageVariantType = "host"
+	coreImageVariant               ImageVariantType = "core"
+	vendorImageVariant             ImageVariantType = "vendor"
+	productImageVariant            ImageVariantType = "product"
+	ramdiskImageVariant            ImageVariantType = "ramdisk"
+	vendorRamdiskImageVariant      ImageVariantType = "vendor_ramdisk"
+	otaRecoveryRamdiskImageVariant ImageVariantType = "ota_recovery_ramdisk"
+	recoveryImageVariant           ImageVariantType = "recovery"
+	hostImageVariant               ImageVariantType = "host"
 )
 
 const (
@@ -62,6 +63,10 @@ func (ctx *moduleContextImpl) inRamdisk() bool {
 
 func (ctx *moduleContextImpl) inVendorRamdisk() bool {
 	return ctx.mod.InVendorRamdisk()
+}
+
+func (ctx *moduleContextImpl) inOtaRecoveryRamdisk() bool {
+	return ctx.mod.InOtaRecoveryRamdisk()
 }
 
 func (ctx *moduleContextImpl) inRecovery() bool {
@@ -131,6 +136,10 @@ func (c *Module) InVendorRamdisk() bool {
 	return c.ModuleBase.InVendorRamdisk() || c.ModuleBase.InstallInVendorRamdisk()
 }
 
+func (c *Module) InOtaRecoveryRamdisk() bool {
+	return c.ModuleBase.InOtaRecoveryRamdisk() || c.ModuleBase.InstallInOtaRecoveryRamdisk()
+}
+
 func (c *Module) InRecovery() bool {
 	return c.ModuleBase.InRecovery() || c.ModuleBase.InstallInRecovery()
 }
@@ -141,6 +150,10 @@ func (c *Module) OnlyInRamdisk() bool {
 
 func (c *Module) OnlyInVendorRamdisk() bool {
 	return c.ModuleBase.InstallInVendorRamdisk()
+}
+
+func (c *Module) OnlyInOtaRecoveryRamdisk() bool {
+	return c.ModuleBase.InstallInOtaRecoveryRamdisk()
 }
 
 func (c *Module) OnlyInRecovery() bool {
@@ -173,6 +186,12 @@ type ImageMutatableModule interface {
 	// VendorRamdiskAvailable returns true if this module is available on the vendor ramdisk image.
 	VendorRamdiskAvailable() bool
 
+	// OtaRecoveryRamdiskAvailable returns true if this module is available on the ota recovery ramdisk image.
+	OtaRecoveryRamdiskAvailable() bool
+
+	// OtaRecoveryRamdiskAvailableSet returns true if the ota_recovery_ramdisk_available property is explicitly set.
+	OtaRecoveryRamdiskAvailableSet() bool
+
 	// IsSnapshotPrebuilt returns true if this module is a snapshot prebuilt.
 	IsSnapshotPrebuilt() bool
 
@@ -190,6 +209,9 @@ type ImageMutatableModule interface {
 
 	// SetVendorRamdiskVariantNeeded sets whether the Vendor Ramdisk Variant is needed.
 	SetVendorRamdiskVariantNeeded(b bool)
+
+	// SetOtaRecoveryRamdiskVariantNeeded sets whether the Ota Recovery Ramdisk Variant is needed.
+	SetOtaRecoveryRamdiskVariantNeeded(b bool)
 
 	// SetRecoveryVariantNeeded sets whether the Recovery Variant is needed.
 	SetRecoveryVariantNeeded(b bool)
@@ -232,6 +254,14 @@ func (m *Module) VendorRamdiskAvailable() bool {
 	return Bool(m.Properties.Vendor_ramdisk_available)
 }
 
+func (m *Module) OtaRecoveryRamdiskAvailable() bool {
+	return Bool(m.Properties.Ota_recovery_ramdisk_available)
+}
+
+func (m *Module) OtaRecoveryRamdiskAvailableSet() bool {
+	return m.Properties.Ota_recovery_ramdisk_available != nil
+}
+
 func (m *Module) AndroidModuleBase() *android.ModuleBase {
 	return &m.ModuleBase
 }
@@ -254,6 +284,10 @@ func (m *Module) SetRamdiskVariantNeeded(b bool) {
 
 func (m *Module) SetVendorRamdiskVariantNeeded(b bool) {
 	m.Properties.VendorRamdiskVariantNeeded = b
+}
+
+func (m *Module) SetOtaRecoveryRamdiskVariantNeeded(b bool) {
+	m.Properties.OtaRecoveryRamdiskVariantNeeded = b
 }
 
 func (m *Module) SetRecoveryVariantNeeded(b bool) {
@@ -329,6 +363,7 @@ func MutateImage(mctx android.ImageInterfaceContext, m ImageMutatableModule) {
 	var coreVariantNeeded bool = false
 	var ramdiskVariantNeeded bool = false
 	var vendorRamdiskVariantNeeded bool = false
+	var otaRecoveryRamdiskVariantNeeded bool = false
 	var recoveryVariantNeeded bool = false
 
 	if m.NeedsLlndkVariants() {
@@ -403,6 +438,21 @@ func MutateImage(mctx android.ImageInterfaceContext, m ImageMutatableModule) {
 		coreVariantNeeded = false
 	}
 
+	// Hybrid Logic for ota_recovery_ramdisk:
+	// 1. Explicit property or partition inclusion takes precedence.
+	// 2. Inherit recovery availability for first-class citizen support (libraries/headers/objects).
+	// 3. DO NOT inherit from 'recovery: true' (specialized recovery-only code).
+	if m.OtaRecoveryRamdiskAvailableSet() {
+		otaRecoveryRamdiskVariantNeeded = m.OtaRecoveryRamdiskAvailable()
+	} else if m.RecoveryAvailable() && !m.AndroidModuleBase().InstallInRecovery() {
+		otaRecoveryRamdiskVariantNeeded = true
+	}
+
+	if m.AndroidModuleBase().InstallInOtaRecoveryRamdisk() {
+		otaRecoveryRamdiskVariantNeeded = true
+		coreVariantNeeded = false
+	}
+
 	if m.RecoveryAvailable() {
 		recoveryVariantNeeded = true
 	}
@@ -414,6 +464,7 @@ func MutateImage(mctx android.ImageInterfaceContext, m ImageMutatableModule) {
 
 	m.SetRamdiskVariantNeeded(ramdiskVariantNeeded)
 	m.SetVendorRamdiskVariantNeeded(vendorRamdiskVariantNeeded)
+	m.SetOtaRecoveryRamdiskVariantNeeded(otaRecoveryRamdiskVariantNeeded)
 	m.SetRecoveryVariantNeeded(recoveryVariantNeeded)
 	m.SetCoreVariantNeeded(coreVariantNeeded)
 	m.SetProductVariantNeeded(productVariantNeeded)
@@ -421,7 +472,9 @@ func MutateImage(mctx android.ImageInterfaceContext, m ImageMutatableModule) {
 
 	// Disable the module if no variants are needed.
 	if !ramdiskVariantNeeded &&
+		!vendorRamdiskVariantNeeded &&
 		!recoveryVariantNeeded &&
+		!otaRecoveryRamdiskVariantNeeded &&
 		!coreVariantNeeded &&
 		!productVariantNeeded &&
 		!vendorVariantNeeded &&
@@ -448,6 +501,10 @@ func (c *Module) RamdiskVariantNeeded(ctx android.ImageInterfaceContext) bool {
 
 func (c *Module) VendorRamdiskVariantNeeded(ctx android.ImageInterfaceContext) bool {
 	return c.Properties.VendorRamdiskVariantNeeded
+}
+
+func (c *Module) OtaRecoveryRamdiskVariantNeeded(ctx android.ImageInterfaceContext) bool {
+	return c.Properties.OtaRecoveryRamdiskVariantNeeded
 }
 
 func (c *Module) DebugRamdiskVariantNeeded(ctx android.ImageInterfaceContext) bool {
@@ -506,6 +563,26 @@ func squashVendorRamdiskSrcs(m *Module) {
 	}
 }
 
+func squashOtaRecoveryRamdiskSrcs(m *Module) {
+	if lib, ok := m.compiler.(*libraryDecorator); ok {
+		otaSrcs := lib.baseCompiler.Properties.Target.Ota_recovery_ramdisk.Srcs
+		otaExcludeSrcs := lib.baseCompiler.Properties.Target.Ota_recovery_ramdisk.Exclude_srcs
+		otaExcludeGen := lib.baseCompiler.Properties.Target.Ota_recovery_ramdisk.Exclude_generated_sources
+
+		if len(otaSrcs) == 0 && len(otaExcludeSrcs) == 0 && len(otaExcludeGen) == 0 {
+			lib.baseCompiler.Properties.Srcs.AppendSimpleValue(lib.baseCompiler.Properties.Target.Recovery.Srcs)
+			lib.baseCompiler.Properties.Exclude_srcs.AppendSimpleValue(lib.baseCompiler.Properties.Target.Recovery.Exclude_srcs)
+			lib.baseCompiler.Properties.Exclude_generated_sources = append(lib.baseCompiler.Properties.Exclude_generated_sources,
+				lib.baseCompiler.Properties.Target.Recovery.Exclude_generated_sources...)
+		} else {
+			lib.baseCompiler.Properties.Srcs.AppendSimpleValue(otaSrcs)
+			lib.baseCompiler.Properties.Exclude_srcs.AppendSimpleValue(otaExcludeSrcs)
+			lib.baseCompiler.Properties.Exclude_generated_sources = append(lib.baseCompiler.Properties.Exclude_generated_sources,
+				otaExcludeGen...)
+		}
+	}
+}
+
 func squashRamdiskSrcs(m *Module) {
 	if lib, ok := m.compiler.(*libraryDecorator); ok {
 		lib.baseCompiler.Properties.Exclude_srcs.AppendSimpleValue(lib.baseCompiler.Properties.Target.Ramdisk.Exclude_srcs)
@@ -519,6 +596,10 @@ func (c *Module) SetImageVariation(ctx android.ImageInterfaceContext, variant st
 	} else if variant == android.VendorRamdiskVariation {
 		c.MakeAsPlatform()
 		squashVendorRamdiskSrcs(c)
+	} else if variant == android.OtaRecoveryRamdiskVariation {
+		c.Properties.ImageVariation = android.OtaRecoveryRamdiskVariation
+		c.MakeAsPlatform()
+		squashOtaRecoveryRamdiskSrcs(c)
 	} else if variant == android.RecoveryVariation {
 		c.MakeAsPlatform()
 		squashRecoverySrcs(c)

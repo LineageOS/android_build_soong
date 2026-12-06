@@ -141,6 +141,8 @@ func (this *CcAtomslogLibraryCallbacks) GeneratorDeps(ctx cc.DepsContext, deps c
 		this.properties.Proto_srcs = append(protoSrcs, protoDepSrcs...)
 	}
 
+	ctx.AddHostToolDependencies("stats-log-api-gen", "sbox")
+
 	return deps
 }
 
@@ -183,9 +185,9 @@ func (this *CcAtomslogLibraryCallbacks) GeneratorBuildActions(ctx cc.ModuleConte
 		ctx.PropertyErrorf("namespace", "can't be empty")
 	}
 
-	ruleBuilder := android.NewRuleBuilder(pctx, ctx).SandboxDisabled().Sbox(this.genCppDir, android.PathForModuleOut(ctx, "cc.sbox.textproto"))
-	ruleBuilder.Command().Text("rm -rf").OutputDir("include")
-	ruleBuilder.Command().Text("mkdir -p").OutputDir("include")
+	ruleBuilder := android.NewRuleBuilder(pctx, ctx).Sbox(this.genCppDir, android.PathForModuleOut(ctx, "cc.sbox.textproto"))
+	ruleBuilder.Command().BuiltTool("rm").Text("-rf").OutputDir("include")
+	ruleBuilder.Command().BuiltTool("mkdir").Text("-p").OutputDir("include")
 	hdrGenCmd := ruleBuilder.Command().BuiltTool("stats-log-api-gen").
 		FlagWithOutput("--header ", this.genIncludeDir.Join(ctx, this.basename+".h")).
 		FlagWithArg("--namespace ", cppNamespace).

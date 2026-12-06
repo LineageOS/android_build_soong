@@ -23,16 +23,8 @@ import (
 	"android/soong/android"
 )
 
-func testGenruleContext(config android.Config) *android.TestContext {
-	ctx := android.NewTestArchContext(config)
-	ctx.RegisterModuleType("cc_genrule", GenRuleFactory)
-	ctx.Register()
-
-	return ctx
-}
-
 func TestArchGenruleCmd(t *testing.T) {
-	fs := map[string][]byte{
+	fs := android.MockFS{
 		"tool": nil,
 		"foo":  nil,
 		"bar":  nil,
@@ -53,27 +45,20 @@ func TestArchGenruleCmd(t *testing.T) {
 					},
 				}
 			`
-	config := android.TestArchConfig(t.TempDir(), nil, bp, fs)
+	result := android.GroupFixturePreparers(
+		PrepareForIntegrationTestWithCc,
+		fs.AddToFixture(),
+	).RunTestWithBp(t, bp)
 
-	ctx := testGenruleContext(config)
-
-	_, errs := ctx.ParseFileList(".", []string{"Android.bp"})
-	if errs == nil {
-		_, errs = ctx.PrepareBuildActions(config)
-	}
-	if errs != nil {
-		t.Fatal(errs)
-	}
-
-	gen := ctx.ModuleForTests(t, "gen", "android_arm_armv7-a-neon").Output("out_arm")
+	gen := result.ModuleForTests(t, "gen", "android_arm_armv7-a-neon").Output("out_arm")
 	expected := []string{"foo"}
-	if !reflect.DeepEqual(expected, gen.Implicits.Strings()[:len(expected)]) {
+	if !android.IsSubsetOf(expected, gen.Implicits.Strings()) {
 		t.Errorf(`want arm inputs %v, got %v`, expected, gen.Implicits.Strings())
 	}
 
-	gen = ctx.ModuleForTests(t, "gen", "android_arm64_armv8-a").Output("out_arm")
+	gen = result.ModuleForTests(t, "gen", "android_arm64_armv8-a").Output("out_arm")
 	expected = []string{"bar"}
-	if !reflect.DeepEqual(expected, gen.Implicits.Strings()[:len(expected)]) {
+	if !android.IsSubsetOf(expected, gen.Implicits.Strings()) {
 		t.Errorf(`want arm64 inputs %v, got %v`, expected, gen.Implicits.Strings())
 	}
 }

@@ -65,7 +65,7 @@ func createTestFiles(t *testing.T, tmpDir string, files []testFileData) {
 
 // setupTestEnv creates a temporary directory structure for testing.
 // It returns the path to the temp directory and a cleanup function.
-func setupTestEnv(t *testing.T, files []testFileData) (string, func()) {
+func setupTestEnv(t *testing.T, files []testFileData) string {
 	t.Helper()
 	tmpDir, err := os.MkdirTemp("", "build_flag_test")
 	if err != nil {
@@ -116,14 +116,14 @@ func setupTestEnv(t *testing.T, files []testFileData) (string, func()) {
 		t.Fatalf("Failed to change directory: %v", err)
 	}
 
-	cleanup := func() {
+	t.Cleanup(func() {
 		if err := os.Chdir(oldWd); err != nil {
 			t.Errorf("Failed to restore working directory: %v", err)
 		}
 		os.RemoveAll(tmpDir)
-	}
+	})
 
-	return tmpDir, cleanup
+	return tmpDir
 }
 
 func captureStdout(f func() error) (string, error) {
@@ -141,10 +141,9 @@ func captureStdout(f func() error) (string, error) {
 }
 
 func TestGetCommand(t *testing.T) {
-	_, cleanup := setupTestEnv(t, []testFileData{})
-	defer cleanup()
+	setupTestEnv(t, []testFileData{})
 
-	configs, err := rc_lib.ReadReleaseConfigMaps(getGlobalFlags().maps, "trunk_staging", "eng", false, false, false)
+	configs, err := rc_lib.ReadReleaseConfigMaps(getGlobalFlags().maps, "trunk_staging", "eng", false, false, false, false)
 	if err != nil {
 		t.Fatalf("Failed to read release configs: %v", err)
 	}
@@ -160,7 +159,7 @@ func TestGetCommand(t *testing.T) {
 		}
 		expected := "staging_override"
 		if !strings.Contains(out, expected) {
-			t.Errorf("Expected output to contain %q, got %q", expected, out)
+			t.Errorf("got %q, want it to contain %q", out, expected)
 		}
 	})
 
@@ -175,11 +174,11 @@ func TestGetCommand(t *testing.T) {
 		}
 		expected := "RELEASE_TEST_FLAG1 'staging_override'"
 		if !strings.Contains(out, expected) {
-			t.Errorf("Expected output to contain %q, got %q", expected, out)
+			t.Errorf("got %q, want it to contain %q", out, expected)
 		}
 		expected = "RELEASE_TEST_FLAG2 'default_value'"
 		if !strings.Contains(out, expected) {
-			t.Errorf("Expected output to contain %q, got %q", expected, out)
+			t.Errorf("got %q, want it to contain %q", out, expected)
 		}
 	})
 
@@ -194,19 +193,19 @@ func TestGetCommand(t *testing.T) {
 		}
 		expected := "RELEASE_TEST_FLAG1 trunk_staging 'staging_override'"
 		if !strings.Contains(out, expected) {
-			t.Errorf("Expected output to contain %q, got %q", expected, out)
+			t.Errorf("got %q, want it to contain %q", out, expected)
 		}
 		expected = "RELEASE_TEST_FLAG1 trunk         'default_value'"
 		if !strings.Contains(out, expected) {
-			t.Errorf("Expected output to contain %q, got %q", expected, out)
+			t.Errorf("got %q, want it to contain %q", out, expected)
 		}
 		expected = "RELEASE_TEST_FLAG2 trunk_staging 'default_value'"
 		if !strings.Contains(out, expected) {
-			t.Errorf("Expected output to contain %q, got %q", expected, out)
+			t.Errorf("got %q, want it to contain %q", out, expected)
 		}
 		expected = "RELEASE_TEST_FLAG2 trunk         'default_value'"
 		if !strings.Contains(out, expected) {
-			t.Errorf("Expected output to contain %q, got %q", expected, out)
+			t.Errorf("got %q, want it to contain %q", out, expected)
 		}
 	})
 
@@ -222,7 +221,7 @@ func TestGetCommand(t *testing.T) {
 		}
 		expected := "default_value"
 		if !strings.Contains(out, expected) {
-			t.Errorf("Expected output to contain %q, got %q", expected, out)
+			t.Errorf("got %q, want it to contain %q", out, expected)
 		}
 	})
 
@@ -239,7 +238,7 @@ func TestGetCommand(t *testing.T) {
   => "default_value" in build/release/flag_declarations/RELEASE_TEST_FLAG1.textproto
   => "staging_override" in build/release/flag_values/trunk_staging/RELEASE_TEST_FLAG1.textproto`
 		if expectedOut != out {
-			t.Errorf("Bad trace: expected `%s` got `%s`", expectedOut, out)
+			t.Errorf("got:\n%s\nwant:\n%s", out, expectedOut)
 		}
 	})
 
@@ -260,7 +259,7 @@ func flagValueEqualOrError(t *testing.T, valuePath string, expectedValue *rc_pro
 	if !proto.Equal(actualValue, expectedValue) {
 		actual, _ := prototext.Marshal(actualValue)
 		expected, _ := prototext.Marshal(expectedValue)
-		return fmt.Errorf("File content mismatch: expected `%s` got `%s`", expected, actual)
+		return fmt.Errorf("File content mismatch: got %s, want %s", actual, expected)
 	}
 	return nil
 }
@@ -275,6 +274,16 @@ func TestSetArg(t *testing.T) {
 			Name:     "FLAG",
 			Arg:      "FLAG",
 			Expected: nil,
+		},
+		{
+			Name: "FLAG_1=",
+			Arg:  "FLAG_1=",
+			Expected: map[string]string{
+				"dir":      "",
+				"flag":     "FLAG_1",
+				"value":    "",
+				"redacted": "",
+			},
 		},
 		{
 			Name: "FLAG_1=new_value",
@@ -313,7 +322,7 @@ func TestSetArg(t *testing.T) {
 			match := setArgRegexp.FindStringSubmatch(tc.Arg)
 			if match == nil {
 				if tc.Expected != nil {
-					t.Errorf("Expected %q or %q, got %q", "[DIR:]FLAG=VALUE", "[DIR:]FLAG:redacted", tc.Arg)
+					t.Errorf("setArgRegexp.FindStringSubmatch(%q) = nil, want match fields %v", tc.Arg, tc.Expected)
 				}
 				return
 			}
@@ -324,7 +333,7 @@ func TestSetArg(t *testing.T) {
 				}
 			}
 			if !reflect.DeepEqual(reFields, tc.Expected) {
-				t.Errorf("Expected %v, got %v", tc.Expected, reFields)
+				t.Errorf("got %v, want %v", reFields, tc.Expected)
 			}
 		})
 	}
@@ -352,7 +361,7 @@ func runSetCommand(t *testing.T, tmpDir string, rcName string, globFunc func(*Gl
 	if globFunc != nil {
 		globFunc(&globalFlags)
 	}
-	configs, err := rc_lib.ReadReleaseConfigMaps(globalFlags.maps, rcName, "eng", true, false, false)
+	configs, err := rc_lib.ReadReleaseConfigMaps(globalFlags.maps, rcName, "eng", true, false, false, false)
 	if err != nil {
 		return "", fmt.Errorf("Failed to read release configs: %v", err)
 	}
@@ -387,8 +396,7 @@ func TestSetCommand(t *testing.T) {
 		},
 	}
 
-	tmpDir, cleanup := setupTestEnv(t, setFiles)
-	defer cleanup()
+	tmpDir := setupTestEnv(t, setFiles)
 
 	t.Run("Set new flag value", func(t *testing.T) {
 		rcName := "new_release"
@@ -432,6 +440,22 @@ func TestSetCommand(t *testing.T) {
 		expectedValue := &rc_proto.FlagValue{
 			Name:  proto.String("RELEASE_TEST_FLAG1"),
 			Value: &rc_proto.Value{Val: &rc_proto.Value_StringValue{"overwritten"}},
+		}
+		if err = flagValueEqualOrError(t, valuePath, expectedValue); err != nil {
+			t.Fatalf("%s", err)
+		}
+	})
+
+	t.Run("Set empty flag value", func(t *testing.T) {
+		rcName := "empty_value_release"
+		_, err := runSetCommand(t, tmpDir, rcName, nil, "set", "RELEASE_TEST_FLAG1=")
+		if err != nil {
+			t.Fatalf("%s", err)
+		}
+		valuePath := filepath.Join(tmpDir, "build", "release", "flag_values", rcName, "RELEASE_TEST_FLAG1.textproto")
+		expectedValue := &rc_proto.FlagValue{
+			Name:  proto.String("RELEASE_TEST_FLAG1"),
+			Value: &rc_proto.Value{Val: &rc_proto.Value_StringValue{""}},
 		}
 		if err = flagValueEqualOrError(t, valuePath, expectedValue); err != nil {
 			t.Fatalf("%s", err)
@@ -502,6 +526,18 @@ func TestSetCommand(t *testing.T) {
 		expectedValue = &rc_proto.FlagValue{
 			Name:     proto.String("RELEASE_TEST_FLAG1"),
 			Redacted: proto.Bool(true),
+		}
+		if err = flagValueEqualOrError(t, valuePath, expectedValue); err != nil {
+			t.Fatalf("%s", err)
+		}
+
+		_, err = runSetCommand(t, tmpDir, rcName, nil, "set", "RELEASE_TEST_FLAG1", "")
+		if err != nil {
+			t.Fatalf("%s", err)
+		}
+		expectedValue = &rc_proto.FlagValue{
+			Name:  proto.String("RELEASE_TEST_FLAG1"),
+			Value: &rc_proto.Value{Val: &rc_proto.Value_StringValue{""}},
 		}
 		if err = flagValueEqualOrError(t, valuePath, expectedValue); err != nil {
 			t.Fatalf("%s", err)

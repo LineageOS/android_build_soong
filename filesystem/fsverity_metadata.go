@@ -20,28 +20,10 @@ import (
 	"strings"
 
 	"android/soong/android"
+	javaconfig "android/soong/java/config"
 
-	"github.com/google/blueprint"
+	"android/soong/fsverity"
 	"github.com/google/blueprint/proptools"
-)
-
-func init() {
-	pctx.HostBinToolVariable("fsverity_metadata_generator", "fsverity_metadata_generator")
-	pctx.HostBinToolVariable("fsverity_manifest_generator", "fsverity_manifest_generator")
-	pctx.HostBinToolVariable("fsverity", "fsverity")
-}
-
-var (
-	buildFsverityMeta = pctx.AndroidStaticRule("build_fsverity_meta", blueprint.RuleParams{
-		Command:         `$fsverity_metadata_generator --fsverity-path $fsverity --signature none --hash-alg sha256 --output $out $in`,
-		CommandDeps:     []string{"$fsverity_metadata_generator", "$fsverity"},
-		SandboxDisabled: true,
-	})
-	buildFsverityManifest = pctx.AndroidStaticRule("build_fsverity_manifest", blueprint.RuleParams{
-		Command:         `$fsverity_manifest_generator --fsverity-path $fsverity --output $out @$in`,
-		CommandDeps:     []string{"$fsverity_manifest_generator", "$fsverity"},
-		SandboxDisabled: true,
-	})
 )
 
 type fsverityProperties struct {
@@ -65,9 +47,9 @@ type fsveritySrcDest struct {
 func (f *filesystem) writeManifestGeneratorListFile(
 	ctx android.ModuleContext,
 	outputPath android.WritablePath,
-	matchedFiles []fsveritySrcDest,
-	rootDir android.OutputPath,
-	rebasedDir android.OutputPath,
+	matchedFiles []fsverity.FsveritySrcDest,
+	rootDir android.WritableDirectoryPath,
+	rebasedDir android.WritableDirectoryPath,
 ) []android.Path {
 	prefix, err := filepath.Rel(rootDir.String(), rebasedDir.String())
 	if err != nil {
@@ -90,8 +72,8 @@ func (f *filesystem) writeManifestGeneratorListFile(
 	var deps []android.Path
 	var buf strings.Builder
 	for _, spec := range matchedFiles {
-		src := spec.src.String()
-		dst := filepath.Join(prefix, spec.dest)
+		src := spec.Src.String()
+		dst := filepath.Join(prefix, spec.Dest)
 		if strings.Contains(src, ",") {
 			ctx.ModuleErrorf("Path cannot contain a comma: %s", src)
 		}
@@ -102,7 +84,7 @@ func (f *filesystem) writeManifestGeneratorListFile(
 		buf.WriteString(",")
 		buf.WriteString(dst)
 		buf.WriteString("\n")
-		deps = append(deps, spec.src)
+		deps = append(deps, spec.Src)
 	}
 	android.WriteFileRuleVerbatim(ctx, outputPath, buf.String())
 	return deps
@@ -112,102 +94,42 @@ func (f *filesystem) buildFsverityMetadataFiles(
 	ctx android.ModuleContext,
 	builder *android.RuleBuilder,
 	specs map[string]android.PackagingSpec,
-	rootDir android.OutputPath,
-	rebasedDir android.OutputPath,
+	rootDir android.WritableDirectoryPath,
+	rebasedDir android.WritableDirectoryPath,
 	fullInstallPaths *[]FullInstallPathInfo,
 	platformGeneratedFiles *[]string,
 ) {
-	match := func(path string) bool {
-		for _, pattern := range f.properties.Fsverity.Inputs.GetOrDefault(ctx, nil) {
-			if matched, err := filepath.Match(pattern, path); matched {
-				return true
-			} else if err != nil {
-				ctx.PropertyErrorf("fsverity.inputs", "bad pattern %q", pattern)
-				return false
-			}
-		}
-		return false
-	}
-
-	var matchedFiles []android.PackagingSpec
-	var matchedSymlinks []android.PackagingSpec
+	var inputs []fsverity.FsverityInput
 	for _, relPath := range android.SortedKeys(specs) {
-		if match(relPath) {
-			spec := specs[relPath]
-			if spec.SrcPath() != nil {
-				matchedFiles = append(matchedFiles, spec)
-			} else if spec.SymlinkTarget() != "" {
-				matchedSymlinks = append(matchedSymlinks, spec)
-			} else {
-				ctx.ModuleErrorf("Expected a file or symlink for fsverity packaging spec")
-			}
-		}
-	}
-
-	if len(matchedFiles) == 0 && len(matchedSymlinks) == 0 {
-		return
+		ps := specs[relPath]
+		inputs = append(inputs, fsverity.FsverityInput{
+			SrcPath:          ps.SrcPath(),
+			SymlinkTarget:    ps.SymlinkTarget(),
+			RelPathInPackage: ps.RelPathInPackage(),
+		})
 	}
 
 	// STEP 1: generate .fsv_meta
-	var fsverityFileSpecs []fsveritySrcDest
-	for _, spec := range matchedFiles {
-		rel := spec.RelPathInPackage() + ".fsv_meta"
-		outPath := android.PathForModuleOut(ctx, "fsverity/meta_files", rel)
-		destPath := rebasedDir.Join(ctx, rel)
-		// srcPath is copied by CopySpecsToDir()
-		ctx.Build(pctx, android.BuildParams{
-			Rule:   buildFsverityMeta,
-			Input:  spec.SrcPath(),
-			Output: outPath,
-		})
-		builder.Command().Textf("cp").Input(outPath).Output(destPath)
-		f.appendToEntry(ctx, destPath)
-		*fullInstallPaths = append(*fullInstallPaths, FullInstallPathInfo{
-			SourcePath:      destPath,
-			FullInstallPath: android.PathForModuleInPartitionInstall(ctx, f.PartitionType(), rel),
-		})
-		fsverityFileSpecs = append(fsverityFileSpecs, fsveritySrcDest{
-			src:  spec.SrcPath(),
-			dest: spec.RelPathInPackage(),
-		})
+	destFiles, intermediateFiles, fsverityFileSpecs := fsverity.BuildFsverityMetadataFiles(ctx, builder, inputs, rebasedDir, f.properties.Fsverity)
+	if len(destFiles) == 0 {
+		return
 	}
-	for _, spec := range matchedSymlinks {
-		rel := spec.RelPathInPackage() + ".fsv_meta"
-		outPath := android.PathForModuleOut(ctx, "fsverity/meta_files", rel)
-		destPath := rebasedDir.Join(ctx, rel)
-		target := spec.SymlinkTarget() + ".fsv_meta"
-		ctx.Build(pctx, android.BuildParams{
-			Rule:   android.Symlink,
-			Output: outPath,
-			Args: map[string]string{
-				"fromPath": target,
-			},
-		})
-		builder.Command().
-			Textf("cp").
-			Flag(ctx.Config().CpPreserveSymlinksFlags()).
-			Input(outPath).
-			Output(destPath)
+	for i, destPath := range destFiles {
 		f.appendToEntry(ctx, destPath)
+
+		rel, _ := filepath.Rel(rebasedDir.String(), destPath.String())
+		// Decoupled installation source path:
+		// We set SourcePath to intermediateFiles[i] (the original intermediate output file)
+		// rather than destPath (the staging file). This ensures that downstream installation copy rules
+		// depend on the intermediate files (which are valid explicit Ninja targets), bypassing the
+		// staging directory tree. This resolves the conflict between Siso's strict directory ownership
+		// rules and Soong's dangling Ninja dependency checks.
+		fullInstallPath := android.PathForModuleInPartitionInstall(ctx, f.PartitionType(), rel)
 		*fullInstallPaths = append(*fullInstallPaths, FullInstallPathInfo{
-			SymlinkTarget:   target,
-			FullInstallPath: android.PathForModuleInPartitionInstall(ctx, f.PartitionType(), rel),
+			SourcePath:      intermediateFiles[i],
+			FullInstallPath: fullInstallPath,
 		})
-		// The fsverity manifest tool needs to actually look at the symlink. But symlink
-		// packagingSpecs are not actually created on disk, at least until the staging dir is
-		// built for the partition. Create a fake one now so the tool can see it.
-		realizedSymlink := android.PathForModuleOut(ctx, "fsverity/realized_symlinks", spec.RelPathInPackage())
-		ctx.Build(pctx, android.BuildParams{
-			Rule:   android.Symlink,
-			Output: realizedSymlink,
-			Args: map[string]string{
-				"fromPath": spec.SymlinkTarget(),
-			},
-		})
-		fsverityFileSpecs = append(fsverityFileSpecs, fsveritySrcDest{
-			src:  realizedSymlink,
-			dest: spec.RelPathInPackage(),
-		})
+		*platformGeneratedFiles = append(*platformGeneratedFiles, fullInstallPath.String())
 	}
 
 	// STEP 2: generate signed BuildManifest.apk
@@ -215,12 +137,7 @@ func (f *filesystem) buildFsverityMetadataFiles(
 	manifestGeneratorListPath := android.PathForModuleOut(ctx, "fsverity/fsverity_manifest.list")
 	manifestDeps := f.writeManifestGeneratorListFile(ctx, manifestGeneratorListPath, fsverityFileSpecs, rootDir, rebasedDir)
 	manifestPbPath := android.PathForModuleOut(ctx, "fsverity/build_manifest.pb")
-	ctx.Build(pctx, android.BuildParams{
-		Rule:      buildFsverityManifest,
-		Input:     manifestGeneratorListPath,
-		Implicits: manifestDeps,
-		Output:    manifestPbPath,
-	})
+	fsverity.BuildManifest(ctx, manifestPbPath, manifestGeneratorListPath, manifestDeps)
 
 	// STEP 2-2: generate BuildManifest.apk (unsigned)
 	apkNameSuffix := ""
@@ -238,17 +155,15 @@ func (f *filesystem) buildFsverityMetadataFiles(
 		minSdkVersion = ctx.Config().PlatformSdkVersion().String()
 	}
 
-	apkBuilder := android.NewRuleBuilder(pctx, ctx).SandboxDisabled()
+	apkBuilder := android.NewRuleBuilder(pctx, ctx)
 
 	// aapt2 doesn't support adding individual asset files. Create a temp directory to hold asset
 	// files and pass it to aapt2.
 	tmpAssetDir := android.PathForModuleOut(ctx, "fsverity/tmp_asset_dir")
 	stagedManifestPbPath := tmpAssetDir.Join(ctx, "build_manifest.pb")
-	apkBuilder.Command().
-		Text("rm -rf").Text(tmpAssetDir.String()).
-		Text("&&").
-		Text("mkdir -p").Text(tmpAssetDir.String())
-	apkBuilder.Command().Text("cp").Input(manifestPbPath).Output(stagedManifestPbPath)
+	apkBuilder.Command().BuiltTool("rm").Flag("-rf").Text(tmpAssetDir.String())
+	apkBuilder.Command().BuiltTool("mkdir").Flag("-p").Text(tmpAssetDir.String())
+	apkBuilder.Command().BuiltTool("cp").Input(manifestPbPath).Output(stagedManifestPbPath)
 
 	unsignedApkCommand := apkBuilder.Command().
 		BuiltTool("aapt2").
@@ -268,17 +183,21 @@ func (f *filesystem) buildFsverityMetadataFiles(
 	// STEP 2-3: sign BuildManifest.apk
 	pemPath, keyPath := ctx.Config().DefaultAppCertificate(ctx)
 	apkBuilder.Command().
+		// apksigner is a shell script that needs java and standard tools (dirname, basename) in PATH.
+		// Prepend them to PATH so apksigner can find them in the minimal sandbox.
+		Text("export PATH="+javaconfig.JavaToolchain(ctx).String()+":$PATH").
+		Text("&&").
 		BuiltTool("apksigner").
 		Text("sign").
 		FlagWithArg("--in ", apkPath.String()).
 		FlagWithInput("--cert ", pemPath).
 		FlagWithInput("--key ", keyPath).
 		ImplicitOutput(idsigPath)
-	apkBuilder.Build(fmt.Sprintf("%s_fsverity_apk", ctx.ModuleName()), "build fsverity apk")
+	apkBuilder.Build("fsverity_apk", "build fsverity apk")
 
 	// STEP 2-4: Install the apk into the staging directory
-	installedApkPath := rebasedDir.Join(ctx, "etc", "security", "fsverity", fmt.Sprintf("BuildManifest%s.apk", apkNameSuffix))
-	installedIdsigPath := rebasedDir.Join(ctx, "etc", "security", "fsverity", fmt.Sprintf("BuildManifest%s.apk.idsig", apkNameSuffix))
+	installedApkPath := rebasedDir.JoinFile(ctx, "etc", "security", "fsverity", fmt.Sprintf("BuildManifest%s.apk", apkNameSuffix))
+	installedIdsigPath := rebasedDir.JoinFile(ctx, "etc", "security", "fsverity", fmt.Sprintf("BuildManifest%s.apk.idsig", apkNameSuffix))
 	builder.Command().Text("mkdir -p").Text(filepath.Dir(installedApkPath.String()))
 	builder.Command().Text("cp").Input(apkPath).Text(installedApkPath.String())
 	builder.Command().Text("cp").Input(idsigPath).Text(installedIdsigPath.String())

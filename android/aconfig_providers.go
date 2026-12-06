@@ -26,13 +26,11 @@ import (
 //go:generate go run ../../blueprint/gobtools/codegen
 
 var (
+	aconfig               = pctx.HostTool("aconfig")
 	mergeAconfigFilesRule = pctx.AndroidStaticRule("mergeAconfigFilesRule",
 		blueprint.RuleParams{
-			Command:         `${aconfig} dump --dedup --format protobuf --out $out $flags`,
-			CommandDeps:     []string{"${aconfig}"},
-			SandboxDisabled: true,
+			Command2: blueprint.NewCommand(aconfig, ` dump --dedup --format protobuf --out $out $flags`),
 		}, "flags")
-	_ = pctx.HostBinToolVariable("aconfig", "aconfig")
 )
 
 // Provider published by aconfig_value_set

@@ -132,12 +132,11 @@ func (object *objectLinker) linkerDeps(ctx DepsContext, deps Deps) Deps {
 
 func (object *objectLinker) linkerFlags(ctx ModuleContext, flags Flags) Flags {
 	toolchainLdFlags := ctx.toolchain().ToolchainLdflags()
-	flags.Global.LdFlags = append(flags.Global.LdFlags, toolchainLdFlags.Flags)
-	flags.LdFlagsDeps = append(flags.LdFlagsDeps, toolchainLdFlags.Deps...)
+	flags.Global.LdFlags = flags.Global.LdFlags.Append(toolchainLdFlags)
 
 	if lds := android.OptionalPathForModuleSrc(ctx, object.Properties.Linker_script); lds.Valid() {
-		flags.Local.LdFlags = append(flags.Local.LdFlags, "-Wl,-T,"+lds.String())
-		flags.LdFlagsDeps = append(flags.LdFlagsDeps, lds.Path())
+		flags.Local.LdFlags = flags.Local.LdFlags.AppendNoDeps("-Wl,-T," + lds.String())
+		flags.Local.LdFlags.Deps = append(flags.Local.LdFlags.Deps, lds.Path())
 	}
 	return flags
 }
@@ -189,7 +188,7 @@ func (object *objectLinker) link(ctx ModuleContext,
 			output = input
 		}
 
-		transformObjsToObj(ctx, objs.objFiles, builderFlags, outputAddrSig, flags.LdFlagsDeps)
+		transformObjsToObj(ctx, objs.objFiles, builderFlags, outputAddrSig, nil)
 
 		// ld -r reorders symbols and invalidates the .llvm_addrsig section, which then causes warnings
 		// if the resulting object is used with ld --icf=safe.  Strip the .llvm_addrsig section to

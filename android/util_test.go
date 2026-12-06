@@ -915,3 +915,47 @@ func TestPrettyConcat(t *testing.T) {
 		})
 	}
 }
+
+func TestIndexListPred(t *testing.T) {
+	type local struct {
+		name string
+	}
+	input := []local{{"a"}, {"b"}, {"c"}}
+
+	testcases := []struct {
+		key      string
+		expected int
+	}{
+		{
+			key:      "a",
+			expected: 0,
+		},
+		{
+			key:      "b",
+			expected: 1,
+		},
+		{
+			key:      "c",
+			expected: 2,
+		},
+		{
+			key:      "X",
+			expected: -1,
+		},
+	}
+
+	for _, testCase := range testcases {
+		t.Run(testCase.key, func(t *testing.T) {
+			out := IndexListPred(func(l local) bool {
+				return l.name == testCase.key
+			}, input)
+			if out != testCase.expected {
+				t.Errorf("incorrect output:")
+				t.Errorf("       key: %#v", testCase.key)
+				t.Errorf("     input: %#v", input)
+				t.Errorf("  expected: %#v", testCase.expected)
+				t.Errorf("       got: %#v", out)
+			}
+		})
+	}
+}

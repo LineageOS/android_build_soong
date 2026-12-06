@@ -1,0 +1,6 @@
+# Jarjar rules to remove stub-annotations classes from the compiled stubs jar.
+# These annotations are compiled from source to avoid circular dependencies
+# and compilation failures under Java 9+ when system_modules is "none",
+# but they must be removed from the final jar to avoid duplicate class conflicts.
+zap android.annotation.**
+zap androidx.annotation.**

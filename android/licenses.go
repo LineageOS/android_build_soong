@@ -292,6 +292,8 @@ type LicensesInfo struct {
 
 func init() {
 	RegisterMakeVarsProvider(pctx, licensesMakeVarsProvider)
+
+	AddMandatoryTargets("htmlnotice")
 }
 
 func licensesMakeVarsProvider(ctx MakeVarsContext) {

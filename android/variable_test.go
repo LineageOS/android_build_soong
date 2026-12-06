@@ -365,3 +365,46 @@ func TestProductVariablesArch(t *testing.T) {
 	want := []string{"module", "arm64"}
 	AssertDeepEquals(t, "foo", want, foo.properties.Foo)
 }
+
+// Test that product variables are not applied directly to defaults modules.
+// Product variables from a defaults module are merged into the target modules
+// during the defaults-application phase. Thus, when VariableMutator runs on the
+// final modules, the inherited product variables are already present.
+// If VariableMutator were to also apply them to the defaults module, they could
+// be applied twice to the target module.
+func TestProductVariablesWithDefaults_NotAppliedToDefaults(t *testing.T) {
+	bp := `
+		defaults {
+			name: "libdefaults",
+			product_variables: {
+				eng: {
+					foo: ["bar"],
+				},
+			},
+		}
+	`
+
+	result := GroupFixturePreparers(
+		FixtureModifyProductVariables(func(variables FixtureProductVariables) {
+			variables.Eng = boolPtr(true)
+		}),
+		PrepareForTestWithDefaults,
+		PrepareForTestWithVariables,
+		FixtureRegisterWithContext(func(ctx RegistrationContext) {
+			ctx.RegisterModuleType("defaults", productVariablesDefaultsTestDefaultsFactory)
+		}),
+		FixtureWithRootAndroidBp(bp),
+	).RunTest(t)
+
+	libdefaults := result.ModuleForTests(t, "libdefaults", "").Module()
+	found := false
+	for _, p := range libdefaults.GetProperties() {
+		if pv, ok := p.(*productVariablesDefaultsTestProperties); ok {
+			AssertDeepEquals(t, "libdefaults foo", []string(nil), pv.Foo)
+			found = true
+		}
+	}
+	if !found {
+		t.Errorf("failed to find productVariablesDefaultsTestProperties in libdefaults")
+	}
+}

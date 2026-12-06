@@ -50,6 +50,21 @@ func init() {
 func (r PythonLibraryInfo) Encode(ctx gobtools.EncContext, buf *bytes.Buffer) error {
 	var err error
 
+	if r.DirectSrcFiles == nil {
+		if err = gobtools.EncodeInt(buf, -1); err != nil {
+			return err
+		}
+	} else {
+		if err = gobtools.EncodeInt(buf, len(r.DirectSrcFiles)); err != nil {
+			return err
+		}
+		for val1 := 0; val1 < len(r.DirectSrcFiles); val1++ {
+			if err = gobtools.EncodeInterface(ctx, buf, r.DirectSrcFiles[val1]); err != nil {
+				return err
+			}
+		}
+	}
+
 	if err = r.SrcsPathMappings.Encode(ctx, buf); err != nil {
 		return err
 	}
@@ -73,117 +88,180 @@ func (r PythonLibraryInfo) Encode(ctx gobtools.EncContext, buf *bytes.Buffer) er
 	if err = r.BundleSharedLibs.EncodeInterface(ctx, buf); err != nil {
 		return err
 	}
+
+	if err = r.PyiStubsZip.EncodeInterface(ctx, buf); err != nil {
+		return err
+	}
 	return err
 }
 
 func (r PythonLibraryInfo) CustomHash(hasher *proptools.Hasher) error {
 	hasher.WriteString(":python.PythonLibraryInfo")
-	hasher.WriteInt(6)
-	val2 := func(hasher *proptools.Hasher, val1 pathMapping) error {
-		if err := val1.CustomHash(hasher); err != nil {
-			return err
-		}
-		return nil
-	}
-	if err := r.SrcsPathMappings.Hash(hasher, "pathMapping", val2); err != nil {
-		return err
-	}
-	val4 := func(hasher *proptools.Hasher, val3 pathMapping) error {
-		if err := val3.CustomHash(hasher); err != nil {
-			return err
-		}
-		return nil
-	}
-	if err := r.DataPathMappings.Hash(hasher, "pathMapping", val4); err != nil {
-		return err
-	}
-	val9 := func(hasher *proptools.Hasher, val5 android.Path) error {
-		hasher.WriteString(":python.android.Path")
-		val6 := val5 == nil
-		if val6 {
+	hasher.WriteInt(8)
+	hasher.WriteString(":python.android.Paths")
+	hasher.WriteString(":.[]Path")
+	hasher.WriteInt(len(r.DirectSrcFiles))
+	for val1 := 0; val1 < len(r.DirectSrcFiles); val1++ {
+		hasher.WriteString("android/soong/android:android.Path")
+		val2 := r.DirectSrcFiles[val1] == nil
+		if val2 {
 			hasher.WriteByte(0)
 		} else {
-			if v := reflect.ValueOf(val5); v.Kind() == reflect.Ptr {
+			if v := reflect.ValueOf(r.DirectSrcFiles[val1]); v.Kind() == reflect.Ptr {
 				if v.IsNil() {
 					panic(fmt.Errorf("nil pointer is not supported in interface"))
 				} else {
-					val7 := val5 == nil
-					if val7 {
+					val3 := r.DirectSrcFiles[val1] == nil
+					if val3 {
 						hasher.WriteByte(0)
 					} else {
-						val8 := func(hasher *proptools.Hasher) error { return val5.(proptools.CustomHash).CustomHash(hasher) }
-						if err := proptools.HashReference(hasher, uintptr(v.Pointer()), val8); err != nil {
+						val4 := func(hasher *proptools.Hasher) error {
+							return r.DirectSrcFiles[val1].(proptools.CustomHash).CustomHash(hasher)
+						}
+						if err := proptools.HashReference(hasher, uintptr(v.Pointer()), val4); err != nil {
 							return err
 						}
 					}
 				}
 			} else {
-				val5.(proptools.CustomHash).CustomHash(hasher)
+				r.DirectSrcFiles[val1].(proptools.CustomHash).CustomHash(hasher)
 			}
+		}
+	}
+	val6 := func(hasher *proptools.Hasher, val5 pathMapping) error {
+		if err := val5.CustomHash(hasher); err != nil {
+			return err
 		}
 		return nil
 	}
-	if err := r.SrcsZip.Hash(hasher, "android.Path", val9); err != nil {
+	if err := r.SrcsPathMappings.Hash(hasher, "pathMapping", val6); err != nil {
 		return err
 	}
-	val14 := func(hasher *proptools.Hasher, val10 android.Path) error {
+	val8 := func(hasher *proptools.Hasher, val7 pathMapping) error {
+		if err := val7.CustomHash(hasher); err != nil {
+			return err
+		}
+		return nil
+	}
+	if err := r.DataPathMappings.Hash(hasher, "pathMapping", val8); err != nil {
+		return err
+	}
+	val13 := func(hasher *proptools.Hasher, val9 android.Path) error {
 		hasher.WriteString(":python.android.Path")
-		val11 := val10 == nil
-		if val11 {
+		val10 := val9 == nil
+		if val10 {
 			hasher.WriteByte(0)
 		} else {
-			if v := reflect.ValueOf(val10); v.Kind() == reflect.Ptr {
+			if v := reflect.ValueOf(val9); v.Kind() == reflect.Ptr {
 				if v.IsNil() {
 					panic(fmt.Errorf("nil pointer is not supported in interface"))
 				} else {
-					val12 := val10 == nil
-					if val12 {
+					val11 := val9 == nil
+					if val11 {
 						hasher.WriteByte(0)
 					} else {
-						val13 := func(hasher *proptools.Hasher) error { return val10.(proptools.CustomHash).CustomHash(hasher) }
-						if err := proptools.HashReference(hasher, uintptr(v.Pointer()), val13); err != nil {
+						val12 := func(hasher *proptools.Hasher) error { return val9.(proptools.CustomHash).CustomHash(hasher) }
+						if err := proptools.HashReference(hasher, uintptr(v.Pointer()), val12); err != nil {
 							return err
 						}
 					}
 				}
 			} else {
-				val10.(proptools.CustomHash).CustomHash(hasher)
+				val9.(proptools.CustomHash).CustomHash(hasher)
 			}
 		}
 		return nil
 	}
-	if err := r.PrecompiledSrcsZip.Hash(hasher, "android.Path", val14); err != nil {
+	if err := r.SrcsZip.Hash(hasher, "android.Path", val13); err != nil {
+		return err
+	}
+	val18 := func(hasher *proptools.Hasher, val14 android.Path) error {
+		hasher.WriteString(":python.android.Path")
+		val15 := val14 == nil
+		if val15 {
+			hasher.WriteByte(0)
+		} else {
+			if v := reflect.ValueOf(val14); v.Kind() == reflect.Ptr {
+				if v.IsNil() {
+					panic(fmt.Errorf("nil pointer is not supported in interface"))
+				} else {
+					val16 := val14 == nil
+					if val16 {
+						hasher.WriteByte(0)
+					} else {
+						val17 := func(hasher *proptools.Hasher) error { return val14.(proptools.CustomHash).CustomHash(hasher) }
+						if err := proptools.HashReference(hasher, uintptr(v.Pointer()), val17); err != nil {
+							return err
+						}
+					}
+				}
+			} else {
+				val14.(proptools.CustomHash).CustomHash(hasher)
+			}
+		}
+		return nil
+	}
+	if err := r.PrecompiledSrcsZip.Hash(hasher, "android.Path", val18); err != nil {
 		return err
 	}
 	hasher.WriteString(":.string")
 	hasher.WriteString(r.PkgPath)
-	val19 := func(hasher *proptools.Hasher, val15 android.Path) error {
+	val23 := func(hasher *proptools.Hasher, val19 android.Path) error {
 		hasher.WriteString(":python.android.Path")
-		val16 := val15 == nil
-		if val16 {
+		val20 := val19 == nil
+		if val20 {
 			hasher.WriteByte(0)
 		} else {
-			if v := reflect.ValueOf(val15); v.Kind() == reflect.Ptr {
+			if v := reflect.ValueOf(val19); v.Kind() == reflect.Ptr {
 				if v.IsNil() {
 					panic(fmt.Errorf("nil pointer is not supported in interface"))
 				} else {
-					val17 := val15 == nil
-					if val17 {
+					val21 := val19 == nil
+					if val21 {
 						hasher.WriteByte(0)
 					} else {
-						val18 := func(hasher *proptools.Hasher) error { return val15.(proptools.CustomHash).CustomHash(hasher) }
-						if err := proptools.HashReference(hasher, uintptr(v.Pointer()), val18); err != nil {
+						val22 := func(hasher *proptools.Hasher) error { return val19.(proptools.CustomHash).CustomHash(hasher) }
+						if err := proptools.HashReference(hasher, uintptr(v.Pointer()), val22); err != nil {
 							return err
 						}
 					}
 				}
 			} else {
-				val15.(proptools.CustomHash).CustomHash(hasher)
+				val19.(proptools.CustomHash).CustomHash(hasher)
 			}
 		}
 		return nil
 	}
-	if err := r.BundleSharedLibs.Hash(hasher, "android.Path", val19); err != nil {
+	if err := r.BundleSharedLibs.Hash(hasher, "android.Path", val23); err != nil {
+		return err
+	}
+	val28 := func(hasher *proptools.Hasher, val24 android.Path) error {
+		hasher.WriteString(":python.android.Path")
+		val25 := val24 == nil
+		if val25 {
+			hasher.WriteByte(0)
+		} else {
+			if v := reflect.ValueOf(val24); v.Kind() == reflect.Ptr {
+				if v.IsNil() {
+					panic(fmt.Errorf("nil pointer is not supported in interface"))
+				} else {
+					val26 := val24 == nil
+					if val26 {
+						hasher.WriteByte(0)
+					} else {
+						val27 := func(hasher *proptools.Hasher) error { return val24.(proptools.CustomHash).CustomHash(hasher) }
+						if err := proptools.HashReference(hasher, uintptr(v.Pointer()), val27); err != nil {
+							return err
+						}
+					}
+				}
+			} else {
+				val24.(proptools.CustomHash).CustomHash(hasher)
+			}
+		}
+		return nil
+	}
+	if err := r.PyiStubsZip.Hash(hasher, "android.Path", val28); err != nil {
 		return err
 	}
 	return nil
@@ -191,6 +269,24 @@ func (r PythonLibraryInfo) CustomHash(hasher *proptools.Hasher) error {
 
 func (r *PythonLibraryInfo) Decode(ctx gobtools.EncContext, buf *bytes.Reader) error {
 	var err error
+
+	var val3 int
+	err = gobtools.DecodeInt(buf, &val3)
+	if err != nil {
+		return err
+	}
+	if val3 != -1 {
+		r.DirectSrcFiles = make([]android.Path, val3)
+		for val4 := 0; val4 < int(val3); val4++ {
+			if val6, err := gobtools.DecodeInterface(ctx, buf); err != nil {
+				return err
+			} else if val6 == nil {
+				r.DirectSrcFiles[val4] = nil
+			} else {
+				r.DirectSrcFiles[val4] = val6.(android.Path)
+			}
+		}
+	}
 
 	if err = r.SrcsPathMappings.Decode(ctx, buf); err != nil {
 		return err
@@ -214,6 +310,10 @@ func (r *PythonLibraryInfo) Decode(ctx gobtools.EncContext, buf *bytes.Reader) e
 	}
 
 	if err = r.BundleSharedLibs.DecodeInterface(ctx, buf); err != nil {
+		return err
+	}
+
+	if err = r.PyiStubsZip.DecodeInterface(ctx, buf); err != nil {
 		return err
 	}
 

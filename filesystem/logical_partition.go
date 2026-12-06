@@ -84,7 +84,9 @@ func logicalPartitionFactory() android.Module {
 }
 
 func (l *logicalPartition) DepsMutator(ctx android.BottomUpMutatorContext) {
-	// do nothing
+	ctx.AddHostToolDependencies("img2simg")
+	ctx.AddHostToolDependencies("sparse_img")
+	ctx.AddHostToolDependencies("lpmake")
 }
 
 func (l *logicalPartition) installFileName() string {
@@ -92,7 +94,7 @@ func (l *logicalPartition) installFileName() string {
 }
 
 func (l *logicalPartition) GenerateAndroidBuildActions(ctx android.ModuleContext) {
-	builder := android.NewRuleBuilder(pctx, ctx).SandboxDisabled()
+	builder := android.NewRuleBuilder(pctx, ctx)
 
 	// Sparse the filesystem images and calculate their sizes
 	sparseImages := make(map[string]android.Path)
@@ -151,7 +153,8 @@ func (l *logicalPartition) GenerateAndroidBuildActions(ctx android.ModuleContext
 			// Get size of the partition by reading the -size.txt file
 			var pSize string
 			if size, hasSize := sparseImageSizes[pName]; hasSize {
-				pSize = fmt.Sprintf("$(cat %s)", size)
+				cmd.ImplicitBuiltTool("cat")
+				pSize = fmt.Sprintf("$(cat %s)", cmd.PathForInput(size))
 			} else {
 				pSize = "0"
 			}
@@ -215,8 +218,8 @@ func sparseFilesystem(ctx android.ModuleContext, p partitionProperties, builder 
 	sizeTxt := android.PathForModuleOut(ctx, name+"-size.txt")
 	builder.Temporary(sizeTxt)
 	builder.Command().BuiltTool("sparse_img").Flag("--get_partition_size").Input(sparseImg).
-		Text("| ").Text("tr").FlagWithArg("-d ", "'\n'").
-		Text("> ").Output(sizeTxt)
+		Text("|").BuiltTool("tr").FlagWithArg("-d ", "'\n'").
+		Text(">").Output(sizeTxt)
 
 	return sparseImg, sizeTxt
 }

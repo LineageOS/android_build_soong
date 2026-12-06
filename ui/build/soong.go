@@ -18,14 +18,16 @@ import (
 	"errors"
 	"fmt"
 	"io/fs"
+	"maps"
 	"os"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"strconv"
 	"strings"
-	"sync"
 	"sync/atomic"
 	"time"
+	"unicode"
 
 	"android/soong/ui/tracer"
 
@@ -44,7 +46,6 @@ import (
 
 const (
 	availableEnvFile = "soong.environment.available"
-	usedEnvFile      = "soong.environment.used"
 
 	soongBuildTag      = "build"
 	jsonModuleGraphTag = "modulegraph"
@@ -60,17 +61,131 @@ const (
 var (
 	// Used during parallel update of symlinks in out directory to reflect new
 	// TOP dir.
-	symlinkWg            sync.WaitGroup
+	symlinkWg            shared.WaitGroupWithErrorCollector
 	numFound, numUpdated uint32
 )
 
-func writeEnvironmentFile(_ Context, envFile string, envDeps map[string]string) error {
-	data, err := shared.EnvFileContents(envDeps)
+// Checks if the string is a valid go identifier. This is equivalent to blueprint's definition
+// of an identifier, so it will match the same identifiers as those that can be used in bp files.
+func isGoIdentifier(ident string) bool {
+	for i, r := range ident {
+		valid := r == '_' || unicode.IsLetter(r) || unicode.IsDigit(r) && i > 0
+		if !valid {
+			return false
+		}
+	}
+	return len(ident) > 0
+}
+
+// writeEnvironmentFile dumps the given environment variables into a json file used by soong_build.
+// The environment variables are first filtered to only the ones listed in the usedEnvVarFiles, so
+// that soong_build is only invalidated on changes to relevant environment variables.
+// It will also check the old version of the file and print a message to the user about any environment
+// variables that changed.
+func writeEnvironmentFile(ctx Context, config Config, envFile string, envVars map[string]string, usedEnvVarFiles []string) error {
+	contents, err := makeEnvFileData(envVars, usedEnvVarFiles)
 	if err != nil {
 		return err
 	}
 
-	return os.WriteFile(envFile, data, 0644)
+	data, err := contents.JSON()
+	if err != nil {
+		return err
+	}
+
+	oldContents, err := shared.EnvFromFile(envFile)
+	if errors.Is(err, os.ErrNotExist) {
+		return os.WriteFile(envFile, data, 0644)
+	} else if err != nil {
+		fmt.Printf("%s appears out of date or corrupted, regenerating...\n", envFile)
+		return os.WriteFile(envFile, data, 0644)
+	}
+
+	allEnvs := make([]string, 0, len(oldContents.Entries)+len(contents.Entries))
+	allEnvs = slices.AppendSeq(allEnvs, maps.Keys(oldContents.Entries))
+	allEnvs = slices.AppendSeq(allEnvs, maps.Keys(contents.Entries))
+	slices.Sort(allEnvs)
+	allEnvs = slices.Compact(allEnvs)
+
+	var changed []string
+	for _, env := range allEnvs {
+		v1, ok1 := oldContents.Entries[env]
+		v2, ok2 := contents.Entries[env]
+		if ok1 == ok2 && v1 == v2 {
+			continue
+		}
+		if ok1 && v1 == "" {
+			v1 = "(defined but empty)"
+		}
+		if ok2 && v2 == "" {
+			v2 = "(defined but empty)"
+		}
+		changed = append(changed, fmt.Sprintf("%s (%q -> %q)", env, v1, v2))
+		ctx.Metrics.AddChangedEnvironmentVariable(env)
+	}
+
+	if len(changed) > 0 {
+		fmt.Printf("environment variables changed value:\n")
+		for _, env := range changed {
+			fmt.Printf("   %s\n", env)
+		}
+
+		if config.EnforceNoEnvChanges() {
+			msg := fmt.Sprintf("Reanalysis will run due to environment change: %s", strings.Join(changed, ", "))
+			// Both Error and Fatalf are used because Fatalf cannot write the error message to
+			// error.log.
+			ctx.Status.Error(msg)
+			ctx.Fatalf(msg)
+		}
+	}
+
+	// We only checked for changes in defined environment variables here, but there may also
+	// be changes in the allowed environment variables list, so still use WriteFileIfChanged.
+	return pathtools.WriteFileIfChanged(envFile, data, 0644)
+}
+
+// makeEnvFileData creates an EnvFileData struct from the given environment variables and used
+// environment variable files. It filters the environment variables to only include those listed in
+// the used environment variable files and also checks for any malformed or denied environment
+// variables.
+func makeEnvFileData(envVars map[string]string, usedEnvVarFiles []string) (shared.EnvFileData, error) {
+	var allowed []string
+	for _, f := range usedEnvVarFiles {
+		data, err := os.ReadFile(f)
+		if err != nil {
+			return shared.EnvFileData{}, err
+		}
+		for i, line := range strings.Split(string(data), "\n") {
+			line = strings.TrimSpace(line)
+			if len(line) == 0 || strings.HasPrefix(line, "#") {
+				continue
+			}
+			if !isGoIdentifier(line) {
+				return shared.EnvFileData{}, fmt.Errorf("%s:%d: Environment variables must be valid go identifiers: %q", f, i+1, line)
+			}
+			if shared.DeniedEnv.MatchString(line) {
+				return shared.EnvFileData{}, fmt.Errorf("%s:%d: Environment variable %q is not allowed", f, i+1, line)
+			}
+			allowed = append(allowed, line)
+		}
+	}
+
+	slices.Sort(allowed)
+	allowed = slices.Compact(allowed)
+
+	filteredEnvVars := make(map[string]string)
+	for k, v := range envVars {
+		if slices.Contains(allowed, k) {
+			filteredEnvVars[k] = v
+		}
+	}
+
+	contents := shared.EnvFileData{
+		Entries: filteredEnvVars,
+		Allowed: allowed,
+	}
+
+	return contents, nil
 }
 
 // This uses Android.bp files and various tools to generate <builddir>/build.ninja.
@@ -96,14 +211,15 @@ func writeEnvironmentFile(_ Context, envFile string, envDeps map[string]string) 
 // A tiny struct used to tell Blueprint that it's in bootstrap mode. It would
 // probably be nicer to use a flag in bootstrap.Args instead.
 type BlueprintConfig struct {
-	toolDir                   string
-	soongOutDir               string
-	outDir                    string
-	runGoTests                bool
-	debugCompilation          bool
-	subninjas                 []string
-	primaryBuilderInvocations []bootstrap.PrimaryBuilderInvocation
-	isActionSandboxedBuild    bool
+	toolDir                     string
+	soongOutDir                 string
+	outDir                      string
+	runGoTests                  bool
+	debugCompilation            bool
+	subninjas                   []string
+	primaryBuilderInvocations   []bootstrap.PrimaryBuilderInvocation
+	isActionSandboxedBuild      bool
+	usesExtraDevBuildRbeActions bool
 }
 
 func (c BlueprintConfig) HostToolDir() string {
@@ -142,15 +258,8 @@ func (c BlueprintConfig) IsActionSandboxedBuild() bool {
 	return c.isActionSandboxedBuild
 }
 
-func (c BlueprintConfig) ActionSandboxMetrics() *blueprint.SandboxMetrics {
-	return nil
-}
-
-func environmentArgs(config Config, tag string) []string {
-	return []string{
-		"--available_env", shared.JoinPath(config.SoongOutDir(), availableEnvFile),
-		"--used_env", config.UsedEnvFile(tag),
-	}
+func (c BlueprintConfig) UsesExtraDevBuildRbeActions() bool {
+	return c.usesExtraDevBuildRbeActions
 }
 
 func writeEmptyFile(ctx Context, path string) {
@@ -234,8 +343,9 @@ func (pb PrimaryBuilderFactory) primaryBuilderInvocation(config Config) bootstra
 	var allArgs []string
 	allArgs = append(allArgs, pb.specificArgs...)
 
+	availableEnvFile := pb.config.AvailableEnvFile()
 	allArgs = append(allArgs, commonArgs...)
-	allArgs = append(allArgs, environmentArgs(pb.config, pb.name)...)
+	allArgs = append(allArgs, "--available_env", availableEnvFile)
 	if profileCpu := os.Getenv("SOONG_PROFILE_CPU"); profileCpu != "" {
 		allArgs = append(allArgs, "--cpuprofile", profileCpu+"."+pb.name)
 	}
@@ -244,8 +354,47 @@ func (pb PrimaryBuilderFactory) primaryBuilderInvocation(config Config) bootstra
 	}
 	allArgs = append(allArgs, "Android.bp")
 
+	implicits := []string{
+		pb.output + ".glob_results",
+		availableEnvFile,
+	}
+	if pb.config.partialAnalysisTargetsFromFile != "" {
+		timestamp := pb.config.PartialAnalysisTimestamp()
+		implicits = append(implicits, timestamp)
+		retriggerPartialAnalysis := false
+		if exists, err := fileExists(timestamp); err != nil && !exists {
+			// timestamp does not exist, likely first build.
+			retriggerPartialAnalysis = true
+		} else if exists, err := fileExists(pb.config.PartialAnalysisAvailableModulesFromFile()); err != nil && !exists {
+			// module names from previous partial analysis does not exist, likely first build.
+			retriggerPartialAnalysis = true
+		} else {
+			// retrigger analysis if the requested module could not be found in the partial analysis grah from previous build.
+			availableTargetsData, err := os.ReadFile(pb.config.PartialAnalysisAvailableModulesFromFile())
+			if err != nil {
+				fmt.Errorf("Failed to open partial analysis available modules file %s: %v\n", pb.config.PartialAnalysisAvailableModulesFromFile(), err)
+			}
+			availableTargetsMap := make(map[string]bool)
+			for _, available := range strings.Split(string(availableTargetsData), ",") {
+				availableTargetsMap[available] = true
+			}
+			for _, requested := range config.PartialAnalysisRequestedModulesFromArgs() {
+				if _, exists := availableTargetsMap[requested]; !exists {
+					retriggerPartialAnalysis = true
+					break
+				}
+			}
+		}
+
+		if retriggerPartialAnalysis {
+			if err := os.WriteFile(timestamp, nil, 0666); err != nil {
+				fmt.Errorf("Failed to create partial analysis timestamp file %s: %v", timestamp, err)
+			}
+		}
+	}
+
 	return bootstrap.PrimaryBuilderInvocation{
-		Implicits:   []string{pb.output + ".glob_results"},
+		Implicits:   implicits,
 		Outputs:     []string{pb.output},
 		Args:        allArgs,
 		Description: pb.description,
@@ -311,17 +460,19 @@ func bootstrapBlueprint(ctx Context, config Config) {
 	if config.buildFromSourceStub {
 		mainSoongBuildExtraArgs = append(mainSoongBuildExtraArgs, "--build-from-source-stub")
 	}
-	if config.ensureAllowlistIntegrity {
-		mainSoongBuildExtraArgs = append(mainSoongBuildExtraArgs, "--ensure-allowlist-integrity")
-	}
 	if config.incrementalBuildActions {
 		mainSoongBuildExtraArgs = append(mainSoongBuildExtraArgs, "--incremental-build-actions")
 	}
 	if len(config.partialAnalysisTargets) > 0 {
 		mainSoongBuildExtraArgs = append(mainSoongBuildExtraArgs, fmt.Sprintf("%s=\"%s\"", "--partial-analysis-targets", config.partialAnalysisTargets))
+	} else if config.partialAnalysisTargetsFromFile != "" {
+		mainSoongBuildExtraArgs = append(mainSoongBuildExtraArgs, fmt.Sprintf("%s=\"%s\"", "--partial-analysis-targets-from-file", config.partialAnalysisTargetsFromFile))
 	}
 	if config.incrementalProviderTest {
 		mainSoongBuildExtraArgs = append(mainSoongBuildExtraArgs, "--incremental-provider-test")
+	}
+	if config.checkbuild {
+		mainSoongBuildExtraArgs = append(mainSoongBuildExtraArgs, "--checkbuild")
 	}
 
 	pbfs := []PrimaryBuilderFactory{
@@ -406,9 +557,10 @@ func bootstrapBlueprint(ctx Context, config Config) {
 		outDir:      config.OutDir(),
 		runGoTests:  !config.skipSoongTests,
 		// If we want to debug soong_build, we need to compile it for debugging
-		debugCompilation:          delvePort != "",
-		primaryBuilderInvocations: invocations,
-		isActionSandboxedBuild:    config.IsActionSandboxedBuild(),
+		debugCompilation:            delvePort != "",
+		primaryBuilderInvocations:   invocations,
+		isActionSandboxedBuild:      config.IsActionSandboxedBuild(),
+		usesExtraDevBuildRbeActions: config.UsesExtraDevBuildRbeActions(),
 	}
 
 	// since `bootstrap.ninja` is regenerated unconditionally, we ignore the deps, i.e. little
@@ -428,45 +580,12 @@ func bootstrapBlueprint(ctx Context, config Config) {
 	}
 }
 
-func checkEnvironmentFile(ctx Context, config Config, currentEnv *Environment, envFile string) {
-	getenv := func(k string) string {
-		v, _ := currentEnv.Get(k)
-		return v
-	}
-
-	// Log the changed environment variables to ChangedEnvironmentVariable field
-
-	if stale, changedEnvironmentVariableList, err := shared.StaleEnvFile(envFile, getenv); stale {
-		if config.EnforceNoReanalysis() {
-			if exists, _ := fileExists(envFile); exists {
-				if err != nil {
-					msg := fmt.Sprintf("Reanalysis will run due to missing or invalid environment file: %s. Changed TARGET_PRODUCT?", err)
-					// Both Error and Fatalf are used because Fatalf cannot write the error message to
-					// error.log.
-					ctx.Status.Error(msg)
-					ctx.Fatalf(msg)
-				}
-				msg := fmt.Sprintf("Reanalysis will run due to environment change. Changed environment variables: %v", changedEnvironmentVariableList)
-				// Both Error and Fatalf are used because Fatalf cannot write the error message to
-				// error.log.
-				ctx.Status.Error(msg)
-				ctx.Fatalf(msg)
-			}
-		}
-		for _, changedEnvironmentVariable := range changedEnvironmentVariableList {
-			ctx.Metrics.AddChangedEnvironmentVariable(changedEnvironmentVariable)
-		}
-		os.Remove(envFile)
-	}
-}
-
 func updateSymlinks(ctx Context, dir, prevCWD, cwd string, updateSemaphore chan struct{}) error {
-	defer symlinkWg.Done()
-
 	visit := func(path string, d fs.DirEntry, err error) error {
 		if d.IsDir() && path != dir {
-			symlinkWg.Add(1)
-			go updateSymlinks(ctx, path, prevCWD, cwd, updateSemaphore)
+			symlinkWg.Go(func() error {
+				return updateSymlinks(ctx, path, prevCWD, cwd, updateSemaphore)
+			})
 			return filepath.SkipDir
 		}
 		f, err := d.Info()
@@ -554,11 +673,13 @@ func fixOutDirSymlinks(ctx Context, config Config, outDir string) error {
 
 	ctx.Println(fmt.Sprintf("CWD directory changed from %v to %v, updating output symlinks", prevCWD, cwd))
 
-	symlinkWg.Add(1)
-	if err := updateSymlinks(ctx, outDir, prevCWD, cwd, newUpdateSemaphore()); err != nil {
-		return err
-	}
+	symlinkWg.Go(func() error {
+		return updateSymlinks(ctx, outDir, prevCWD, cwd, newUpdateSemaphore())
+	})
 	symlinkWg.Wait()
+	if errs := symlinkWg.Errors(); len(errs) > 0 {
+		return errors.Join(errs...)
+	}
 	ctx.Println(fmt.Sprintf("Updated %d/%d symlinks in dir %v", numUpdated, numFound, outDir))
 
 	return nil
@@ -593,54 +714,24 @@ func runSoong(ctx Context, config Config, enforceNoSoongOutput bool) {
 		ctx.Fatalf("failed to migrate output directory to current TOP dir: %v", err)
 	}
 
-	// We have two environment files: .available is the one with every variable,
-	// .used with the ones that were actually used. The latter is used to
-	// determine whether Soong needs to be re-run since why re-run it if only
-	// unused variables were changed?
-	envFile := filepath.Join(config.SoongOutDir(), availableEnvFile)
-
 	// This is done unconditionally, but does not take a measurable amount of time
 	bootstrapBlueprint(ctx, config)
 
 	soongBuildEnv := config.Environment().Copy()
-	soongBuildEnv.Set("TOP", os.Getenv("TOP"))
-	soongBuildEnv.Set("LOG_DIR", config.LogsDir())
 
 	// For Soong bootstrapping tests
 	if os.Getenv("ALLOW_MISSING_DEPENDENCIES") == "true" {
 		soongBuildEnv.Set("ALLOW_MISSING_DEPENDENCIES", "true")
 	}
 
-	// Only inject the SOONG_ENFORCE_NO_REANALYSIS variable if it's not a clean build.
-	// Clean build should not fail even if SOONG_ENFORCE_NO_REANALYSIS is set.
-	cleanBuild := false
-	if exists, _ := fileExists(config.UsedEnvFile(soongBuildTag)); !exists {
-		cleanBuild = true
-	}
-
-	if config.EnforceNoReanalysis() && !cleanBuild {
-		soongBuildEnv.Set("SOONG_ENFORCE_NO_REANALYSIS", "true")
-	} else {
-		soongBuildEnv.Unset("SOONG_ENFORCE_NO_REANALYSIS")
-	}
-
-	err := writeEnvironmentFile(ctx, envFile, soongBuildEnv.AsMap())
-	if err != nil {
-		ctx.Fatalf("failed to write environment file %s: %s", envFile, err)
-	}
-
 	func() {
 		e := ctx.BeginTrace(metrics.RunSoong, "environment check")
 		defer e.End()
 
-		checkEnvironmentFile(ctx, config, soongBuildEnv, config.UsedEnvFile(soongBuildTag))
-
-		if config.JsonModuleGraph() {
-			checkEnvironmentFile(ctx, config, soongBuildEnv, config.UsedEnvFile(jsonModuleGraphTag))
-		}
-
-		if config.SoongDocs() {
-			checkEnvironmentFile(ctx, config, soongBuildEnv, config.UsedEnvFile(soongDocsTag))
+		envFile := config.AvailableEnvFile()
+		err := writeEnvironmentFile(ctx, config, envFile, soongBuildEnv.AsMap(), config.usedEnvVarFiles)
+		if err != nil {
+			ctx.Fatalf("failed to write environment file %s: %s", envFile, err)
 		}
 	}()
 
@@ -650,6 +741,7 @@ func runSoong(ctx Context, config Config, enforceNoSoongOutput bool) {
 
 		fifo := filepath.Join(config.OutDir(), ".ninja_fifo")
 		nr := status.NewNinjaReader(ctx, ctx.Status.StartTool(), fifo, ctx.SigNumFunc)
+		defer ctx.RecordBuildActionMetrics()
 		func() {
 			defer nr.Close()
 			var ninjaEnv Environment
@@ -700,14 +792,95 @@ func runSoong(ctx Context, config Config, enforceNoSoongOutput bool) {
 					value = createSisoConfigDir(ctx, config, value)
 					ninjaArgs = append(ninjaArgs, fmt.Sprintf("--config_repo_dir=%s", value))
 				}
+
+				if value := config.CartFSEndpoint(); value != "" {
+					ninjaArgs = append(ninjaArgs, fmt.Sprintf("--cartfs_endpoint=%s", value))
+				}
+				if value := config.ABFSEndpoint(); value != "" {
+					ninjaArgs = append(ninjaArgs, fmt.Sprintf("--abfs_endpoint=%s", value))
+				}
+				if ty := config.ActionSandboxingType(); ty != "" {
+					ninjaArgs = append(ninjaArgs, "--config", "action_sandbox="+ty)
+				}
 				sisoExperiments := []string{
 					"ignore-missing-out-in-depfile",
-					"fallback-on-exec-error",
 				}
-				if exps, ok := ninjaEnv.Get("SISO_EXPERIMENTS"); ok {
+				if config.Environment().IsEnvTrue("SOONG_SISO_NETWORK") {
+					ninjaArgs = append(ninjaArgs, "--block_action_network_access")
+				}
+				if config.UseRBE() && !config.environ.IsFalse("SOONG_BOOTSTRAP_WITH_RBE") {
+					ninjaArgs = append(ninjaArgs, "--write_reclient_metrics_logs")
+					if config.UseRBEproxy() {
+						ctx.Verbosef("with rbeproxy\n")
+					} else {
+						ctx.Verbosef("with reapi\n")
+					}
+
+					sisoExperiments = append(sisoExperiments, "fallback-on-exec-error")
+					if project := getRBEProject(ctx, config); project != "" {
+						ninjaArgs = append(ninjaArgs, "--project", project)
+					}
+					if instance, ok := config.environ.Get("RBE_instance"); ok {
+						ninjaArgs = append(ninjaArgs, "--reapi_instance", instance)
+					}
+					if config.UseRBEproxy() {
+						if _, ok := config.environ.Get("RBE_service"); ok {
+							if addr, ok := config.Environment().Get("RBE_PROXY_ADDR"); ok {
+								ninjaArgs = append(ninjaArgs, "--reapi_address", addr)
+							}
+						}
+						ninjaArgs = append(ninjaArgs, "--reapi_insecure")
+					} else {
+						if service, ok := config.environ.Get("RBE_service"); ok {
+							ninjaArgs = append(ninjaArgs, "--reapi_address", service)
+						}
+					}
+					if config.EnableSisoRacing() {
+						sisoExperiments = append(sisoExperiments, "racing")
+					}
+					if config.EnableTwoPhaseCaching() {
+						sisoExperiments = append(sisoExperiments, "two-phase-caching")
+					}
+					if config.EnableGenerateTwoPhaseCaching() {
+						ninjaArgs = append(ninjaArgs, "--re_cache_enable_write=true")
+						tapCommand, ok := config.environ.Get("SISO_TAP_COMMAND")
+						if !ok {
+							tapCommand = config.SisoTapBin()
+						}
+						ninjaEnv.Set("SISO_TAP_COMMAND", tapCommand)
+					}
+					if salt := config.SisoActionSalt(); salt != "" {
+						ninjaArgs = append(ninjaArgs, "--action_salt", salt)
+					}
+				}
+				if exps, ok := config.Environment().Get("SISO_EXPERIMENTS"); ok {
 					sisoExperiments = append(sisoExperiments, exps)
 				}
 				ninjaEnv.Set("SISO_EXPERIMENTS", strings.Join(sisoExperiments, ","))
+				if helper, ok := config.Environment().Get("SISO_CREDENTIAL_HELPER"); ok {
+					ninjaEnv.Set("SISO_CREDENTIAL_HELPER", helper)
+				}
+				if addr, ok := config.Environment().Get("SISO_COLLECTOR_ADDR"); ok {
+					ninjaArgs = append(ninjaArgs, "--collector_address", addr)
+					metricsLabels, ok := config.Environment().Get("SISO_METRICS_LABELS")
+					if !ok || metricsLabels == "" {
+						labels := []string{
+							"type=developer",
+							"tool=siso",
+							"host_os=" + runtime.GOOS,
+						}
+						metricsLabels = strings.Join(labels, ",")
+					}
+					ninjaArgs = append(ninjaArgs, "--metrics_labels", metricsLabels)
+					ninjaArgs = append(ninjaArgs,
+						"--enable_cloud_monitoring",
+						"--enable_cloud_profiler",
+						"--enable_cloud_trace",
+					)
+					if metricsProject, ok := config.Environment().Get("RBE_metrics_project"); ok {
+						ninjaEnv.Set("RBE_metrics_project", metricsProject)
+					}
+				}
 
 				if config.IsVerbose() {
 					// Output `siso version`.
@@ -734,6 +907,13 @@ func runSoong(ctx Context, config Config, enforceNoSoongOutput bool) {
 					"--frontend_file", fifo,
 					"-f", filepath.Join(config.SoongOutDir(), "bootstrap.ninja"),
 				}
+
+				if config.ActionSandboxingType() == "nsjail" {
+					ninjaArgs = append(ninjaArgs, []string{
+						"-o", fmt.Sprintf("nsjail=%s", config.PrebuiltBuildTool("nsjail")),
+						"-o", fmt.Sprintf("nsjail_workdir=%s", filepath.Join(config.SoongOutDir(), "action_sandboxing_workdir")),
+					}...)
+				}
 			}
 
 			if extra, ok := config.Environment().Get("SOONG_UI_NINJA_ARGS"); ok {
@@ -746,12 +926,10 @@ func runSoong(ctx Context, config Config, enforceNoSoongOutput bool) {
 			cmd := Command(ctx, config, e, "soong bootstrap",
 				ninjaCmd, ninjaArgs...)
 
-			// This is currently how the command line to invoke soong_build finds the
-			// root of the source tree and the output root
-			ninjaEnv.Set("TOP", os.Getenv("TOP"))
+			// if PATH was completely unset, the shell would set a default one, which
+			// we don't want to use, so set a placeholder value instead.
+			ninjaEnv.Set("PATH", "path_disabled")
 			SetupLitePath(ctx, config, "")
-			ninjaPath, _ := config.Environment().Get("PATH")
-			ninjaEnv.Set("PATH", ninjaPath)
 
 			cmd.Environment = &ninjaEnv
 			cmd.Sandbox = soongSandbox
@@ -763,7 +941,7 @@ func runSoong(ctx Context, config Config, enforceNoSoongOutput bool) {
 		}
 	}
 
-	targets := make([]string, 0, 0)
+	var targets []string
 
 	if config.JsonModuleGraph() {
 		targets = append(targets, config.ModuleGraphFile())
@@ -869,13 +1047,6 @@ func checkGlobs(ctx Context, config Config, finalOutFile string) error {
 
 	hasChangedGlobs, err := pathtools.CheckForChangedGlobs(pathtools.OsFs, globsFile, globsTimeMicros)
 	if err != nil {
-		if config.EnforceNoReanalysis() {
-			msg := fmt.Sprintf("Reanalysis will run due to glob error: %s", err.Error())
-			// Both Error and Fatalf are used because Fatalf cannot write the error message to
-			// error.log.
-			ctx.Status.Error(msg)
-			ctx.Fatalf(msg)
-		}
 		fmt.Fprintf(os.Stdout, "\nGlobs changed, rerunning soong...\n")
 		fmt.Fprintf(os.Stdout, "%s\n", err.Error())
 	}
@@ -937,7 +1108,7 @@ func loadSoongBuildMetrics(ctx Context, config Config, oldTimestamp time.Time) {
 		if dot := strings.LastIndexByte(desc, '.'); dot >= 0 {
 			desc = desc[dot+1:]
 		}
-		ctx.Tracer.Complete(desc, ctx.Thread,
+		ctx.Tracer.Complete(desc, getThreadID(),
 			event.GetStartTime(), event.GetStartTime()+event.GetRealTime())
 	}
 	for _, event := range soongBuildMetrics.PerfCounters {
@@ -950,7 +1121,7 @@ func loadSoongBuildMetrics(ctx Context, config Config, oldTimestamp time.Time) {
 					Value: counter.GetValue(),
 				})
 			}
-			ctx.Tracer.CountersAtTime(group.GetName(), ctx.Thread, timestamp, counters)
+			ctx.Tracer.CountersAtTime(group.GetName(), getThreadID(), timestamp, counters)
 		}
 	}
 }

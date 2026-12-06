@@ -35,6 +35,28 @@ import (
 
 //go:generate go run ../../blueprint/gobtools/codegen
 
+// The kind of a stub, either [StubKindFromSource], [StubKindFromText], or default. The default is
+// the stub that depends on either [StubKindFromSource] or [StubKindFromText] depending on the
+// build configuration.
+type StubKind string
+
+const (
+	StubKindDefault    StubKind = ""
+	StubKindFromSource StubKind = ".from-source"
+	StubKindFromText   StubKind = ".from-text"
+)
+
+func (k StubKind) AddModuleNameSuffix(module string) string {
+	return module + string(k)
+}
+
+type ForceStubKindContext interface {
+	// A module can implement this to force the kind of SDK stubs used for its
+	// dependencies. If it isn't implemented then it's the same as if it returns
+	// StubKindDefault, to let it be decided by the build configuration.
+	ForceStubKindForSdkDeps(ctx android.ConfigContext) StubKind
+}
+
 // A tag to associated a dependency with a specific api scope.
 type scopeDependencyTag struct {
 	blueprint.BaseDependencyTag
@@ -138,9 +160,6 @@ type apiScope struct {
 	// the prebuilt jar.
 	sdkVersion string
 
-	// The annotation that identifies this API level, empty for the public API scope.
-	annotation string
-
 	// Extra arguments to pass to droidstubs for this scope.
 	//
 	// This is not used directly but is used to construct the droidstubsArgs.
@@ -210,17 +229,8 @@ func initApiScope(scope *apiScope) *apiScope {
 	// this scope and all the scopes it extends as each set of args adds additional
 	// members to the stubs.
 	var scopeSpecificArgs []string
-	if scope.annotation != "" {
-		scopeSpecificArgs = []string{"--show-annotation", scope.annotation}
-	}
 	for s := scope; s != nil; s = s.extends {
 		scopeSpecificArgs = append(scopeSpecificArgs, s.extraArgs...)
-
-		// Ensure that the generated stubs includes all the API elements from the API scope
-		// that this scope extends.
-		if s != scope && s.annotation != "" {
-			scopeSpecificArgs = append(scopeSpecificArgs, "--show-for-stub-purposes-annotation", s.annotation)
-		}
 	}
 
 	// By default, a library that can access a scope can also access the scope it extends.
@@ -244,15 +254,15 @@ func (scope *apiScope) exportableStubsLibraryModuleNameSuffix() string {
 }
 
 func (scope *apiScope) apiLibraryModuleName(baseName string) string {
-	return scope.stubsLibraryModuleName(baseName) + ".from-text"
+	return StubKindFromText.AddModuleNameSuffix(scope.stubsLibraryModuleName(baseName))
 }
 
 func (scope *apiScope) sourceStubsLibraryModuleName(baseName string) string {
-	return scope.stubsLibraryModuleName(baseName) + ".from-source"
+	return StubKindFromSource.AddModuleNameSuffix(scope.stubsLibraryModuleName(baseName))
 }
 
 func (scope *apiScope) exportableSourceStubsLibraryModuleName(baseName string) string {
-	return scope.exportableStubsLibraryModuleName(baseName) + ".from-source"
+	return StubKindFromSource.AddModuleNameSuffix(scope.exportableStubsLibraryModuleName(baseName))
 }
 
 func (scope *apiScope) stubsLibraryModuleName(baseName string) string {
@@ -357,7 +367,6 @@ var (
 		apiFilePrefix: "system-",
 		moduleSuffix:  ".system",
 		sdkVersion:    "system_current",
-		annotation:    "android.annotation.SystemApi(client=android.annotation.SystemApi.Client.PRIVILEGED_APPS)",
 		kind:          android.SdkSystem,
 	})
 	apiScopeTest = initApiScope(&apiScope{
@@ -370,7 +379,6 @@ var (
 		apiFilePrefix: "test-",
 		moduleSuffix:  ".test",
 		sdkVersion:    "test_current",
-		annotation:    "android.annotation.TestApi",
 		unstable:      true,
 		kind:          android.SdkTest,
 	})
@@ -389,7 +397,6 @@ var (
 		apiFilePrefix: "module-lib-",
 		moduleSuffix:  ".module_lib",
 		sdkVersion:    "module_current",
-		annotation:    "android.annotation.SystemApi(client=android.annotation.SystemApi.Client.MODULE_LIBRARIES)",
 		kind:          android.SdkModule,
 	})
 	apiScopeSystemServer = initApiScope(&apiScope{
@@ -415,7 +422,6 @@ var (
 		apiFilePrefix: "system-server-",
 		moduleSuffix:  ".system_server",
 		sdkVersion:    "system_server_current",
-		annotation:    "android.annotation.SystemApi(client=android.annotation.SystemApi.Client.SYSTEM_SERVER)",
 		extraArgs: []string{
 			// com.android.* classes are okay in this interface"
 			"--hide", "InternalClasses",
@@ -549,6 +555,10 @@ type sdkLibraryProperties struct {
 	//
 	//  $(location <label>): the path to the droiddoc_option_files with name <label>
 	Droiddoc_options []string
+
+	// The source model provider for Metalava. Passed through to droidtups property of the same
+	// name.
+	Source_model_provider *string
 
 	// is set to true, Metalava will allow framework SDK to contain annotations.
 	Annotations_enabled *bool
@@ -1472,11 +1482,15 @@ func (module *SdkLibrary) ComponentDepsMutator(ctx android.BottomUpMutatorContex
 
 		// Add dependencies on the latest finalized version of the API .txt file.
 		latestApiModuleName := module.latestApiModuleName(apiScope)
-		ctx.AddDependency(module, apiScope.latestApiModuleTag, latestApiModuleName)
+		if ctx.OtherModuleExists(latestApiModuleName) {
+			ctx.AddDependency(module, apiScope.latestApiModuleTag, latestApiModuleName)
+		}
 
 		// Add dependencies on the latest finalized version of the remove API .txt file.
 		latestRemovedApiModuleName := module.latestRemovedApiModuleName(apiScope)
-		ctx.AddDependency(module, apiScope.latestRemovedApiModuleTag, latestRemovedApiModuleName)
+		if ctx.OtherModuleExists(latestRemovedApiModuleName) {
+			ctx.AddDependency(module, apiScope.latestRemovedApiModuleTag, latestRemovedApiModuleName)
+		}
 	}
 
 	if module.requiresRuntimeImplementationLibrary() {
@@ -1516,11 +1530,14 @@ func (module *SdkLibrary) DepsMutator(ctx android.BottomUpMutatorContext) {
 		m += "You need to do one of the following:\n"
 		m += "- Add `unsafe_ignore_missing_latest_api: true` to your blueprint (to disable compat tracking)\n"
 		m += "- Add a set of prebuilt txt files representing the last released version of this library for compat checking.\n"
-		m += "  (the current set of API files can be used as a seed for this compatibility tracking\n"
-		m += "\n"
+		m += "  (the current set of API files can be used as a seed for this compatibility tracking)\n\n"
 		m += "The following filegroup modules are missing:\n  "
-		m += strings.Join(missingApiModules, "\n  ") + "\n"
-		m += "Please see the documentation of the prebuilt_apis module type (and a usage example in prebuilts/sdk) for a convenient way to generate these."
+		m += strings.Join(missingApiModules, "\n  ") + "\n\n"
+
+		m += "To resolve this, please check if:\n"
+		m += "- A 'prebuilt_apis' module type is defined in the corresponding finalized API directory.\n"
+		m += "- The 'api_dirs' property of that 'prebuilt_apis' module includes the finalized API version (e.g. \"30\").\n"
+		m += "- The API signature files (.txt) exist under <path to api prebuilts>/<version>/<scope>/api/."
 		ctx.ModuleErrorf(m)
 	}
 
@@ -1541,7 +1558,7 @@ func (module *SdkLibrary) GenerateAndroidBuildActions(ctx android.ModuleContext)
 		module.SkipInstall()
 	}
 
-	module.stem = proptools.StringDefault(module.overridableProperties.Stem, ctx.ModuleName())
+	module.stem = module.overridableProperties.Stem.GetOrDefault(ctx, ctx.ModuleName())
 
 	module.provideHiddenAPIPropertyInfo(ctx)
 

@@ -22,6 +22,7 @@ import (
 	"android/soong/cc"
 	"android/soong/etc"
 	"android/soong/filesystem"
+	"android/soong/genrule"
 	"android/soong/java"
 	"android/soong/phony"
 
@@ -157,6 +158,71 @@ func TestFileSystemCreatorSystemImageProps(t *testing.T) {
 		"Property expected to match the product variable 'BOARD_SYSTEMIMAGE_FILE_SYSTEM_TYPE'",
 		"ext4",
 		fsProps.Type.GetOrDefault(evaluator, ""),
+	)
+}
+
+func TestFileSystemCreatorAndroidEspImageProps(t *testing.T) {
+	result := android.GroupFixturePreparers(
+		android.PrepareForIntegrationTestWithAndroid,
+		android.PrepareForTestWithAndroidBuildComponents,
+		android.PrepareForTestWithAllowMissingDependencies,
+		filesystem.PrepareForTestWithFilesystemBuildComponents,
+		prepareForTestWithFsgenBuildComponents,
+		etc.PrepareForTestWithPrebuiltEtc,
+		android.FixtureModifyConfig(func(config android.Config) {
+			config.TestProductVariables.PartitionVarsForSoongMigrationOnlyDoNotUse.ProductPackagesSet = createProductPackagesSet([]string{"bootloader_esp"})
+			config.TestProductVariables.PartitionVarsForSoongMigrationOnlyDoNotUse.PartitionQualifiedVariables =
+				map[string]android.PartitionQualifiedVariablesType{
+					"android_esp": {
+						BoardFileSystemType: "vfat:16",
+						BoardPartitionSize:  "16777216",
+						BuildingImage:       true,
+					},
+				}
+		}),
+		prepareMockRamdiksNodeList,
+		android.FixtureMergeMockFs(android.MockFS{
+			"build/soong/fsgen/Android.bp": []byte(`
+			soong_filesystem_creator {
+				name: "foo",
+			}
+			`),
+		}),
+	).RunTestWithBp(t, `
+	prebuilt_esp_file {
+		name: "bootloader_esp",
+		src: "boot.efi",
+		sub_dir: "EFI/BOOT",
+	}
+	`)
+
+	module := result.ModuleForTests(t, "test_product_generated_android_esp_image", "android_common").Module()
+	var fsProps filesystem.FilesystemProperties
+	for _, prop := range module.GetProperties() {
+		if fsPropStruct, ok := prop.(*filesystem.FilesystemProperties); ok {
+			fsProps = *fsPropStruct
+		}
+	}
+	evaluator := module.ConfigurableEvaluator(android.PanickingConfigAndErrorContext(result.TestContext))
+	android.AssertStringEquals(
+		t,
+		"Property expected to match the product variable 'BOARD_ANDROID_ESPIMAGE_FILE_SYSTEM_TYPE'",
+		"vfat:16",
+		fsProps.Type.GetOrDefault(evaluator, ""),
+	)
+	android.AssertIntEquals(
+		t,
+		"Property expected to match the product variable 'BOARD_ANDROID_ESPIMAGE_PARTITION_SIZE'",
+		16777216,
+		int(*fsProps.Partition_size),
+	)
+
+	resolvedDeps := result.TestContext.Config().Get(fsGenStateOnceKey).(*FsGenState).fsDeps["android_esp"]
+	android.AssertBoolEquals(
+		t,
+		"Expected prebuilt_esp_file 'bootloader_esp' to be included in android_esp fsDeps",
+		true,
+		(*resolvedDeps)["bootloader_esp"] != nil,
 	)
 }
 
@@ -599,7 +665,7 @@ func TestPrebuiltEtcModuleGen(t *testing.T) {
 		}),
 	)
 
-	generatedModule0 = result.ModuleForTests(t, "recovery-device_sample_firmware-recovery_root-0", "android_recovery_arm64_armv8-a").Module()
+	generatedModule0 = result.ModuleForTests(t, "recovery-device_sample_firmware-recovery_root-0", "android_recovery_common").Module()
 	generatedModule1 = result.ModuleForTests(t, "recovery-device_sample_firmware-1", "android_recovery_common").Module()
 
 	// check generated prebuilt_* module specifies correct install path and relative install path
@@ -803,13 +869,30 @@ func TestCrossPartitionRequiredModules(t *testing.T) {
 		android.PrepareForIntegrationTestWithAndroid,
 		android.PrepareForTestWithAndroidBuildComponents,
 		android.PrepareForTestWithAllowMissingDependencies,
+		filesystem.PrepareForTestWithFilesystemBuildComponents,
 		prepareForTestWithFsgenBuildComponents,
 		java.PrepareForTestWithJavaBuildComponents,
 		prepareMockRamdiksNodeList,
 		android.PrepareForTestWithNamespace,
 		phony.PrepareForTestWithPhony,
 		etc.PrepareForTestWithPrebuiltEtc,
-		android.PrepareForTestWithHostTools("conv_linker_config"),
+		android.PrepareForTestWithHostTools(
+			"aconfig",
+			"apexd_host",
+			"avbtool",
+			"build_image",
+			"checkvintf",
+			"conv_linker_config",
+			"fec",
+			"fileslist",
+			"host_init_verifier",
+			"lz4",
+			"merge_sysconfig",
+			"mkbootfs",
+			"sbox",
+			"sefcontext_compile",
+			"soong_zip",
+		),
 		android.FixtureMergeMockFs(android.MockFS{
 			"external/avb/test/data/testkey_rsa4096.pem": nil,
 			"mynamespace/default-permissions.xml":        nil,
@@ -877,16 +960,186 @@ func TestCrossPartitionRequiredModules(t *testing.T) {
 	)
 }
 
+func TestBuildingSystemOtherImage(t *testing.T) {
+	result := android.GroupFixturePreparers(
+		android.PrepareForIntegrationTestWithAndroid,
+		android.PrepareForTestWithAndroidBuildComponents,
+		android.PrepareForTestWithAllowMissingDependencies,
+		filesystem.PrepareForTestWithFilesystemBuildComponents,
+		prepareForTestWithFsgenBuildComponents,
+		java.PrepareForTestWithJavaBuildComponents,
+		prepareMockRamdiksNodeList,
+		prepareForTestWithDefaultSystemDeps,
+		android.PrepareForTestWithHostTools(
+			"aconfig",
+			"apexd_host",
+			"avbtool",
+			"build_image",
+			"checkvintf",
+			"conv_linker_config",
+			"fec",
+			"fileslist",
+			"host_init_verifier",
+			"lz4",
+			"merge_sysconfig",
+			"mkbootfs",
+			"sbox",
+			"sefcontext_compile",
+			"soong_zip",
+		),
+		android.FixtureMergeMockFs(android.MockFS{
+			"external/avb/test/data/testkey_rsa4096.pem": nil,
+			"build/soong/fsgen/Android.bp": []byte(`
+			soong_filesystem_creator {
+				name: "foo",
+			}
+			`),
+			"A.java": nil,
+		}),
+		android.FixtureModifyConfig(func(config android.Config) {
+			config.TestProductVariables.PartitionVarsForSoongMigrationOnlyDoNotUse.ProductPackagesSet = createProductPackagesSet([]string{"libfoo", "libbar"})
+			config.TestProductVariables.PartitionVarsForSoongMigrationOnlyDoNotUse.BuildingSystemOtherImage = true
+			config.TestProductVariables.PartitionVarsForSoongMigrationOnlyDoNotUse.PartitionQualifiedVariables =
+				map[string]android.PartitionQualifiedVariablesType{
+					"system": {
+						BoardFileSystemType: "ext4",
+						BuildingImage:       true,
+					},
+					"system_other": {
+						BoardFileSystemType: "ext4",
+						BuildingImage:       true,
+					},
+				}
+		}),
+	).RunTestWithBp(t, `
+java_library {
+	name: "libfoo",
+	srcs: ["A.java"],
+	installable: true,
+	system_other_specific: true,
+}
+java_library {
+	name: "libbar",
+	srcs: ["A.java"],
+	installable: true,
+	system_other_specific: true,
+	overrides: ["libfoo"],
+}
+	`)
+	systemOtherImg := result.ModuleForTests(t, "test_product_generated_system_other_image", "android_common")
+	var packagingProps android.PackagingProperties
+	for _, prop := range systemOtherImg.Module().GetProperties() {
+		if packagingPropStruct, ok := prop.(*android.PackagingProperties); ok {
+			packagingProps = *packagingPropStruct
+		}
+	}
+	android.AssertStringListContains(t, "Overridden module expected to be in overridden_deps", packagingProps.Overridden_deps, "libfoo")
+}
+
+func TestBuildingSystemOtherImageWithBuildTimeDexopt(t *testing.T) {
+	result := android.GroupFixturePreparers(
+		android.PrepareForIntegrationTestWithAndroid,
+		android.PrepareForTestWithAndroidBuildComponents,
+		android.PrepareForTestWithAllowMissingDependencies,
+		filesystem.PrepareForTestWithFilesystemBuildComponents,
+		prepareForTestWithFsgenBuildComponents,
+		java.PrepareForTestWithJavaBuildComponents,
+		prepareMockRamdiksNodeList,
+		prepareForTestWithDefaultSystemDeps,
+		android.PrepareForTestWithHostTools(
+			"aconfig",
+			"apexd_host",
+			"avbtool",
+			"build_image",
+			"checkvintf",
+			"conv_linker_config",
+			"fec",
+			"fileslist",
+			"host_init_verifier",
+			"lz4",
+			"merge_sysconfig",
+			"mkbootfs",
+			"sbox",
+			"sefcontext_compile",
+			"soong_zip",
+		),
+		android.FixtureMergeMockFs(android.MockFS{
+			"external/avb/test/data/testkey_rsa4096.pem": nil,
+			"build/soong/fsgen/Android.bp": []byte(`
+			soong_filesystem_creator {
+				name: "foo",
+			}
+			`),
+			"A.java": nil,
+		}),
+		android.FixtureModifyConfig(func(config android.Config) {
+			config.TestProductVariables.UseBuildTimeDexopt = proptools.BoolPtr(true)
+			config.TestProductVariables.PartitionVarsForSoongMigrationOnlyDoNotUse.ProductPackagesSet = createProductPackagesSet([]string{"libfoo", "libbar"})
+			config.TestProductVariables.PartitionVarsForSoongMigrationOnlyDoNotUse.BuildingSystemOtherImage = true
+			config.TestProductVariables.PartitionVarsForSoongMigrationOnlyDoNotUse.PartitionQualifiedVariables =
+				map[string]android.PartitionQualifiedVariablesType{
+					"system": {
+						BoardFileSystemType: "ext4",
+						BuildingImage:       true,
+					},
+					"system_other": {
+						BoardFileSystemType: "ext4",
+						BuildingImage:       true,
+					},
+				}
+		}),
+	).RunTestWithBp(t, `
+java_library {
+	name: "libfoo",
+	srcs: ["A.java"],
+	installable: true,
+	system_other_specific: true,
+}
+java_library {
+	name: "libbar",
+	srcs: ["A.java"],
+	installable: true,
+	system_other_specific: true,
+	overrides: ["libfoo"],
+}
+	`)
+	systemOtherImg := result.ModuleForTests(t, "test_product_generated_system_other_image", "android_common")
+	var packagingProps android.PackagingProperties
+	for _, prop := range systemOtherImg.Module().GetProperties() {
+		if packagingPropStruct, ok := prop.(*android.PackagingProperties); ok {
+			packagingProps = *packagingPropStruct
+		}
+	}
+	android.AssertStringListContains(t, "Overridden module expected to be in overridden_deps", packagingProps.Overridden_deps, "libfoo")
+}
+
 func TestOverriddenDepsAreAddedToFilesystemModuleOverriddenDeps(t *testing.T) {
 	result := android.GroupFixturePreparers(
 		android.PrepareForIntegrationTestWithAndroid,
 		android.PrepareForTestWithAndroidBuildComponents,
 		android.PrepareForTestWithAllowMissingDependencies,
+		filesystem.PrepareForTestWithFilesystemBuildComponents,
 		prepareForTestWithFsgenBuildComponents,
 		java.PrepareForTestWithJavaBuildComponents,
 		prepareMockRamdiksNodeList,
 		prepareForTestWithDefaultSystemDeps,
-		android.PrepareForTestWithHostTools("conv_linker_config"),
+		android.PrepareForTestWithHostTools(
+			"aconfig",
+			"apexd_host",
+			"avbtool",
+			"build_image",
+			"checkvintf",
+			"conv_linker_config",
+			"fec",
+			"fileslist",
+			"host_init_verifier",
+			"lz4",
+			"merge_sysconfig",
+			"mkbootfs",
+			"sbox",
+			"sefcontext_compile",
+			"soong_zip",
+		),
 		android.FixtureMergeMockFs(android.MockFS{
 			"external/avb/test/data/testkey_rsa4096.pem": nil,
 			"build/soong/fsgen/Android.bp": []byte(`
@@ -1102,6 +1355,7 @@ func TestVbmetaGenerationWithCustomPartitions(t *testing.T) {
 		java.PrepareForTestWithJavaBuildComponents,
 		prepareMockRamdiksNodeList,
 		filesystem.PrepareForTestWithFilesystemBuildComponents,
+		android.PrepareForTestWithHostTools("avb_openssl", "truncate", "soong_zip", "sbox"),
 		android.FixtureMergeMockFs(android.MockFS{
 			"external/avb/test/data/testkey_rsa4096.pem": nil,
 			"build/soong/fsgen/Android.bp": []byte(`
@@ -1136,10 +1390,10 @@ func TestVbmetaGenerationWithCustomPartitions(t *testing.T) {
 		}
 	`)
 
-	generatedVbmetaImage := result.ModuleForTests(t, "test_product_generated_vbmeta_image", "android_common").Output("vbmeta.img")
+	generatedVbmetaImage := result.ModuleForTests(t, "test_product_generated_vbmeta_image", "android_common").Rule("vbmeta")
 	vbmetaImageCommand := generatedVbmetaImage.RuleParams.Command
 
-	android.AssertStringDoesContain(t, "system chained partition must exist with property appending", vbmetaImageCommand, "--chain_partition system:1:out/soong/.intermediates/build/soong/fsgen/test_product_generated_system_image/android_common/system.avbpubke")
+	android.AssertStringDoesContain(t, "system chained partition must exist with property appending", vbmetaImageCommand, "--chain_partition system:1:out/soong/.intermediates/build/soong/fsgen/test_product_generated_system_image/android_common/system.avbpubkey")
 	android.AssertStringDoesContain(t, "avb enabled custom partition must be included as chained partition", vbmetaImageCommand, "--chain_partition custom1:5:out/soong/.intermediates/custom1/android_common/custom1.avbpubkey")
 }
 
@@ -1153,6 +1407,7 @@ func TestVbmetaGenerationWithPvmfw(t *testing.T) {
 		java.PrepareForTestWithJavaBuildComponents,
 		prepareMockRamdiksNodeList,
 		filesystem.PrepareForTestWithFilesystemBuildComponents,
+		android.PrepareForTestWithHostTools("avb_openssl", "truncate", "soong_zip", "sbox"),
 		android.FixtureMergeMockFs(android.MockFS{
 			"external/avb/test/data/testkey_rsa4096.pem": nil,
 			"build/soong/fsgen/Android.bp": []byte(`
@@ -1187,7 +1442,7 @@ func TestVbmetaGenerationWithPvmfw(t *testing.T) {
 		}
 	`)
 
-	generatedVbmetaImage := result.ModuleForTests(t, "test_product_generated_vbmeta_image", "android_common").Output("vbmeta.img")
+	generatedVbmetaImage := result.ModuleForTests(t, "test_product_generated_vbmeta_image", "android_common").Rule("vbmeta")
 	vbmetaImageCommand := generatedVbmetaImage.RuleParams.Command
 
 	android.AssertStringDoesContain(t,
@@ -1296,5 +1551,264 @@ cc_binary {
 		"Expected fsgen to add cross partition required dep of myphony",
 		true,
 		exists,
+	)
+}
+
+func TestFileSystemCreatorPrebuilt(t *testing.T) {
+	result := android.GroupFixturePreparers(
+		android.PrepareForIntegrationTestWithAndroid,
+		android.PrepareForTestWithAndroidBuildComponents,
+		android.PrepareForTestWithAllowMissingDependencies,
+		filesystem.PrepareForTestWithFilesystemBuildComponents,
+		prepareForTestWithFsgenBuildComponents,
+		android.FixtureModifyConfig(func(config android.Config) {
+			config.TestProductVariables.ProductSystemPrebuiltModule = proptools.StringPtr("myprebuilt")
+			config.TestProductVariables.ProductDex2oatPrebuiltModule = proptools.StringPtr("mydex2oat")
+			config.TestProductVariables.UseBuildTimeDexopt = proptools.BoolPtr(true)
+			config.TestProductVariables.PartitionVarsForSoongMigrationOnlyDoNotUse.PartitionQualifiedVariables =
+				map[string]android.PartitionQualifiedVariablesType{
+					"system": {
+						BoardFileSystemType: "erofs",
+						BuildingImage:       true,
+					},
+				}
+		}),
+		prepareMockRamdiksNodeList,
+		android.FixtureMergeMockFs(android.MockFS{
+			"build/soong/fsgen/Android.bp": []byte(`
+			soong_filesystem_creator {
+				name: "foo",
+			}
+			`),
+		}),
+	).RunTestWithBp(t, `
+		android_filesystem_prebuilt {
+			name: "myprebuilt",
+			src: "system.img",
+			type: "erofs",
+			partition_name: "system",
+		}
+	`)
+
+	module := result.ModuleForTests(t, "test_product_generated_system_image", "android_common").Module()
+
+	// Verify that the generated system image uses the info from the prebuilt module
+	fsInfo, ok := android.OtherModuleProvider(result.TestContext, module, filesystem.FilesystemProvider)
+	android.AssertBoolEquals(t, "FilesystemProvider should be set", true, ok)
+	android.AssertBoolEquals(t, "Prebuilt should be true", true, fsInfo.Prebuilt)
+	android.AssertStringDoesContain(t, "Output should match myprebuilt", fsInfo.Output.String(), "myprebuilt.img")
+	android.AssertStringDoesContain(t, "RootDir should match myprebuilt", fsInfo.RootDir.String(), "myprebuilt/android_common/system")
+	android.AssertStringDoesContain(t, "RebasedDir should match myprebuilt", fsInfo.RebasedDir.String(), "myprebuilt/android_common/system/system")
+}
+
+func TestInstallableFalseCcModuleIsSkipped(t *testing.T) {
+	result := android.GroupFixturePreparers(
+		android.PrepareForIntegrationTestWithAndroid,
+		android.PrepareForTestWithAndroidBuildComponents,
+		android.PrepareForTestWithAllowMissingDependencies,
+		prepareForTestWithFsgenBuildComponents,
+		cc.PrepareForTestWithCcBuildComponents,
+		prepareMockRamdiksNodeList,
+		android.FixtureModifyConfig(func(config android.Config) {
+			config.TestProductVariables.PartitionVarsForSoongMigrationOnlyDoNotUse.ProductPackagesSet = createProductPackagesSet([]string{"foo_bin"})
+			config.TestProductVariables.PartitionVarsForSoongMigrationOnlyDoNotUse.PartitionQualifiedVariables =
+				map[string]android.PartitionQualifiedVariablesType{
+					"system": {
+						BoardFileSystemType: "ext4",
+						BuildingImage:       true,
+					},
+				}
+		}),
+		android.FixtureMergeMockFs(android.MockFS{
+			"external/avb/test/data/testkey_rsa4096.pem": nil,
+			"build/soong/fsgen/Android.bp": []byte(`
+			soong_filesystem_creator {
+				name: "foo",
+			}
+			`),
+		}),
+	).RunTestWithBp(t, `
+	cc_binary {
+		name: "foo_bin",
+		installable: false,
+	}
+	`)
+
+	resolvedDeps := result.TestContext.Config().Get(fsGenStateOnceKey).(*FsGenState).fsDeps["system"]
+	_, fooBinInDeps := (*resolvedDeps)["foo_bin"]
+	android.AssertBoolEquals(t, "foo_bin should not appear in deps because it has installable: false", false, fooBinInDeps)
+}
+
+func TestCrossPartitionTransitiveSharedLibDeps(t *testing.T) {
+	result := android.GroupFixturePreparers(
+		android.PrepareForIntegrationTestWithAndroid,
+		android.PrepareForTestWithAndroidBuildComponents,
+		android.PrepareForTestWithAllowMissingDependencies,
+		prepareForTestWithFsgenBuildComponents,
+		cc.PrepareForTestWithCcBuildComponents,
+		java.PrepareForTestWithJavaBuildComponents,
+		prepareMockRamdiksNodeList,
+		android.PrepareForTestWithNamespace,
+		android.FixtureMergeMockFs(android.MockFS{
+			"external/avb/test/data/testkey_rsa4096.pem": nil,
+			"build/soong/fsgen/Android.bp": []byte(`
+			soong_filesystem_creator {
+				name: "foo",
+			}
+		`),
+		}),
+		android.FixtureModifyConfig(func(config android.Config) {
+			config.TestProductVariables.PartitionVarsForSoongMigrationOnlyDoNotUse.ProductPackagesSet = createProductPackagesSet([]string{"system_ext_bin"})
+			config.TestProductVariables.PartitionVarsForSoongMigrationOnlyDoNotUse.PartitionQualifiedVariables =
+				map[string]android.PartitionQualifiedVariablesType{
+					"system": {
+						BoardFileSystemType: "ext4",
+						BuildingImage:       true,
+					},
+					"system_ext": {
+						BoardFileSystemType: "ext4",
+						BuildingImage:       true,
+					},
+				}
+		}),
+	).RunTestWithBp(t, `
+cc_binary {
+	name: "system_ext_bin",
+	required: ["system_ext_lib"],
+	system_ext_specific: true,
+}
+cc_library_shared {
+	name: "system_ext_lib",
+	shared_libs: ["system_lib"],
+	system_ext_specific: true,
+}
+cc_library_shared {
+	name: "system_lib",
+}
+`)
+	resolvedDeps := result.TestContext.Config().Get(fsGenStateOnceKey).(*FsGenState).fsDeps["system"]
+	_, exists := (*resolvedDeps)["system_lib"]
+	android.AssertBoolEquals(
+		t,
+		"Expected fsgen to add cross partition shared lib dependency of system_ext_lib",
+		true,
+		exists,
+	)
+}
+
+func TestRecoveryLoadFileGen(t *testing.T) {
+	result := android.GroupFixturePreparers(
+		android.PrepareForIntegrationTestWithAndroid,
+		android.PrepareForTestWithAndroidBuildComponents,
+		android.PrepareForTestWithAllowMissingDependencies,
+		prepareForTestWithFsgenBuildComponents,
+		prepareForTestWithDefaultSystemDeps,
+		genrule.PrepareForTestWithGenRuleBuildComponents,
+		android.FixtureModifyConfig(func(config android.Config) {
+			config.TestProductVariables.PartitionVarsForSoongMigrationOnlyDoNotUse.VendorRamdiskRecoveryKernelModulesLoad = []string{"foo.ko", "bar.ko"}
+			config.TestProductVariables.PartitionVarsForSoongMigrationOnlyDoNotUse.BoardVendorRamdiskFragments = []string{"dlkm"}
+			config.TestProductVariables.PartitionVarsForSoongMigrationOnlyDoNotUse.VendorRamdiskKernelModules = []string{"module.ko"}
+			config.TestProductVariables.PartitionVarsForSoongMigrationOnlyDoNotUse.PartitionQualifiedVariables =
+				map[string]android.PartitionQualifiedVariablesType{
+					"vendor_ramdisk": {
+						BuildingImage: true,
+					},
+				}
+		}),
+		android.FixtureMergeMockFs(android.MockFS{
+			"build/soong/fsgen/Android.bp": []byte(`
+			soong_filesystem_creator {
+				name: "foo",
+			}
+			`),
+			"module.ko": nil,
+		}),
+	).RunTest(t)
+
+	resolvedDeps := result.TestContext.Config().Get(fsGenStateOnceKey).(*FsGenState).fsDeps["vendor_ramdisk"]
+	android.AssertBoolEquals(t, "vendor_ramdisk-modules.load.recovery should be in deps of vendor_ramdisk", true, (*resolvedDeps)["test_product_generated_vendor_ramdisk-modules.load.recovery"] != nil)
+
+	// Check that the genrule module exists and has correct properties
+	genRule := result.ModuleForTests(t, "test_product_generated_vendor_ramdisk-modules.load.recovery.gen", "")
+	genOutput := genRule.Output("modules.load.recovery")
+	android.AssertIntEquals(t, "genrule outputs count", 1, len(genOutput.AllOutputs()))
+	android.AssertStringEquals(t, "genrule output", "modules.load.recovery", genOutput.Output.Base())
+
+	sboxProto := android.RuleBuilderSboxProtoForTests(t, result.TestContext, genRule.Output("genrule.sbox.textproto"))
+	cmd := sboxProto.Commands[0].GetCommand()
+	android.AssertStringDoesContain(t, "genrule command", cmd, "printf '%s\\n' foo.ko bar.ko")
+
+	// Check that the prebuilt_lib module exists and has correct type
+	module := result.ModuleForTests(t, "test_product_generated_vendor_ramdisk-modules.load.recovery", "android_vendor_ramdisk_arm64_armv8-a").Module()
+	if _, ok := module.(*etc.PrebuiltEtc); !ok {
+		t.Errorf("Expected module to be *etc.PrebuiltEtc, got %T", module)
+	}
+}
+
+func TestVendorBootWithRecoveryFragment(t *testing.T) {
+	t.Parallel()
+	result := android.GroupFixturePreparers(
+		android.PrepareForIntegrationTestWithAndroid,
+		android.PrepareForTestWithAndroidBuildComponents,
+		android.PrepareForTestWithAllowMissingDependencies,
+		filesystem.PrepareForTestWithFilesystemBuildComponents,
+		prepareForTestWithFsgenBuildComponents,
+		android.FixtureModifyConfig(func(config android.Config) {
+			config.TestProductVariables.BoardIncludeRecoveryRamdiskInVendorBoot = proptools.BoolPtr(true)
+			config.TestProductVariables.BoardMoveRecoveryResourcesToVendorBoot = proptools.BoolPtr(true)
+			config.TestProductVariables.BuildingRecoveryImage = proptools.BoolPtr(true)
+			config.TestProductVariables.PartitionVarsForSoongMigrationOnlyDoNotUse.BoardBootHeaderVersion = "4"
+			config.TestProductVariables.PartitionVarsForSoongMigrationOnlyDoNotUse.PartitionQualifiedVariables =
+				map[string]android.PartitionQualifiedVariablesType{
+					"recovery": {
+						BuildingImage: true,
+					},
+				}
+			config.TestProductVariables.PartitionVarsForSoongMigrationOnlyDoNotUse.ProductCopyFiles = []string{
+				"device/sample/etc/init.recovery.device-x86.rc:recovery/root/system/etc/init/init.recovery.device-x86.rc",
+			}
+		}),
+		prepareMockRamdiksNodeList,
+		android.FixtureMergeMockFs(android.MockFS{
+			"build/soong/fsgen/Android.bp": []byte(`
+			soong_filesystem_creator {
+				name: "foo",
+			}
+			`),
+			"device/sample/etc/init.recovery.device-x86.rc": nil,
+		}),
+	).RunTest(t)
+
+	android.AssertBoolEquals(
+		t,
+		"Generated vendor_boot image expected to depend on recovery fragment",
+		true,
+		java.CheckModuleHasDependency(t, result.TestContext, "test_product_generated_vendor_boot_image", "android_arm64_armv8-a", "test_product_generated_recovery_image"),
+	)
+
+	generatedModuleOverlap := result.ModuleForTests(t, "recovery-device_sample_etc-recovery_root_system_etc_init-0", "android_recovery_common").Module()
+	etcModuleOverlap := generatedModuleOverlap.(*etc.PrebuiltEtc)
+	android.AssertStringEquals(
+		t,
+		"module expected to have . install path",
+		".",
+		etcModuleOverlap.BaseDir(),
+	)
+	android.AssertStringEquals(
+		t,
+		"module expected to set correct relative_install_path properties",
+		"system/etc/init",
+		etcModuleOverlap.SubDir(),
+	)
+	android.AssertBoolEquals(
+		t,
+		"module expected to set install_in_root property",
+		true,
+		getModuleProp(generatedModuleOverlap, func(actual interface{}) bool {
+			if p, ok := actual.(*etc.PrebuiltRootProperties); ok {
+				return proptools.Bool(p.Install_in_root)
+			}
+			return false
+		}),
 	)
 }

@@ -94,6 +94,10 @@ func (a ApexInfo) Variation() string {
 	return a.ApexVariationName
 }
 
+func (a ApexInfo) MatchesAny() bool {
+	return false
+}
+
 // Minimize is called during a transition from a module with a unique variation per apex to a module that should
 // share variations between apexes.  It returns a minimized ApexInfo that removes any apex names and replaces
 // the variation name with one computed from the remaining properties.
@@ -445,7 +449,7 @@ func (m *ApexModuleBase) BuildForApex(apex ApexInfo) {
 // Implements ApexModule
 func (m *ApexModuleBase) InAnyApex() bool {
 	for _, apex_name := range m.ApexProperties.Apex_available {
-		if apex_name != AvailableToPlatform {
+		if apex_name != AvailableToPlatform && apex_name != AvailableToAnyNonUpdatableApex {
 			return true
 		}
 	}
@@ -493,19 +497,20 @@ func (m BaseDepInSameApexChecker) IncomingDepIsInSameApex(tag blueprint.Dependen
 }
 
 const (
-	AvailableToPlatform = "//apex_available:platform"
-	AvailableToAnyApex  = "//apex_available:anyapex"
+	AvailableToPlatform            = "//apex_available:platform"
+	AvailableToAnyApex             = "//apex_available:anyapex"
+	AvailableToAnyNonUpdatableApex = "//apex_available:any_non_updatable_apex"
 )
 
 // CheckAvailableForApex provides the default algorithm for checking the apex availability. When the
-// availability is empty, it defaults to ["//apex_available:platform"] which means "available to the
-// platform but not available to any APEX". When the list is not empty, `what` is matched against
-// the list. If there is any matching element in the list, thus function returns true. The special
-// availability "//apex_available:anyapex" matches with anything except for
-// "//apex_available:platform".
+// availability is empty, it defaults to ["//apex_available:platform", "//apex_available:non_updatable_apex"]
+// which means "available to the platform and non-updatable apexes".
+// When the list is not empty, `what` is matched against the list. If there is any matching
+// element in the list, thus function returns true. The special availability
+// "//apex_available:anyapex" matches with anything except for "//apex_available:platform".
 func CheckAvailableForApex(what string, apex_available []string) bool {
 	if len(apex_available) == 0 {
-		return what == AvailableToPlatform
+		return what == AvailableToPlatform || what == AvailableToAnyNonUpdatableApex
 	}
 
 	// TODO b/248601389
@@ -516,6 +521,10 @@ func CheckAvailableForApex(what string, apex_available []string) bool {
 	for _, apex_name := range apex_available {
 		// exact match.
 		if apex_name == what {
+			return true
+		}
+		// //apex_available:platform implies //apex_available:non_updatable_apex
+		if apex_name == AvailableToPlatform && what == AvailableToAnyNonUpdatableApex {
 			return true
 		}
 		// //apex_available:anyapex matches with any apex name, but not //apex_available:platform
@@ -567,7 +576,7 @@ func (m *ApexModuleBase) AlwaysRequiresPlatformApexVariant() bool {
 // This function makes sure that the apex_available property is valid
 func (m *ApexModuleBase) checkApexAvailableProperty(mctx BaseModuleContext) {
 	for _, n := range m.ApexProperties.Apex_available {
-		if n == AvailableToPlatform || n == AvailableToAnyApex {
+		if n == AvailableToPlatform || n == AvailableToAnyApex || n == AvailableToAnyNonUpdatableApex {
 			continue
 		}
 		// Optional segment should always have ? surrounded by dots(.) if in the middle.

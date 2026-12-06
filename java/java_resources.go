@@ -45,7 +45,11 @@ func ResourceDirsToFiles(ctx android.BaseModuleContext,
 	var excludeFiles []string
 
 	for _, exclude := range excludeResourceDirs {
-		dirs := ctx.Glob(android.PathForSource(ctx, ctx.ModuleDir()).Join(ctx, exclude).String(), nil)
+		excludePath := android.PathForSource(ctx, ctx.ModuleDir()).Join(ctx, exclude)
+		dirs := ctx.GlobPaths(pathtools.GlobArgs{Pattern: excludePath.String()})
+		if len(dirs) == 0 {
+			ctx.PropertyErrorf("exclude_java_resource_dirs", "directory %q not found", excludePath)
+		}
 		for _, dir := range dirs {
 			excludeDirs = append(excludeDirs, dir.String())
 			excludeFiles = append(excludeFiles, dir.(android.SourcePath).Join(ctx, "**/*").String())
@@ -58,9 +62,22 @@ func ResourceDirsToFiles(ctx android.BaseModuleContext,
 
 	for _, resourceDir := range resourceDirs {
 		// resourceDir may be a glob, resolve it first
-		dirs := ctx.Glob(android.PathForSource(ctx, ctx.ModuleDir()).Join(ctx, resourceDir).String(), excludeDirs)
+		resourcePath := android.PathForSource(ctx, ctx.ModuleDir()).Join(ctx, resourceDir)
+		dirs := ctx.GlobPaths(pathtools.GlobArgs{
+			Pattern:  resourcePath.String(),
+			Excludes: excludeDirs,
+		})
+		if len(dirs) == 0 {
+			// Only report an error if the glob is still empty without taking into account the excluded directories.
+			if len(ctx.GlobPaths(pathtools.GlobArgs{Pattern: resourcePath.String()})) == 0 {
+				ctx.PropertyErrorf("java_resource_dirs", "directory %q not found", resourcePath)
+			}
+		}
 		for _, dir := range dirs {
-			files := ctx.GlobFiles(filepath.Join(dir.String(), "**/*"), excludeFiles)
+			files := ctx.GlobFiles(pathtools.GlobArgs{
+				Pattern:  filepath.Join(dir.String(), "**/*"),
+				Excludes: excludeFiles,
+			})
 			deps = append(deps, resourceDeps{
 				dir:   dir,
 				files: files,

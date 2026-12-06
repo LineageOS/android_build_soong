@@ -106,9 +106,9 @@ func test(t *testing.T, bp string) *android.TestResult {
 
 		"build/soong/scripts/jar-wrapper.sh": nil,
 
-		"jdk8/jre/lib/jce.jar": nil,
-		"jdk8/jre/lib/rt.jar":  nil,
-		"jdk8/lib/tools.jar":   nil,
+		"prebuilts/jdk/jdk8/linux-x86/jre/lib/jce.jar": nil,
+		"prebuilts/jdk/jdk8/linux-x86/jre/lib/rt.jar":  nil,
+		"prebuilts/jdk/jdk8/linux-x86/lib/tools.jar":   nil,
 
 		"bar-doc/a.java":                 nil,
 		"bar-doc/b.java":                 nil,

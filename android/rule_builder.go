@@ -51,26 +51,31 @@ type RuleBuilder struct {
 	pctx PackageContext
 	ctx  BuilderContext
 
-	commands         []*RuleBuilderCommand
-	installs         RuleBuilderInstalls
-	temporariesSet   map[WritablePath]bool
-	restat           bool
-	sbox             bool
-	highmem          bool
-	remoteable       RemoteRuleSupports
-	toolchainPaths   []string
-	rbeParams        *remoteexec.REParams
-	outDir           WritablePath
-	sboxOutSubDir    string
-	sboxManifestPath WritablePath
-	missingDeps      []string
-	args             map[string]string
-	nsjail           bool
-	nsjailKeepGendir bool
-	nsjailBasePath   WritablePath
-	nsjailImplicits  Paths
-	dirDepsFile      WritablePath
-	sandboxDisabled  bool
+	commands           []*RuleBuilderCommand
+	installs           RuleBuilderInstalls
+	temporariesSet     map[WritablePath]bool
+	restat             bool
+	sbox               bool
+	highmem            bool
+	midmem             bool
+	toolchainPaths     []string
+	rbeParams          *remoteexec.REParams
+	outDir             WritablePath
+	sboxOutSubDir      string
+	sboxManifestPath   WritablePath
+	missingDeps        []string
+	args               map[string]string
+	nsjail             bool
+	nsjailKeepGendir   bool
+	nsjailBasePath     WritablePath
+	nsjailImplicits    Paths
+	dirDepsFile        WritablePath
+	sandboxDisabled    bool
+	directoryImplicits DirectoryPaths
+
+	remote         blueprint.RemoteEnabledStatus
+	remotePlatform blueprint.RemotePlatform
+	remoteTimeout  int
 }
 
 // NewRuleBuilder returns a newly created RuleBuilder.
@@ -145,13 +150,21 @@ func (r *RuleBuilder) Restat() *RuleBuilder {
 // rules.
 func (r *RuleBuilder) HighMem() *RuleBuilder {
 	r.highmem = true
+	r.midmem = false
 	return r
 }
 
-// Remoteable marks the rule as supporting remote execution.
-func (r *RuleBuilder) Remoteable(supports RemoteRuleSupports) *RuleBuilder {
-	r.remoteable = supports
+// MidMem marks the rule as a mid memory rule, which will limit how many run in parallel with other mid memory
+// rules.
+func (r *RuleBuilder) MidMem() *RuleBuilder {
+	r.highmem = false
+	r.midmem = true
 	return r
+}
+
+// IsHighMem returns true if the rule was marked as a high memory rule.
+func (r *RuleBuilder) IsHighMem() bool {
+	return r.highmem
 }
 
 // ToolchianPaths adds toolchain paths.
@@ -294,7 +307,8 @@ func (r *RuleBuilder) Inputs() Paths {
 
 	inputs := make(map[string]Path)
 	for _, c := range r.commands {
-		for _, input := range append(c.inputs, c.implicits...) {
+		cmdInputs := append(c.inputs, c.implicits...)
+		for _, input := range cmdInputs {
 			inputStr := input.String()
 			if _, isOutput := outputs[inputStr]; !isOutput {
 				if _, isDepFile := depFiles[inputStr]; !isDepFile {
@@ -381,6 +395,28 @@ func (r *RuleBuilder) Outputs() WritablePaths {
 		if !r.temporariesSet[output] {
 			outputList = append(outputList, output)
 		}
+	}
+
+	sort.Slice(outputList, func(i, j int) bool {
+		return outputList[i].String() < outputList[j].String()
+	})
+
+	return outputList
+}
+
+// directoryOutputs returns the list of directory paths that were passed to the RuleBuilderCommand
+// methods that take directory output paths. The list is sorted and duplicates removed.
+func (r *RuleBuilder) directoryOutputs() WritableDirectoryPaths {
+	outputs := make(map[string]WritableDirectoryPath)
+	for _, c := range r.commands {
+		for _, output := range c.directoryOutputs {
+			outputs[output.String()] = output
+		}
+	}
+
+	var outputList WritableDirectoryPaths
+	for _, output := range outputs {
+		outputList = append(outputList, output)
 	}
 
 	sort.Slice(outputList, func(i, j int) bool {
@@ -505,7 +541,7 @@ var _ BuilderContext = SingletonContext(nil)
 
 func (r *RuleBuilder) depFileMergerCmd(depFiles WritablePaths) *RuleBuilderCommand {
 	return r.Command().
-		builtToolWithoutDeps("dep_fixer").
+		builtToolImpl("dep_fixer", false).
 		Inputs(depFiles.Paths())
 }
 
@@ -514,7 +550,7 @@ func (r *RuleBuilder) dirsToDepFileCmd(dirs DirectoryPaths, target WritablePath)
 		panic("You must call DirDepsFile() to use directory inputs")
 	}
 	return r.Command().
-		builtToolWithoutDeps("dir_to_depfile").
+		builtToolImpl("dir_to_depfile", false).
 		FlagWithDepFile("-o ", r.dirDepsFile).
 		FlagWithArg("-t ", target.String()).
 		Text(strings.Join(dirs.Strings(), " "))
@@ -530,12 +566,51 @@ func (r *RuleBuilder) SandboxDisabled() *RuleBuilder {
 	return r
 }
 
+type RuleBuilderRemoteOptions struct {
+	// The machine type to run the action on
+	Platform blueprint.RemotePlatform
+	// Timeout in minutes
+	Timeout int
+	// If the rule should only be remoted on dev builds (we have more capacity there)
+	DevBuildsOnly bool
+}
+
+// Calling Remote() will cause this rule to be executed on a remote worker.
+// An options struct can optionally passed to specify the platform (what machine type it runs on)
+// and timeout.
+func (r *RuleBuilder) Remote(options ...RuleBuilderRemoteOptions) *RuleBuilder {
+	if len(options) > 1 {
+		panic("Remote() expects at most one options struct")
+	}
+	r.remote = blueprint.RemoteEnabled
+	if len(options) == 1 {
+		r.remotePlatform = options[0].Platform
+		r.remoteTimeout = options[0].Timeout
+		if options[0].DevBuildsOnly {
+			r.remote = blueprint.RemoteEnabledDevBuilds
+		}
+	}
+	return r
+}
+
 var sandboxEnvOnceKey = NewOnceKey("sandbox_environment_variables")
+
+func filterPhonyPaths(paths Paths) Paths {
+	_, realPaths := FilterPathListPredicate(paths, func(p Path) bool {
+		_, isPhony := p.(PhonyPath)
+		return !isPhony
+	})
+	return realPaths
+}
 
 // Build adds the built command line to the build graph, with dependencies on Inputs and Tools, and output files for
 // Outputs.
 func (r *RuleBuilder) Build(name string, desc string) {
 	name = ninjaNameEscape(name)
+
+	if r.sbox && len(r.directoryOutputs()) > 0 {
+		panic("Directory outputs not supported with sbox")
+	}
 
 	if len(r.missingDeps) > 0 {
 		r.ctx.Build(r.pctx, BuildParams{
@@ -577,6 +652,7 @@ func (r *RuleBuilder) Build(name string, desc string) {
 	outputs := r.Outputs()
 	inputs := r.Inputs()
 	rspFiles := r.rspFiles()
+	orderOnlys := r.OrderOnlys()
 
 	if len(commands) == 0 {
 		return
@@ -627,24 +703,44 @@ func (r *RuleBuilder) Build(name string, desc string) {
 			nsjailCmd.WriteString(dst)
 		}
 
-		for _, input := range inputs {
-			addBindMount(input.String(), r.nsjailPathForInputRel(input))
+		type nsjailMounts struct {
+			src string
+			dst string
+		}
+		allNsjailBindmounts := []nsjailMounts{}
+
+		for _, input := range filterPhonyPaths(inputs) {
+			allNsjailBindmounts = append(allNsjailBindmounts, nsjailMounts{src: input.String(), dst: r.nsjailPathForInputRel(input)})
 		}
 		for _, input := range r.OrderOnlys() {
-			addBindMount(input.String(), r.nsjailPathForInputRel(input))
+			allNsjailBindmounts = append(allNsjailBindmounts, nsjailMounts{src: input.String(), dst: r.nsjailPathForInputRel(input)})
 		}
 		for _, tool := range tools {
-			addBindMount(tool.String(), nsjailPathForToolRel(r.ctx, tool))
+			allNsjailBindmounts = append(allNsjailBindmounts, nsjailMounts{src: tool.String(), dst: r.nsjailPathForInputRel(tool)})
 		}
 		inputs = append(inputs, tools...)
 		for _, c := range r.commands {
 			for _, directory := range c.implicitDirectories {
-				addBindMount(directory.String(), directory.String())
+				allNsjailBindmounts = append(allNsjailBindmounts, nsjailMounts{src: directory.String(), dst: directory.String()})
 			}
 			for _, tool := range c.packagedTools {
-				addBindMount(tool.srcPath.String(), nsjailPathForPackagedToolRel(tool))
+				allNsjailBindmounts = append(allNsjailBindmounts, nsjailMounts{src: tool.srcPath.String(), dst: nsjailPathForPackagedToolRel(tool)})
 				inputs = append(inputs, tool.srcPath)
 			}
+			for _, dep := range c.extraPhonyDeps {
+				allNsjailBindmounts = append(allNsjailBindmounts, nsjailMounts{src: dep.String(), dst: r.nsjailPathForInputRel(dep)})
+			}
+		}
+
+		sort.Slice(allNsjailBindmounts, func(i, j int) bool {
+			if allNsjailBindmounts[i].dst != allNsjailBindmounts[j].dst {
+				return allNsjailBindmounts[i].dst < allNsjailBindmounts[j].dst
+			}
+			return allNsjailBindmounts[i].src < allNsjailBindmounts[j].src
+		})
+
+		for _, m := range allNsjailBindmounts {
+			addBindMount(m.src, m.dst)
 		}
 
 		// These directories are necessary to run native host tools like /bin/bash and py3-cmd.
@@ -680,7 +776,7 @@ func (r *RuleBuilder) Build(name string, desc string) {
 		for _, tool := range tools {
 			command.CopyBefore = append(command.CopyBefore, &sbox_proto.Copy{
 				From: proto.String(tool.String()),
-				To:   proto.String(sboxPathForToolRel(r.ctx, tool)),
+				To:   proto.String(r.sboxPathForInputRel(tool)),
 			})
 		}
 		for _, c := range r.commands {
@@ -700,7 +796,7 @@ func (r *RuleBuilder) Build(name string, desc string) {
 		}
 
 		// add copy rules to the manifest to copy each input into the sbox directory.
-		for _, input := range inputs {
+		for _, input := range filterPhonyPaths(inputs) {
 			command.CopyBefore = append(command.CopyBefore, &sbox_proto.Copy{
 				From: proto.String(input.String()),
 				To:   proto.String(r.sboxPathForInputRel(input)),
@@ -711,6 +807,14 @@ func (r *RuleBuilder) Build(name string, desc string) {
 				From: proto.String(input.String()),
 				To:   proto.String(r.sboxPathForInputRel(input)),
 			})
+		}
+		for _, c := range r.commands {
+			for _, input := range c.extraPhonyDeps {
+				command.CopyBefore = append(command.CopyBefore, &sbox_proto.Copy{
+					From: proto.String(input.String()),
+					To:   proto.String(r.sboxPathForInputRel(input)),
+				})
+			}
 		}
 		for _, c := range r.commands {
 			for _, directory := range c.implicitDirectories {
@@ -748,7 +852,6 @@ func (r *RuleBuilder) Build(name string, desc string) {
 			var result []*sbox_proto.EnvironmentVariable
 			inheritedVars := []string{
 				"PATH",
-				"JAVA_HOME",
 				"TMPDIR",
 				// Allow RBE variables because the art tests invoke RBE manually
 				"RBE_log_dir",
@@ -763,6 +866,14 @@ func (r *RuleBuilder) Build(name string, desc string) {
 					Name: proto.String(v),
 					State: &sbox_proto.EnvironmentVariable_Inherit{
 						Inherit: true,
+					},
+				})
+			}
+			if javaHome := JavaHomeString(r.ctx); javaHome != "" {
+				result = append(result, &sbox_proto.EnvironmentVariable{
+					Name: proto.String("JAVA_HOME"),
+					State: &sbox_proto.EnvironmentVariable_Value{
+						Value: javaHome,
 					},
 				})
 			}
@@ -833,7 +944,7 @@ func (r *RuleBuilder) Build(name string, desc string) {
 				sandboxDisabled: r.sandboxDisabled,
 			},
 		}
-		sboxCmd.builtToolWithoutDeps("sbox").
+		sboxCmd.builtToolImpl("sbox", false).
 			FlagWithArg("--sandbox-path ", shared.TempDirForOutDir(PathForOutput(r.ctx).String())).
 			FlagWithArg("--output-dir ", r.outDir.String()).
 			FlagWithInput("--manifest ", r.sboxManifestPath)
@@ -847,6 +958,7 @@ func (r *RuleBuilder) Build(name string, desc string) {
 		commandString = sboxCmd.buf.String()
 		tools = append(tools, sboxCmd.tools...)
 		inputs = append(inputs, sboxCmd.inputs...)
+		orderOnlys = append(orderOnlys, sboxCmd.orderOnlys...)
 
 		if len(r.toolchainPaths) > 0 {
 			// set PATH for java command etc here.
@@ -859,7 +971,7 @@ func (r *RuleBuilder) Build(name string, desc string) {
 			var remoteRspFiles Paths
 			var remoteInputs Paths
 
-			remoteInputs = append(remoteInputs, inputs...)
+			remoteInputs = append(remoteInputs, filterPhonyPaths(inputs)...)
 			remoteInputs = append(remoteInputs, tools...)
 
 			for _, rspFile := range rspFiles {
@@ -869,7 +981,7 @@ func (r *RuleBuilder) Build(name string, desc string) {
 
 			if len(remoteInputs) > 0 {
 				inputsListFile := r.sboxManifestPath.ReplaceExtension(r.ctx, "rbe_inputs.list")
-				writeRspFileRule(r.ctx, inputsListFile, remoteInputs)
+				WriteRspFileRule(r.ctx, inputsListFile, remoteInputs)
 				remoteRspFiles = append(remoteRspFiles, inputsListFile)
 				// Add the new rsp file as an extra input to the rule.
 				inputs = append(inputs, inputsListFile)
@@ -879,6 +991,10 @@ func (r *RuleBuilder) Build(name string, desc string) {
 			r.rbeParams.RSPFiles = remoteRspFiles.Strings()
 			rewrapperCommand := r.rbeParams.NoVarTemplate(r.ctx.Config().RBEWrapper())
 			commandString = rewrapperCommand + " bash -c '" + strings.ReplaceAll(commandString, `'`, `'\''`) + "'"
+		}
+	} else {
+		if javaHome := JavaHomeString(r.ctx); javaHome != "" {
+			commandString = "export JAVA_HOME=" + javaHome + "; " + commandString
 		}
 	}
 
@@ -901,7 +1017,7 @@ func (r *RuleBuilder) Build(name string, desc string) {
 
 		for _, rspFile := range rspFiles[1:] {
 			// Any additional rsp files need an extra rule to write the file.
-			writeRspFileRule(r.ctx, rspFile.file, rspFile.paths)
+			WriteRspFileRule(r.ctx, rspFile.file, rspFile.paths)
 			// The main rule needs to depend on the inputs listed in the extra rsp file.
 			inputs = append(inputs, rspFile.paths...)
 			// The main rule needs to depend on the extra rsp file.
@@ -910,14 +1026,10 @@ func (r *RuleBuilder) Build(name string, desc string) {
 	}
 
 	var pool blueprint.Pool
-	if r.ctx.Config().UseREWrapper() && r.remoteable.RBE {
-		// When USE_REWRAPPER=true is set and the rule is supported by RBE, use the
-		// remotePool.
-		pool = remotePool
-	} else if r.highmem {
+	if r.highmem {
 		pool = highmemPool
-	} else if r.ctx.Config().REWrapperRemoteBuild() {
-		pool = localPool
+	} else if r.midmem {
+		pool = midmemPool
 	}
 
 	// If the command length is getting close to linux's maximum, dump it to a file, which allows
@@ -926,9 +1038,16 @@ func (r *RuleBuilder) Build(name string, desc string) {
 		hasher := sha256.New()
 		hasher.Write([]byte(output.String()))
 		script := PathForOutput(r.ctx, "rule_builder_scripts", fmt.Sprintf("%x.sh", hasher.Sum(nil)))
-		commandString = "#!/usr/bin/env sh\nset -eu\n\n" + commandString + "\n"
+		commandString = "#!/usr/bin/env bash\nset -eu\n\n" + commandString + "\n"
 		WriteExecutableFileRuleVerbatim(r.ctx, script, commandString)
 		inputs = append(inputs, script)
+		bashDeps, bashOrderOnlys, err := r.ctx.Config().DepsPathsFromHostTool(r.ctx, Bash)
+		if err != nil {
+			panic(err)
+		}
+
+		inputs = append(inputs, bashDeps...)
+		orderOnlys = append(orderOnlys, bashOrderOnlys...)
 		commandString = script.String()
 	}
 
@@ -945,13 +1064,33 @@ func (r *RuleBuilder) Build(name string, desc string) {
 	if !ok {
 		panic("Could not get caller of rulebuilder")
 	}
-	// absSrcDir is "" in tests
-	if absSrcDir != "" {
-		var err error
-		file, err = filepath.Rel(absSrcDir, file)
-		if err != nil {
-			panic(err)
+	// absSrcDir is "" in tests, and the build-tools build runs `go test` directly, without going
+	// through soong/blueprint, so -trimpath is not used. Also developers run `go test` locally
+	// without -trimpath, so relax this check in that case.
+	if filepath.IsAbs(file) && absSrcDir != "" {
+		panic(fmt.Sprintf("runtime.Caller returned absolute path, missing -trimpath? %s", file))
+	}
+
+	var directoryImplicits DirectoryPaths
+	directoryImplicits = append(directoryImplicits, r.directoryImplicits...)
+	for _, dir := range r.implicitDirectories() {
+		directoryImplicits = append(directoryImplicits, dir)
+	}
+	directoryImplicits = FirstUniqueDirectoryPaths(directoryImplicits)
+
+	if len(r.directoryOutputs()) > 0 {
+		directoryOutputs := make(map[string]bool)
+		for _, dir := range r.directoryOutputs() {
+			directoryOutputs[dir.String()] = true
 		}
+
+		var filteredImplicits DirectoryPaths
+		for _, dir := range directoryImplicits {
+			if !directoryOutputs[dir.String()] {
+				filteredImplicits = append(filteredImplicits, dir)
+			}
+		}
+		directoryImplicits = filteredImplicits
 	}
 
 	r.ctx.Build(r.pctx, BuildParams{
@@ -964,17 +1103,22 @@ func (r *RuleBuilder) Build(name string, desc string) {
 			Pool:            pool,
 			SandboxDisabled: r.sandboxDisabled,
 			Source:          fmt.Sprintf("%s:%d", file, line),
+			Remote:          r.remote,
+			RemotePlatform:  r.remotePlatform,
+			RemoteTimeout:   r.remoteTimeout,
 		}, args_vars...),
-		Inputs:          rspFileInputs,
-		Implicits:       inputs,
-		OrderOnly:       r.OrderOnlys(),
-		Validations:     r.Validations(),
-		Output:          output,
-		ImplicitOutputs: implicitOutputs,
-		Depfile:         depFile,
-		Deps:            depFormat,
-		Description:     desc,
-		Args:            r.args,
+		Inputs:             rspFileInputs,
+		Implicits:          inputs,
+		DirectoryImplicits: directoryImplicits,
+		OrderOnly:          orderOnlys,
+		Validations:        r.Validations(),
+		Output:             output,
+		ImplicitOutputs:    implicitOutputs,
+		DirectoryOutputs:   r.directoryOutputs(),
+		Depfile:            depFile,
+		Deps:               depFormat,
+		Description:        desc,
+		Args:               r.args,
 	})
 }
 
@@ -991,11 +1135,13 @@ type RuleBuilderCommand struct {
 	orderOnlys          Paths
 	validations         Paths
 	outputs             WritablePaths
+	directoryOutputs    WritableDirectoryPaths
 	depFiles            WritablePaths
 	tools               Paths
 	packagedTools       []PackagingSpec
 	rspFiles            []rspFileAndPaths
 	implicitDirectories DirectoryPaths
+	extraPhonyDeps      Paths
 }
 
 type rspFileAndPaths struct {
@@ -1083,18 +1229,6 @@ func (c *RuleBuilderCommand) PathForOutput(path WritablePath) string {
 	return path.String()
 }
 
-func sboxPathForToolRel(ctx BuilderContext, path Path) string {
-	// Errors will be handled in RuleBuilder.Build where we have a context to report them
-	toolDir := pathForInstall(ctx, ctx.Config().BuildOS, ctx.Config().BuildArch, "")
-	relOutSoong, isRelOutSoong, _ := maybeRelErr(toolDir.String(), path.String())
-	if isRelOutSoong {
-		// The tool is in the Soong output directory, it will be copied to __SBOX_OUT_DIR__/tools/out
-		return filepath.Join(sboxToolsSubDir, "out", relOutSoong)
-	}
-	// The tool is in the source directory, it will be copied to __SBOX_OUT_DIR__/tools/src
-	return filepath.Join(sboxToolsSubDir, "src", path.String())
-}
-
 func (r *RuleBuilder) _sboxPathForInputRel(path Path) (rel string, inSandbox bool) {
 	// Errors will be handled in RuleBuilder.Build where we have a context to report them
 	rel, isRelSboxOut, _ := maybeRelErr(r.outDir.String(), path.String())
@@ -1118,18 +1252,6 @@ func (r *RuleBuilder) sboxPathForInputRel(path Path) string {
 
 func sboxPathForPackagedToolRel(spec PackagingSpec) string {
 	return filepath.Join(sboxToolsSubDir, "out", spec.relPathInPackage)
-}
-
-func nsjailPathForToolRel(ctx BuilderContext, path Path) string {
-	// Errors will be handled in RuleBuilder.Build where we have a context to report them
-	toolDir := pathForInstall(ctx, ctx.Config().BuildOS, ctx.Config().BuildArch, "")
-	relOutSoong, isRelOutSoong, _ := maybeRelErr(toolDir.String(), path.String())
-	if isRelOutSoong {
-		// The tool is in the Soong output directory, it will be copied to __SBOX_OUT_DIR__/tools/out
-		return filepath.Join(nsjailToolsSubDir, "out", relOutSoong)
-	}
-	// The tool is in the source directory, it will be copied to __SBOX_OUT_DIR__/tools/src
-	return filepath.Join(nsjailToolsSubDir, "src", path.String())
 }
 
 func (r *RuleBuilder) nsjailPathForInputRel(path Path) string {
@@ -1169,32 +1291,14 @@ func (c *RuleBuilderCommand) PathForPackagedTool(spec PackagingSpec) string {
 // the corresponding path for the tool in the sbox sandbox if sbox is enabled, or the original path
 // if it is not.  This can be used  on the RuleBuilder command line to reference the tool.
 func (c *RuleBuilderCommand) PathForTool(path Path) string {
-	if c.rule.sbox {
-		return filepath.Join(sboxSandboxBaseDir, sboxPathForToolRel(c.rule.ctx, path))
-	} else if c.rule.nsjail {
-		return nsjailPathForToolRel(c.rule.ctx, path)
-	}
-	return path.String()
+	return c.PathForInput(path)
 }
 
 // PathsForTools takes a list of paths to tools, which may be output files or source files, and
 // returns the corresponding paths for the tools in the sbox sandbox if sbox is enabled, or the
 // original paths if it is not.  This can be used  on the RuleBuilder command line to reference the tool.
 func (c *RuleBuilderCommand) PathsForTools(paths Paths) []string {
-	if c.rule.sbox {
-		var ret []string
-		for _, path := range paths {
-			ret = append(ret, filepath.Join(sboxSandboxBaseDir, sboxPathForToolRel(c.rule.ctx, path)))
-		}
-		return ret
-	} else if c.rule.nsjail {
-		var ret []string
-		for _, path := range paths {
-			ret = append(ret, nsjailPathForToolRel(c.rule.ctx, path))
-		}
-		return ret
-	}
-	return paths.Strings()
+	return c.PathsForInputs(paths)
 }
 
 // PackagedTool adds the specified tool path to the command line.  It can only be used with tool
@@ -1326,11 +1430,6 @@ func (c *RuleBuilderCommand) ImplicitTools(paths Paths) *RuleBuilderCommand {
 
 // Returns the [ModuleProxy] of the tool from dependencies.
 func (c *RuleBuilderCommand) getToolModule(tool string) ModuleProxy {
-	// TODO(jihoonkang): Establish sbox dependency for all modules that utilizes
-	// RuleBuilder.
-	if tool == "sbox" {
-		return ModuleProxy{}
-	}
 	ctx := c.rule.ctx
 	toolModule := ModuleProxy{}
 
@@ -1342,6 +1441,7 @@ func (c *RuleBuilderCommand) getToolModule(tool string) ModuleProxy {
 	}
 
 	var ctxInfo ctxInfoStruct
+	addToolMethod := "AddHostToolDependencies"
 	switch ctxType := ctx.(type) {
 	case ModuleContext:
 		ctxInfo = ctxInfoStruct{
@@ -1358,6 +1458,7 @@ func (c *RuleBuilderCommand) getToolModule(tool string) ModuleProxy {
 		if toolModule.IsNil() {
 			toolModule = ctxType.GetModuleProxy(tool, ctxType.Config().BuildOSCommonTarget.Variations())
 		}
+		addToolMethod = "AddToolDeps"
 	case builderContextForTests:
 		ctxInfo = ctxInfoStruct{
 			allowlisted: true,
@@ -1371,11 +1472,11 @@ func (c *RuleBuilderCommand) getToolModule(tool string) ModuleProxy {
 		}
 	}
 
-	if !c.rule.sandboxDisabled && !ctxInfo.allowlisted && toolModule.IsNil() {
+	if !ctxInfo.allowlisted && toolModule.IsNil() {
 		if ctx.Config().AllowMissingDependencies() {
 			c.rule.MissingDeps([]string{tool})
 		} else {
-			ctxInfo.errorFunc("Host tool %s not found in deps. Please add a dependency to the tool using AddHostToolDependencies", tool)
+			ctxInfo.errorFunc("Host tool %s not found in deps. Please add a dependency to the tool using %s", tool, addToolMethod)
 		}
 	}
 	return toolModule
@@ -1393,16 +1494,17 @@ func (c *RuleBuilderCommand) getToolTransitiveDeps(tool string) InstallPaths {
 	return transitiveInstallFiles
 }
 
-func (c *RuleBuilderCommand) getHostToolRuntimeDeps(tool string) Paths {
+// getHostToolRuntimeDeps returns the runtime dependencies and order only dependencies of a host tool.
+func (c *RuleBuilderCommand) getHostToolRuntimeDeps(tool string) (hostToolRuntimedeps Paths, hostToolRuntimeOrderOnlys Paths) {
 	toolModule := c.getToolModule(tool)
-	var runtimeHostToolDeps Paths
 	if !toolModule.IsNil() {
-		if deps := OtherModulePointerProviderOrDefault(c.rule.ctx, toolModule, CommonModuleInfoProvider).RuntimeHostToolDeps; deps != nil {
-			runtimeHostToolDeps = append(runtimeHostToolDeps, deps...)
+		if info := OtherModulePointerProviderOrDefault(c.rule.ctx, toolModule, CommonModuleInfoProvider); info != nil {
+			hostToolRuntimedeps = append(hostToolRuntimedeps, info.RuntimeHostToolDeps...)
+			hostToolRuntimeOrderOnlys = append(hostToolRuntimeOrderOnlys, info.RuntimeHostToolOrderOnlys...)
 		}
 	}
 
-	return runtimeHostToolDeps
+	return hostToolRuntimedeps, hostToolRuntimeOrderOnlys
 }
 
 // BuiltTool adds the specified tool path that was built using a host Soong module to the command line.  The path will
@@ -1415,34 +1517,72 @@ func (c *RuleBuilderCommand) BuiltTool(tool string) *RuleBuilderCommand {
 	if c.rule.ctx.Config().UseHostMusl() {
 		// If the host is using musl, assume that the tool was built against musl libc and include
 		// libc_musl.so in the sandbox.
-		// TODO(ccross): if we supported adding new dependencies during GenerateAndroidBuildActions
-		// this could be a dependency + TransitivePackagingSpecs.
 		c.ImplicitTool(c.rule.ctx.Config().HostJNIToolPath(c.rule.ctx, "libc_musl"))
+		c.ImplicitTools(c.rule.ctx.Config().PrebuiltBuildToolLibs(c.rule.ctx))
 	}
-	return c.builtToolWithoutDeps(tool)
+	return c.builtToolImpl(tool, false)
 }
 
-// builtToolWithoutDeps is similar to BuiltTool, but doesn't add any dependencies.  It is used
-// internally by RuleBuilder for helper tools that are known to be compiled statically.
-func (c *RuleBuilderCommand) builtToolWithoutDeps(tool string) *RuleBuilderCommand {
+// ImplicitBuiltTool adds the specified tool path to the dependencies returned by RuleBuilder.Tools.
+// It automatically handles toybox tools by adding the toybox binary, and falls back to host tools
+// built by Soong if not a toybox tool.
+//
+// It is equivalent to calling ImplicitTool with the path returned by BuiltTool, but without adding
+// the tool to the command line.
+func (c *RuleBuilderCommand) ImplicitBuiltTool(tool string) *RuleBuilderCommand {
+	if c.rule.ctx.Config().UseHostMusl() {
+		c.ImplicitTool(c.rule.ctx.Config().HostJNIToolPath(c.rule.ctx, "libc_musl"))
+		c.ImplicitTools(c.rule.ctx.Config().PrebuiltBuildToolLibs(c.rule.ctx))
+	}
+	return c.builtToolImpl(tool, true)
+}
+
+// builtToolImpl is the shared internal implementation for BuiltTool and ImplicitBuiltTool.
+// It resolves paths for Toybox tools, path interposer tools, and standard host tools,
+// and adds them as either command-line arguments or implicit dependencies based on the 'implicit' flag.
+func (c *RuleBuilderCommand) builtToolImpl(tool string, implicit bool) *RuleBuilderCommand {
 	ctx := c.rule.ctx
-	if _, ok := commonToyboxSymlinks[tool]; ok {
-		binary := PathForSource(ctx, fmt.Sprintf("prebuilts/build-tools/%s/bin/toybox", ctx.Config().PrebuiltOS()))
-		symlink := PathForSource(ctx, fmt.Sprintf("prebuilts/build-tools/path/%s/%s", ctx.Config().PrebuiltOS(), tool))
-		c.Tool(symlink)
-		c.ImplicitTool(binary)
+
+	var addTool func(Path) *RuleBuilderCommand
+	if implicit {
+		addTool = c.ImplicitTool
+	} else {
+		addTool = c.Tool
+	}
+
+	if tool, ok := GetSpecialHostTool(tool); ok {
+		depPaths, orderOnlys, err := ctx.Config().DepsPathsFromHostTool(ctx, tool)
+		if err != nil {
+			panic(err)
+		}
+		// TODO(b/475013705): it's currently assumed that the first dep is the tool to use.
+		// We should really use value instead, but that could be a path to a built file,
+		// in which case we would need to rewrite it if this was an sbox'd rule (as sbox'd
+		// rules always use out/ as their out dir), or not rewrite it if it wasn't a path.
+		addTool(depPaths[0])
+		c.ImplicitTools(depPaths[1:])
+		for _, orderOnly := range orderOnlys {
+			c.OrderOnly(orderOnly)
+		}
 		return c
 	}
 
-	cmd := c.Tool(ctx.Config().HostToolPath(c.rule.ctx, tool))
+	addTool(ctx.Config().HostToolPath(ctx, tool))
+
 	transitiveInstallFiles := c.getToolTransitiveDeps(tool).Paths()
 	if len(transitiveInstallFiles) > 0 {
-		cmd.ImplicitTools(transitiveInstallFiles)
+		c.ImplicitTools(transitiveInstallFiles)
 	}
 
-	cmd.ImplicitTools(c.getHostToolRuntimeDeps(tool))
+	hostToolRuntimedeps, hostToolRuntimeOrderOnlys := c.getHostToolRuntimeDeps(tool)
+	if len(hostToolRuntimedeps) > 0 {
+		c.ImplicitTools(hostToolRuntimedeps)
+	}
+	if len(hostToolRuntimeOrderOnlys) > 0 {
+		c.OrderOnlys(hostToolRuntimeOrderOnlys)
+	}
 
-	return cmd
+	return c
 }
 
 // PrebuiltBuildTool adds the specified tool path from prebuils/build-tools.  The path will be also added to the
@@ -1452,7 +1592,9 @@ func (c *RuleBuilderCommand) builtToolWithoutDeps(tool string) *RuleBuilderComma
 //
 //	cmd.Tool(ctx.Config().PrebuiltBuildTool(ctx, tool))
 func (c *RuleBuilderCommand) PrebuiltBuildTool(ctx PathContext, tool string) *RuleBuilderCommand {
-	return c.Tool(ctx.Config().PrebuiltBuildTool(ctx, tool))
+	c.Tool(ctx.Config().PrebuiltBuildTool(ctx, tool))
+	c.ImplicitTools(ctx.Config().PrebuiltBuildToolLibs(ctx))
+	return c
 }
 
 // Input adds the specified input path to the command line.  The path will also be added to the dependencies returned by
@@ -1486,13 +1628,38 @@ func (c *RuleBuilderCommand) Implicits(paths Paths) *RuleBuilderCommand {
 	return c
 }
 
-// ImplicitDirectory adds the specified input directory to the dependencies without modifying the
-// command line. Added directories will be bind-mounted for the nsjail.
-func (c *RuleBuilderCommand) ImplicitDirectory(path DirectoryPath) *RuleBuilderCommand {
-	if !c.rule.nsjail && !c.rule.sbox {
-		panic("ImplicitDirectory() must be called after Nsjail() or Sbox()")
+// ImplicitsWithNinjaPhony adds the specified phonyName to the dependencies returned by
+// RuleBuilder.Inputs without modifying the command line.
+// For RuleBuilders where Sbox is enabled, phonyName will be registered as a dependency,
+// but paths will be listed in the sbox manifest and copied as inputs.
+// For RuleBuilders where Sbox is not enabled, paths will not be added as dependencies and
+// only phonyName will be registered as a dependency.
+// This rule generates the phony rule, and the paths associated with the phonyName must
+// be identical across all modules. Otherwise, an error will be thrown.
+// This is useful in reducing the ninja file size.
+func (c *RuleBuilderCommand) ImplicitsWithNinjaPhony(ctx CreateNinjaPhonyOnceContext, paths Paths, phonyName string) *RuleBuilderCommand {
+	phonyPath := ctx.CreateNinjaPhonyOnce(CNPOArgs{
+		Name: phonyName,
+		Deps: paths,
+	})
+	if phonyPath != nil {
+		c.addImplicit(phonyPath)
 	}
-	c.implicitDirectories = append(c.implicitDirectories, path)
+	c.extraPhonyDeps = append(c.extraPhonyDeps, paths...)
+	return c
+}
+
+// ImplicitDirectory adds the specified input directory to the dependencies without modifying the
+// command line.
+// If the directory is a read-only source directory and the rule runs in a sandbox (nsjail or sbox),
+// the directory will be bind-mounted. If it is a writable output directory, it is tracked as a
+// build-time dependency.
+func (c *RuleBuilderCommand) ImplicitDirectory(path DirectoryPath) *RuleBuilderCommand {
+	if _, isWritable := path.(WritableDirectoryPath); !isWritable && (c.rule.nsjail || c.rule.sbox) {
+		c.implicitDirectories = append(c.implicitDirectories, path)
+	} else {
+		c.rule.directoryImplicits = append(c.rule.directoryImplicits, path)
+	}
 	return c
 }
 
@@ -1584,6 +1751,13 @@ func (c *RuleBuilderCommand) ImplicitOutput(path WritablePath) *RuleBuilderComma
 // the command line.
 func (c *RuleBuilderCommand) ImplicitOutputs(paths WritablePaths) *RuleBuilderCommand {
 	c.outputs = append(c.outputs, paths...)
+	return c
+}
+
+// ImplicitDirectoryOutput adds the specified directory output path to the dependencies returned by
+// RuleBuilder.directoryOutputs without modifying the command line.
+func (c *RuleBuilderCommand) ImplicitDirectoryOutput(path WritableDirectoryPath) *RuleBuilderCommand {
+	c.directoryOutputs = append(c.directoryOutputs, path)
 	return c
 }
 
@@ -1704,8 +1878,15 @@ func ninjaNameEscape(s string) string {
 // hashSrcFiles returns a hash of the list of source files.  It is used to ensure the command line
 // or the sbox textproto manifest change even if the input files are not listed on the command line.
 func hashSrcFiles(srcFiles Paths) string {
+	var realFiles []string
+	for _, f := range srcFiles {
+		if _, isPhony := f.(PhonyPath); isPhony {
+			continue
+		}
+		realFiles = append(realFiles, f.String())
+	}
 	h := sha256.New()
-	srcFileList := strings.Join(srcFiles.Strings(), "\n")
+	srcFileList := strings.Join(realFiles, "\n")
 	h.Write([]byte(srcFileList))
 	return fmt.Sprintf("%x", h.Sum(nil))
 }
@@ -1729,11 +1910,15 @@ func (builderContextForTests) Rule(PackageContext, string, blueprint.RuleParams,
 }
 func (builderContextForTests) Build(PackageContext, BuildParams) {}
 
+func (b builderContextForTests) CreateNinjaPhonyOnce(args CNPOArgs) Path {
+	return PathForPhony(b, args.Name)
+}
+
 func (builderContextForTests) otherModuleProvider(m ModuleOrProxy, provider blueprint.AnyProviderKey) (any, bool) {
 	return nil, false
 }
 
-func writeRspFileRule(ctx BuilderContext, rspFile WritablePath, paths Paths) {
+func WriteRspFileRule(ctx BuilderContext, rspFile WritablePath, paths Paths) {
 	buf := &strings.Builder{}
 	err := response.WriteRspFile(buf, paths.Strings())
 	if err != nil {

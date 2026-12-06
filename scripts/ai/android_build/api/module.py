@@ -18,7 +18,7 @@ from pathlib import Path
 from typing import Any, Callable, Optional
 from .env import BuildContext
 from .config import get_build_vars
-from .build import build_targets
+from .build import build_targets, ProgressCallbackType
 from interface.errors import ToolError
 
 MODULE_INFO_JSON = "module-info.json"
@@ -76,7 +76,7 @@ def _get_product_out(ctx: BuildContext) -> Path:
         raise ToolError("TARGET_PRODUCT not found in environment.")
     return Path(android_build_top) / "out/target/product" / product
 
-def _load_json_db(ctx: BuildContext, force_refresh: bool = False, progress_callback: Optional[Callable[[float, Optional[float]], None]] = None) -> dict[str, ModuleInfo]:
+def _load_json_db(ctx: BuildContext, force_refresh: bool = False, progress_callback: Optional[ProgressCallbackType] = None) -> dict[str, ModuleInfo]:
     """
     Loads module-info.json, rebuilding or reloading if necessary.
     Returns the dictionary of ModuleInfo objects.
@@ -112,7 +112,7 @@ def _load_json_db(ctx: BuildContext, force_refresh: bool = False, progress_callb
 
     return _MODULE_INFO_CACHE
 
-def get_module_info(ctx: BuildContext, module_name: str, force_refresh: bool = False, progress_callback: Optional[Callable[[float, Optional[float]], None]] = None) -> ModuleInfo:
+def get_module_info(ctx: BuildContext, module_name: str, force_refresh: bool = False, progress_callback: Optional[ProgressCallbackType] = None) -> ModuleInfo:
     """
     Retrieves information for a specific module.
 

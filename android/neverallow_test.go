@@ -375,16 +375,121 @@ var neverallowTests = []struct {
 			regexp.QuoteMeta("module \"foo\": violates neverallow requirements. Not allowed:\n\tproperties matching: \"Unchecked_module\" matches: .is-set"),
 		},
 	},
+	{
+		name: "system_other_specific not allowed",
+		fs: map[string][]byte{
+			"my/dir/Android.bp": []byte(`
+				cc_library {
+					name: "foo",
+					system_other_specific: true,
+				}`),
+		},
+		expectedErrors: []string{
+			"system_other_specific can only be used by PRODUCT_COPY_FILES",
+		},
+	},
+	// kotlin-reflect rule tests
+	{
+		name: "kotlin-reflect not allowed on device for non-test modules",
+		fs: map[string][]byte{
+			"external/kotlinc/Android.bp": []byte(`
+				java_library {
+					name: "kotlin-reflect",
+				}`),
+			"my/app/Android.bp": []byte(`
+				java_library {
+					name: "myapp",
+					static_libs: ["kotlin-reflect"],
+				}
+				java_library {
+					name: "myapp_false",
+					static_libs: ["kotlin-reflect"],
+					test_only: false,
+				}`),
+		},
+		expectedErrors: []string{
+			"module \"myapp\": violates neverallow requirements",
+			"module \"myapp_false\": violates neverallow requirements",
+		},
+	},
+	{
+		name: "kotlin-reflect allowed in test module types",
+		fs: map[string][]byte{
+			"external/kotlinc/Android.bp": []byte(`
+				java_library {
+					name: "kotlin-reflect",
+				}`),
+			"my/test/Android.bp": []byte(`
+				android_test {
+					name: "my_android_test",
+					static_libs: ["kotlin-reflect"],
+				}
+				java_test_helper_library {
+					name: "my_java_test_helper_library",
+					static_libs: ["kotlin-reflect"],
+				}`),
+		},
+	},
+	{
+		name: "kotlin-reflect allowed for host modules",
+		fs: map[string][]byte{
+			"external/kotlinc/Android.bp": []byte(`
+				java_library_host {
+					name: "kotlin-reflect",
+				}`),
+			"my/host/Android.bp": []byte(`
+				java_library_host {
+					name: "my_host_lib",
+					static_libs: ["kotlin-reflect"],
+				}`),
+		},
+	},
+	{
+		name: "kotlin-reflect allowed for test_only helper libraries",
+		fs: map[string][]byte{
+			"external/kotlinc/Android.bp": []byte(`
+				java_library {
+					name: "kotlin-reflect",
+				}`),
+			"my/helpers/Android.bp": []byte(`
+				java_library {
+					name: "my_test_helper",
+					static_libs: ["kotlin-reflect"],
+					test_only: true,
+				}`),
+		},
+	},
+	{
+		name: "kotlin-reflect allowed in allowlisted paths",
+		fs: map[string][]byte{
+			"external/kotlinc/Android.bp": []byte(`
+				java_library {
+					name: "kotlin-reflect",
+				}`),
+			"cts/tests/Android.bp": []byte(`
+				java_library {
+					name: "cts_lib",
+					static_libs: ["kotlin-reflect"],
+				}`),
+			"platform_testing/libraries/Android.bp": []byte(`
+				java_library {
+					name: "platform_testing_lib",
+					static_libs: ["kotlin-reflect"],
+				}`),
+		},
+	},
 }
 
 var prepareForNeverAllowTest = GroupFixturePreparers(
 	FixtureRegisterWithContext(func(ctx RegistrationContext) {
 		ctx.RegisterModuleType("cc_library", newMockCcLibraryModule)
 		ctx.RegisterModuleType("java_library", newMockJavaLibraryModule)
-		ctx.RegisterModuleType("java_library_host", newMockJavaLibraryModule)
+		ctx.RegisterModuleType("java_library_host", newMockJavaLibraryHostModule)
 		ctx.RegisterModuleType("java_device_for_host", newMockJavaLibraryModule)
 		ctx.RegisterModuleType("filesystem", newMockFilesystemModule)
 		ctx.RegisterModuleType("prebuilt_usr_srec", newMockPrebuiltUsrSrecModule)
+		ctx.RegisterModuleType("android_test", newMockNeverallowTestcasesModule)
+		ctx.RegisterModuleType("java_test_helper_library", newMockNeverallowTestcasesModule)
 	}),
 	PrepareForTestWithSoongConfigModuleBuildComponents,
 )
@@ -458,6 +563,7 @@ func (p *mockCcLibraryModule) GenerateAndroidBuildActions(ModuleContext) {
 
 type mockJavaLibraryProperties struct {
 	Libs                []string
+	Static_libs         []string
 	Sdk_version         *string
 	Uncompress_dex      *bool
 	Exclude_static_libs []string
@@ -466,14 +572,46 @@ type mockJavaLibraryProperties struct {
 
 type mockJavaLibraryModule struct {
 	ModuleBase
-	properties mockJavaLibraryProperties
+	properties       mockJavaLibraryProperties
+	sourceProperties SourceProperties
 }
 
 func newMockJavaLibraryModule() Module {
 	m := &mockJavaLibraryModule{}
-	m.AddProperties(&m.properties)
+	m.AddProperties(&m.properties, &m.sourceProperties)
 	InitAndroidModule(m)
+	m.base().commonProperties.CompileTarget.Os = Android
 	return m
+}
+
+func newMockJavaLibraryHostModule() Module {
+	m := &mockJavaLibraryModule{}
+	m.AddProperties(&m.properties, &m.sourceProperties)
+	InitAndroidModule(m)
+	m.base().commonProperties.CompileTarget.Os = Linux
+	return m
+}
+
+type mockNeverallowTestcasesModule struct {
+	mockJavaLibraryModule
+}
+
+func (m *mockNeverallowTestcasesModule) InstallInTestcases() bool {
+	return true
+}
+
+func newMockNeverallowTestcasesModule() Module {
+	m := &mockNeverallowTestcasesModule{}
+	m.AddProperties(&m.properties, &m.sourceProperties)
+	InitAndroidModule(m)
+	m.base().commonProperties.CompileTarget.Os = Android
+	return m
+}
+
+func (j *mockJavaLibraryModule) DepsMutator(ctx BottomUpMutatorContext) {
+	for _, lib := range j.properties.Static_libs {
+		ctx.AddDependency(ctx.Module(), staticDepTag, lib)
+	}
 }
 
 func (p *mockJavaLibraryModule) GenerateAndroidBuildActions(ModuleContext) {

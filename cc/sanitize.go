@@ -16,27 +16,27 @@ package cc
 
 import (
 	"fmt"
+	"path/filepath"
 	"sort"
 	"strings"
 	"sync"
 
 	"github.com/google/blueprint"
+	"github.com/google/blueprint/pathtools"
 	"github.com/google/blueprint/proptools"
 
 	"android/soong/android"
 	"android/soong/cc/config"
 	"android/soong/etc"
+	"android/soong/fuzz"
 )
 
 //go:generate go run ../../blueprint/gobtools/codegen
 
 var (
-	// Any C flags added by sanitizer which libTooling tools may not
-	// understand also need to be added to ClangLibToolingUnknownCflags in
-	// cc/config/clang.go
-
 	asanCflags = []string{
 		"-fno-omit-frame-pointer",
+		"-Wno-frame-larger-than=",
 	}
 
 	// DO NOT ADD MLLVM FLAGS HERE! ADD THEM BELOW TO hwasanCommonFlags.
@@ -63,11 +63,10 @@ var (
 	sanitizeIgnorelistPrefix = "-fsanitize-ignorelist="
 
 	cfiBlocklistPath     = "external/compiler-rt/lib/cfi"
+	cfiIgnorelistPath    = "lib/clang/*/share/cfi_ignorelist.txt" // relative to the clang root
 	cfiBlocklistFilename = "cfi_blocklist.txt"
 	cfiEnableFlag        = "-fsanitize=cfi"
 	cfiCrossDsoFlag      = "-fsanitize-cfi-cross-dso"
-	cfiCflags            = []string{"-flto", cfiCrossDsoFlag,
-		sanitizeIgnorelistPrefix + cfiBlocklistPath + "/" + cfiBlocklistFilename}
 	// -flto and -fvisibility are required by clang when -fsanitize=cfi is
 	// used, but have no effect on assembly files
 	cfiAsflags = []string{"-flto", "-fvisibility=default"}
@@ -76,8 +75,6 @@ var (
 	cfiExportsMapPath      = "build/soong/cc/config"
 	cfiExportsMapFilename  = "cfi_exports.map"
 	cfiAssemblySupportFlag = "-fno-sanitize-cfi-canonical-jump-tables"
-
-	intOverflowCflags = []string{"-fsanitize-ignorelist=build/soong/cc/config/integer_overflow_blocklist.txt"}
 
 	minimalRuntimeFlags = []string{"-fsanitize-minimal-runtime", "-fno-sanitize-trap=integer,undefined",
 		"-fno-sanitize-recover=integer,undefined"}
@@ -89,6 +86,24 @@ var (
 
 	noSanitizeLinkRuntimeFlag = "-fno-sanitize-link-runtime"
 )
+
+func cfiCFlags(ctx android.PathContext) config.FlagsWithDeps {
+	blocklistString := cfiBlocklistPath + "/" + cfiBlocklistFilename
+	blocklist := android.PathForSource(ctx, blocklistString)
+	return config.FlagsWithDeps{
+		Flags: []string{"-flto", cfiCrossDsoFlag, sanitizeIgnorelistPrefix + blocklistString},
+		Deps:  []android.Path{blocklist},
+	}
+}
+
+func intOverflowCflags(ctx android.PathContext) config.FlagsWithDeps {
+	blocklistString := "build/soong/cc/config/integer_overflow_blocklist.txt"
+	blocklist := android.PathForSource(ctx, blocklistString)
+	return config.FlagsWithDeps{
+		Flags: []string{"-fsanitize-ignorelist=" + blocklistString},
+		Deps:  []android.Path{blocklist},
+	}
+}
 
 type SanitizerType int
 
@@ -504,7 +519,8 @@ func (sanitize *sanitize) begin(ctx BaseModuleContext) {
 		}
 	}
 
-	if len(globalSanitizers) > 0 {
+	hasGlobalSanitizers := len(globalSanitizers) > 0
+	if hasGlobalSanitizers {
 		var found bool
 		if found, globalSanitizers = removeFromList("undefined", globalSanitizers); found && s.All_undefined == nil {
 			s.All_undefined = proptools.BoolPtr(true)
@@ -597,6 +613,21 @@ func (sanitize *sanitize) begin(ctx BaseModuleContext) {
 
 		if len(globalSanitizersDiag) > 0 {
 			ctx.ModuleErrorf("unknown global sanitizer diagnostics option %s", globalSanitizersDiag[0])
+		}
+	}
+
+	if Bool(s.Fuzzer) && !hasGlobalSanitizers {
+		// Fuzzer is generally useless if not accompanied by
+		// memory-safety checking, and asan is a safe default. Enable
+		// asan for fuzzer unless (1) asan is explicitly disabled or
+		// (2) hwasan, MTE, or TSAN is explicitly enabled, or (3) AFL
+		// fuzzer or code coverage are enabled. (2) and (3) are
+		// scenarios where we don't want a fallback sanitizer.
+		asanDisabled := s.Address != nil && !Bool(s.Address)
+		otherSanEnabled := Bool(s.Hwaddress) || Bool(s.Memtag_heap) || Bool(s.Thread)
+		miscEnabledCase := fuzz.GetFramework(ctx, fuzz.Cc) == fuzz.AFL || ctx.DeviceConfig().ClangCoverageEnabled()
+		if !asanDisabled && !otherSanEnabled && !miscEnabledCase {
+			s.Address = proptools.BoolPtr(true)
 		}
 	}
 
@@ -823,20 +854,20 @@ func (s *sanitize) flags(ctx ModuleContext, flags Flags) Flags {
 			// TODO: put in flags?
 			flags.RequiredInstructionSet = "arm"
 		}
-		flags.Local.CFlags = append(flags.Local.CFlags, asanCflags...)
+		flags.Local.CFlags = flags.Local.CFlags.AppendNoDeps(asanCflags...)
 
 		if Bool(sanProps.Writeonly) {
-			flags.Local.CFlags = append(flags.Local.CFlags, "-mllvm", "-asan-instrument-reads=0")
+			flags.Local.CFlags = flags.Local.CFlags.AppendNoDeps("-mllvm", "-asan-instrument-reads=0")
 		}
 
 		if ctx.Host() {
 			if !ctx.Darwin() { // ld64.lld doesn't know about '--no-as-needed'
 				// -nodefaultlibs (provided with libc++) prevents the driver from linking
 				// libraries needed with -fsanitize=address. http://b/18650275 (WAI)
-				flags.Local.LdFlags = append(flags.Local.LdFlags, "-Wl,--no-as-needed")
+				flags.Local.LdFlags = flags.Local.LdFlags.AppendNoDeps("-Wl,--no-as-needed")
 			}
 		} else {
-			flags.Local.CFlags = append(flags.Local.CFlags, "-mllvm", "-asan-globals=0")
+			flags.Local.CFlags = flags.Local.CFlags.AppendNoDeps("-mllvm", "-asan-globals=0")
 
 			// Check if this module needs to use the bootstrap linker
 			useBootstrap := ctx.bootstrap()
@@ -856,17 +887,17 @@ func (s *sanitize) flags(ctx ModuleContext, flags Flags) Flags {
 	}
 
 	if Bool(sanProps.Hwaddress) {
-		flags.Local.CFlags = append(flags.Local.CFlags, hwasanCflags...)
+		flags.Local.CFlags = flags.Local.CFlags.AppendNoDeps(hwasanCflags...)
 
 		for _, flag := range hwasanCommonflags {
-			flags.Local.CFlags = append(flags.Local.CFlags, "-mllvm", flag)
+			flags.Local.CFlags = flags.Local.CFlags.AppendNoDeps("-mllvm", flag)
 		}
 		for _, flag := range hwasanCommonflags {
-			flags.Local.LdFlags = append(flags.Local.LdFlags, "-Wl,-mllvm,"+flag)
+			flags.Local.LdFlags = flags.Local.LdFlags.AppendNoDeps("-Wl,-mllvm," + flag)
 		}
 
 		if Bool(sanProps.Writeonly) {
-			flags.Local.CFlags = append(flags.Local.CFlags, "-mllvm", "-hwasan-instrument-reads=0")
+			flags.Local.CFlags = flags.Local.CFlags.AppendNoDeps("-mllvm", "-hwasan-instrument-reads=0")
 		}
 		if !ctx.staticBinary() && !ctx.Host() {
 
@@ -885,23 +916,23 @@ func (s *sanitize) flags(ctx ModuleContext, flags Flags) Flags {
 	}
 
 	if Bool(sanProps.Fuzzer) {
-		flags.Local.CFlags = append(flags.Local.CFlags, "-fsanitize=fuzzer-no-link")
+		flags.Local.CFlags = flags.Local.CFlags.AppendNoDeps("-fsanitize=fuzzer-no-link")
 
 		// TODO(b/131771163): LTO and Fuzzer support is mutually incompatible.
-		_, flags.Local.LdFlags = removeFromList("-flto", flags.Local.LdFlags)
-		_, flags.Local.CFlags = removeFromList("-flto", flags.Local.CFlags)
-		flags.Local.LdFlags = append(flags.Local.LdFlags, "-fno-lto")
-		flags.Local.CFlags = append(flags.Local.CFlags, "-fno-lto")
+		_, flags.Local.LdFlags.Flags = removeFromList("-flto", flags.Local.LdFlags.Flags)
+		_, flags.Local.CFlags.Flags = removeFromList("-flto", flags.Local.CFlags.Flags)
+		flags.Local.LdFlags = flags.Local.LdFlags.AppendNoDeps("-fno-lto")
+		flags.Local.CFlags = flags.Local.CFlags.AppendNoDeps("-fno-lto")
 
 		// TODO(b/142430592): Upstream linker scripts for sanitizer runtime libraries
 		// discard the sancov_lowest_stack symbol, because it's emulated TLS (and thus
 		// doesn't match the linker script due to the "__emutls_v." prefix).
-		flags.Local.LdFlags = append(flags.Local.LdFlags, "-fno-sanitize-coverage=stack-depth")
-		flags.Local.CFlags = append(flags.Local.CFlags, "-fno-sanitize-coverage=stack-depth")
+		flags.Local.LdFlags = flags.Local.LdFlags.AppendNoDeps("-fno-sanitize-coverage=stack-depth")
+		flags.Local.CFlags = flags.Local.CFlags.AppendNoDeps("-fno-sanitize-coverage=stack-depth")
 
 		// Disable fortify for fuzzing builds. Generally, we'll be building with
 		// UBSan or ASan here and the fortify checks pollute the stack traces.
-		flags.Local.CFlags = append(flags.Local.CFlags, "-U_FORTIFY_SOURCE")
+		flags.Local.CFlags = flags.Local.CFlags.AppendNoDeps("-U_FORTIFY_SOURCE")
 
 		// Build fuzzer-sanitized libraries with an $ORIGIN DT_RUNPATH. Android's
 		// linker uses DT_RUNPATH, not DT_RPATH. When we deploy cc_fuzz targets and
@@ -910,7 +941,7 @@ func (s *sanitize) flags(ctx ModuleContext, flags Flags) Flags {
 		// meaning that the lookup falls back to the system. Adding the $ORIGIN to the
 		// DT_RUNPATH here means that transient shared libraries can be found
 		// colocated with their parents.
-		flags.Local.LdFlags = append(flags.Local.LdFlags, `-Wl,-rpath,\$$ORIGIN`)
+		flags.Local.LdFlags = flags.Local.LdFlags.AppendNoDeps(`-Wl,-rpath,\$$ORIGIN`)
 	}
 
 	if Bool(sanProps.Cfi) {
@@ -920,65 +951,73 @@ func (s *sanitize) flags(ctx ModuleContext, flags Flags) Flags {
 			flags.RequiredInstructionSet = "thumb"
 		}
 
-		flags.Local.CFlags = append(flags.Local.CFlags, cfiCflags...)
-		flags.Local.AsFlags = append(flags.Local.AsFlags, cfiAsflags...)
-		flags.CFlagsDeps = append(flags.CFlagsDeps, android.PathForSource(ctx, cfiBlocklistPath+"/"+cfiBlocklistFilename))
+		flags.Local.CFlags = flags.Local.CFlags.Append(cfiCFlags(ctx))
+		flags.Local.AsFlags = flags.Local.AsFlags.AppendNoDeps(cfiAsflags...)
 		if Bool(s.Properties.Sanitize.Config.Cfi_assembly_support) {
-			flags.Local.CFlags = append(flags.Local.CFlags, cfiAssemblySupportFlag)
+			flags.Local.CFlags = flags.Local.CFlags.AppendNoDeps(cfiAssemblySupportFlag)
 		}
 		// Only append the default visibility flag if -fvisibility has not already been set
 		// to hidden.
-		if !inList("-fvisibility=hidden", flags.Local.CFlags) {
-			flags.Local.CFlags = append(flags.Local.CFlags, "-fvisibility=default")
+		if !inList("-fvisibility=hidden", flags.Local.CFlags.Flags) {
+			flags.Local.CFlags = flags.Local.CFlags.AppendNoDeps("-fvisibility=default")
 		}
-		flags.Local.LdFlags = append(flags.Local.LdFlags, cfiLdflags...)
+		flags.Local.LdFlags = flags.Local.LdFlags.AppendNoDeps(cfiLdflags...)
+
+		// Add cfi_ignorelist.txt to the deps because it's implicitly used by clang.
+		// Allow it to not exist for unit tests.
+		ignoreListGlob := filepath.Join(config.ClangPathString(ctx), cfiIgnorelistPath)
+		ignoreListPath := ctx.GlobFilesOutsideModuleDir(pathtools.GlobArgs{Pattern: ignoreListGlob})
+		if len(ignoreListPath) > 1 {
+			ctx.ModuleErrorf("Expected at most 1 file to match %s, got: %s\n", ignoreListGlob, ignoreListPath.Strings())
+		}
+		flags.Local.LdFlags.Deps = append(flags.Local.LdFlags.Deps, ignoreListPath...)
 
 		if ctx.staticBinary() {
-			_, flags.Local.CFlags = removeFromList("-fsanitize-cfi-cross-dso", flags.Local.CFlags)
-			_, flags.Local.LdFlags = removeFromList("-fsanitize-cfi-cross-dso", flags.Local.LdFlags)
+			_, flags.Local.CFlags.Flags = removeFromList("-fsanitize-cfi-cross-dso", flags.Local.CFlags.Flags)
+			_, flags.Local.LdFlags.Flags = removeFromList("-fsanitize-cfi-cross-dso", flags.Local.LdFlags.Flags)
 		}
 	}
 
 	if Bool(sanProps.Memtag_stack) {
-		flags.Local.CFlags = append(flags.Local.CFlags, memtagStackCommonFlags...)
-		flags.Local.AsFlags = append(flags.Local.AsFlags, memtagStackCommonFlags...)
-		flags.Local.LdFlags = append(flags.Local.LdFlags, memtagStackCommonFlags...)
+		flags.Local.CFlags = flags.Local.CFlags.AppendNoDeps(memtagStackCommonFlags...)
+		flags.Local.AsFlags = flags.Local.AsFlags.AppendNoDeps(memtagStackCommonFlags...)
+		flags.Local.LdFlags = flags.Local.LdFlags.AppendNoDeps(memtagStackCommonFlags...)
 
 		for _, flag := range memtagStackLlvmFlags {
-			flags.Local.CFlags = append(flags.Local.CFlags, "-mllvm", flag)
+			flags.Local.CFlags = flags.Local.CFlags.AppendNoDeps("-mllvm", flag)
 		}
 		for _, flag := range memtagStackLlvmFlags {
-			flags.Local.LdFlags = append(flags.Local.LdFlags, "-Wl,-mllvm,"+flag)
+			flags.Local.LdFlags = flags.Local.LdFlags.AppendNoDeps("-Wl,-mllvm," + flag)
 		}
 	}
 
 	if (Bool(sanProps.Memtag_heap) || Bool(sanProps.Memtag_stack) || Bool(sanProps.Memtag_globals)) && ctx.binary() {
 		if Bool(sanProps.Diag.Memtag_heap) {
-			flags.Local.LdFlags = append(flags.Local.LdFlags, "-fsanitize-memtag-mode=sync")
+			flags.Local.LdFlags = flags.Local.LdFlags.AppendNoDeps("-fsanitize-memtag-mode=sync")
 		} else {
-			flags.Local.LdFlags = append(flags.Local.LdFlags, "-fsanitize-memtag-mode=async")
+			flags.Local.LdFlags = flags.Local.LdFlags.AppendNoDeps("-fsanitize-memtag-mode=async")
 		}
 	}
 
 	if Bool(sanProps.Integer_overflow) {
-		flags.Local.CFlags = append(flags.Local.CFlags, intOverflowCflags...)
+		flags.Local.CFlags = flags.Local.CFlags.Append(intOverflowCflags(ctx))
 	}
 
 	if len(s.Properties.Sanitizers) > 0 {
 		sanitizeArg := "-fsanitize=" + strings.Join(s.Properties.Sanitizers, ",")
-		flags.Local.CFlags = append(flags.Local.CFlags, sanitizeArg)
-		flags.Local.AsFlags = append(flags.Local.AsFlags, sanitizeArg)
-		flags.Local.LdFlags = append(flags.Local.LdFlags, sanitizeArg)
+		flags.Local.CFlags = flags.Local.CFlags.AppendNoDeps(sanitizeArg)
+		flags.Local.AsFlags = flags.Local.AsFlags.AppendNoDeps(sanitizeArg)
+		flags.Local.LdFlags = flags.Local.LdFlags.AppendNoDeps(sanitizeArg)
 
 		if ctx.toolchain().Bionic() || ctx.toolchain().Musl() {
 			// Bionic and musl sanitizer runtimes have already been added as dependencies so that
 			// the right variant of the runtime will be used (with the "-android" or "-musl"
 			// suffixes), so don't let clang the runtime library.
-			flags.Local.LdFlags = append(flags.Local.LdFlags, noSanitizeLinkRuntimeFlag)
+			flags.Local.LdFlags = flags.Local.LdFlags.AppendNoDeps(noSanitizeLinkRuntimeFlag)
 		} else {
 			// Host sanitizers only link symbols in the final executable, so
 			// there will always be undefined symbols in intermediate libraries.
-			_, flags.Global.LdFlags = removeFromList("-Wl,--no-undefined", flags.Global.LdFlags)
+			_, flags.Global.LdFlags.Flags = removeFromList("-Wl,--no-undefined", flags.Global.LdFlags.Flags)
 		}
 
 		if !ctx.toolchain().Bionic() {
@@ -986,55 +1025,57 @@ func (s *sanitize) flags(ctx ModuleContext, flags Flags) Flags {
 			// Musl toolchain prebuilts have vptr and function sanitizers, but enabling them
 			// implicitly enables RTTI which causes RTTI mismatch issues with dependencies.
 
-			flags.Local.CFlags = append(flags.Local.CFlags, "-fno-sanitize=vptr,function")
+			flags.Local.CFlags = flags.Local.CFlags.AppendNoDeps("-fno-sanitize=vptr,function")
 		}
 
 		if Bool(sanProps.Fuzzer) {
 			// When fuzzing, we wish to crash with diagnostics on any bug.
-			flags.Local.CFlags = append(flags.Local.CFlags, "-fno-sanitize-trap=all", "-fno-sanitize-recover=all")
+			flags.Local.CFlags = flags.Local.CFlags.AppendNoDeps("-fno-sanitize-trap=all", "-fno-sanitize-recover=all")
 		} else if ctx.Host() {
-			flags.Local.CFlags = append(flags.Local.CFlags, hostOnlySanitizeFlags...)
+			flags.Local.CFlags = flags.Local.CFlags.AppendNoDeps(hostOnlySanitizeFlags...)
 		} else {
-			flags.Local.CFlags = append(flags.Local.CFlags, deviceOnlySanitizeFlags...)
+			flags.Local.CFlags = flags.Local.CFlags.AppendNoDeps(deviceOnlySanitizeFlags...)
 		}
 
 		if enableMinimalRuntime(s) {
-			flags.Local.CFlags = append(flags.Local.CFlags, strings.Join(minimalRuntimeFlags, " "))
+			flags.Local.CFlags = flags.Local.CFlags.AppendNoDeps(strings.Join(minimalRuntimeFlags, " "))
 		}
 
 		// http://b/119329758, Android core does not boot up with this sanitizer yet.
-		if toDisableImplicitIntegerChange(flags.Local.CFlags) {
-			flags.Local.CFlags = append(flags.Local.CFlags, "-fno-sanitize=implicit-integer-sign-change")
+		if toDisableImplicitIntegerChange(flags.Local.CFlags.Flags) {
+			flags.Local.CFlags = flags.Local.CFlags.AppendNoDeps("-fno-sanitize=implicit-integer-sign-change")
 		}
 		// http://b/171275751, Android doesn't build with this sanitizer yet.
-		if toDisableUnsignedShiftBaseChange(flags.Local.CFlags) {
-			flags.Local.CFlags = append(flags.Local.CFlags, "-fno-sanitize=unsigned-shift-base")
+		if toDisableUnsignedShiftBaseChange(flags.Local.CFlags.Flags) {
+			flags.Local.CFlags = flags.Local.CFlags.AppendNoDeps("-fno-sanitize=unsigned-shift-base")
 		}
 
-		if toDisableFunctionAndKcfiSanitizer(ctx, flags.Local.CFlags) {
-			flags.Local.CFlags = append(flags.Local.CFlags, "-fno-sanitize=function", "-fno-sanitize=kcfi")
+		if toDisableFunctionAndKcfiSanitizer(ctx, flags.Local.CFlags.Flags) {
+			flags.Local.CFlags = flags.Local.CFlags.AppendNoDeps("-fno-sanitize=function", "-fno-sanitize=kcfi")
 		}
 	}
 
 	if len(s.Properties.DiagSanitizers) > 0 {
-		flags.Local.CFlags = append(flags.Local.CFlags, "-fno-sanitize-trap="+strings.Join(s.Properties.DiagSanitizers, ","))
+		flags.Local.CFlags = flags.Local.CFlags.AppendNoDeps("-fno-sanitize-trap=" + strings.Join(s.Properties.DiagSanitizers, ","))
 	}
 	// FIXME: enable RTTI if diag + (cfi or vptr)
 
 	if s.Properties.Sanitize.Recover != nil {
-		flags.Local.CFlags = append(flags.Local.CFlags, "-fsanitize-recover="+
+		flags.Local.CFlags = flags.Local.CFlags.AppendNoDeps("-fsanitize-recover=" +
 			strings.Join(s.Properties.Sanitize.Recover, ","))
 	}
 
 	if s.Properties.Sanitize.Diag.No_recover != nil {
-		flags.Local.CFlags = append(flags.Local.CFlags, "-fno-sanitize-recover="+
+		flags.Local.CFlags = flags.Local.CFlags.AppendNoDeps("-fno-sanitize-recover=" +
 			strings.Join(s.Properties.Sanitize.Diag.No_recover, ","))
 	}
 
 	blocklist := android.OptionalPathForModuleSrc(ctx, s.Properties.Sanitize.Blocklist)
 	if blocklist.Valid() {
-		flags.Local.CFlags = append(flags.Local.CFlags, sanitizeIgnorelistPrefix+blocklist.String())
-		flags.CFlagsDeps = append(flags.CFlagsDeps, blocklist.Path())
+		flags.Local.CFlags = flags.Local.CFlags.Append(config.FlagsWithDeps{
+			Flags: []string{sanitizeIgnorelistPrefix + blocklist.String()},
+			Deps:  []android.Path{blocklist.Path()},
+		})
 	}
 
 	return flags
@@ -1184,6 +1225,8 @@ func IsSanitizableDependencyTag(tag blueprint.DependencyTag) bool {
 	case dependencyTag:
 		return t == reuseObjTag || t == objDepTag
 	case libraryDependencyTag:
+		return true
+	case bundleDependencyTag:
 		return true
 	default:
 		return false
@@ -1497,7 +1540,7 @@ func sanitizerRuntimeDepsMutator(mctx android.BottomUpMutatorContext) {
 		}
 
 		// If this is a static library with a runtime requirement then re-export the requirement.
-		if c.static() && (info != SanitizerRuntimeDepInfo{}) {
+		if c.StaticallyLinked() && (info != SanitizerRuntimeDepInfo{}) {
 			android.SetProvider(mctx, SanitizerRuntimeDepInfoProvider, info)
 		}
 	}
@@ -1698,7 +1741,7 @@ func sanitizerRuntimeMutator(mctx android.BottomUpMutatorContext) {
 				// If not, treat the runtime shared library as a static library and hope for
 				// the best.
 				addStaticDeps(runtimeSharedLibrary, true)
-			} else if !c.static() && !c.Header() {
+			} else if !c.StaticallyLinked() && !c.Header() {
 				// Skip apex dependency check for sharedLibraryDependency
 				// when sanitizer diags are enabled. Skipping the check will allow
 				// building with diag libraries without having to list the
@@ -1758,7 +1801,7 @@ func (c *Module) IsSanitizerEnabled(t SanitizerType) bool {
 }
 
 func (c *Module) StaticallyLinked() bool {
-	return c.static()
+	return c.static() || c.bundleStatic()
 }
 
 func (c *Module) SetInSanitizerDir() {

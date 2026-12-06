@@ -8,9 +8,11 @@ python_defaults {
         "api/*.py",
         "interface/*.py",
     ],
-    data: [
-        "settings.json",
+    libs: [
+        "soong_build_error_proto_py",
+        "soong_build_progress_proto_py",
     ],
+    enable_mypy: true,
 }
 
 python_library_host {
@@ -43,4 +45,5 @@ python_test_host {
     test_options: {
         unit_test: true,
     },
+    enable_mypy: true,
 }

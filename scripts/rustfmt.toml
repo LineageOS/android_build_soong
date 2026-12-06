@@ -1,5 +1,13 @@
-# Android Format Style
+# This file specifies the default rustfmt style for Android code.
+#
+# IMPORTANT NOTE:
+# These style rules are only used when running rustfmt locally, on
+# a developer's workstation, such as when running pre-upload hooks.
+# The style rules applied by Gerrit are separate, and must be kept
+# in sync manually with these rules. The AyeAye analyzer run by Gerrit
+# is located at google3/wireless/android/busytown/ayeaye/analyzers/rust_formatter
+# and configured by google3/wireless/android/busytown/ayeaye/config/analyzers/rust_formatter/rust_formatter.gcl
 
-edition = "2021"
+edition = "2024"
 use_small_heuristics = "Max"
 newline_style = "Unix"

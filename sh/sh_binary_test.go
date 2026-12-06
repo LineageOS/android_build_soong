@@ -17,7 +17,7 @@ func TestMain(m *testing.M) {
 }
 
 var prepareForShTest = android.GroupFixturePreparers(
-	cc.PrepareForTestWithCcBuildComponents,
+	cc.PrepareForTestWithCcDefaultModules,
 	java.PrepareForTestWithJavaDefaultModules,
 	PrepareForTestWithShBuildComponents,
 	android.FixtureMergeMockFs(android.MockFS{
@@ -39,8 +39,6 @@ var prepareForShTest = android.GroupFixturePreparers(
 //
 // deprecated
 func testShBinary(t *testing.T, bp string) (*android.TestContext, android.Config) {
-	bp = bp + cc.GatherRequiredDepsForTest(android.Android)
-
 	result := prepareForShTest.RunTestWithBp(t, bp)
 
 	return result.TestContext, result.Config

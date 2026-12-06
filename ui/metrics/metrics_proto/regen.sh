@@ -6,7 +6,7 @@ set -e
 
 function die() { echo "ERROR: $1" >&2; exit 1; }
 
-readonly error_msg="Maybe you need to run 'lunch aosp_arm-eng && m aprotoc blueprint_tools'?"
+readonly error_msg="Maybe you need to run 'lunch aosp_arm-trunk_staging-eng && m aprotoc blueprint_tools'?"
 
 if ! hash aprotoc &>/dev/null; then
   die "could not find aprotoc. ${error_msg}"

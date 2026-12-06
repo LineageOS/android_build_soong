@@ -15,7 +15,9 @@
 package android
 
 import (
+	"android/soong/shared"
 	"encoding/json"
+	"maps"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -24,9 +26,9 @@ import (
 )
 
 func initTestConfig(buildDir string, env map[string]string) *config {
-	envCopy := make(map[string]string)
-	for k, v := range env {
-		envCopy[k] = v
+	envCopy := maps.Clone(env)
+	if envCopy == nil {
+		envCopy = make(map[string]string)
 	}
 
 	// Copy the real PATH value to the test environment, it's needed by
@@ -60,8 +62,10 @@ func initTestConfig(buildDir string, env map[string]string) *config {
 		modulesForTests: &modulesForTests{
 			moduleGroups: make(map[string]*moduleGroupForTests),
 		},
-		env:     envCopy,
-		envDeps: &envDeps{},
+		env: shared.EnvFileData{
+			IsTest:  true,
+			Entries: envCopy,
+		},
 		OncePer: &OncePer{},
 
 		// Set testAllowNonExistentPaths so that test contexts don't need to specify every path

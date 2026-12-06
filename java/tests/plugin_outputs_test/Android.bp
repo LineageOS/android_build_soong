@@ -1,0 +1,33 @@
+java_library_host {
+    name: "plugin-outputs-test-annotation-lib",
+    srcs: ["annotation/DemoAnnotation.java"],
+}
+
+java_library_host {
+    name: "plugin-outputs-test-processor-lib",
+    srcs: ["annotation/DemoProcessor.java"],
+    static_libs: ["plugin-outputs-test-annotation-lib"],
+}
+
+java_plugin {
+    name: "plugin-outputs-test-plugin",
+    processor_class: "android.soong.java.tests.plugin_outputs_test.annotation.DemoProcessor",
+    static_libs: ["plugin-outputs-test-processor-lib"],
+    installable: false,
+    plugin_outputs: ["generated_output.txt"],
+}
+
+java_binary_host {
+    name: "plugin-outputs-test-app",
+    srcs: ["app/Main.java"],
+    plugins: ["plugin-outputs-test-plugin"],
+    static_libs: ["plugin-outputs-test-annotation-lib"],
+    main_class: "android.soong.java.tests.plugin_outputs_test.app.Main",
+}
+
+java_genrule_host {
+    name: "plugin-outputs-test",
+    srcs: [":plugin-outputs-test-app{.plugin_outputs_generated_output.txt}"],
+    cmd: "cat $(in) && cat $(in) > $(out)",
+    out: ["test_output.txt"],
+}

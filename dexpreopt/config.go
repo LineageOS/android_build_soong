@@ -25,6 +25,8 @@ import (
 	"android/soong/android"
 )
 
+//go:generate go run ../../blueprint/gobtools/codegen
+
 // GlobalConfig stores the configuration for dex preopting. The fields are set
 // from product variables via dex_preopt_config.mk.
 type GlobalConfig struct {
@@ -159,6 +161,7 @@ func (g *GlobalConfig) AllSystemServerJars(ctx android.PathContext) *android.Con
 
 // GlobalSoongConfig contains the global config that is generated from Soong,
 // stored in dexpreopt_soong.config.
+// @auto-generate: gob
 type GlobalSoongConfig struct {
 	// Paths to tools possibly used by the generated commands.
 	Profman          android.Path
@@ -193,7 +196,7 @@ type ModuleConfig struct {
 	ClassLoaderContexts            ClassLoaderContextMap
 
 	Archs               []android.ArchType
-	DexPreoptImagesDeps []android.OutputPaths
+	DexPreoptImagesDeps []android.Paths
 
 	DexPreoptImageLocationsOnHost   []string // boot image location on host (file path without the arch subdirectory)
 	DexPreoptImageLocationsOnDevice []string // boot image location on device (file path without the arch subdirectory)
@@ -219,7 +222,7 @@ func init() {
 	pctx.Import("android/soong/android")
 	android.RegisterParallelSingletonType("dexpreopt-soong-config", func() android.Singleton {
 		return &globalSoongConfigSingleton{}
-	})
+	}).AddToolDeps("construct_uffd_gc_flag", "profman")
 }
 
 func constructPath(ctx android.PathContext, path string) android.Path {
@@ -399,12 +402,12 @@ func ParseModuleConfig(ctx android.PathContext, data []byte) (*ModuleConfig, err
 	config.ModuleConfig.PreoptBootClassPathDexFiles = constructPaths(ctx, config.PreoptBootClassPathDexFiles)
 
 	// This needs to exist, but dependencies are already handled in Make, so we don't need to pass them through JSON.
-	config.ModuleConfig.DexPreoptImagesDeps = make([]android.OutputPaths, len(config.ModuleConfig.Archs))
+	config.ModuleConfig.DexPreoptImagesDeps = make([]android.Paths, len(config.ModuleConfig.Archs))
 
 	return config.ModuleConfig, nil
 }
 
-func pathsListToStringLists(pathsList []android.OutputPaths) [][]string {
+func pathsListToStringLists(pathsList []android.Paths) [][]string {
 	ret := make([][]string, 0, len(pathsList))
 	for _, paths := range pathsList {
 		ret = append(ret, paths.Strings())
@@ -443,10 +446,14 @@ func WriteModuleConfig(ctx android.ModuleContext, config *ModuleConfig, path and
 	android.WriteFileRule(ctx, path, string(data))
 }
 
-// dex2oatModuleName returns the name of the module to use for the dex2oat host
+// Dex2oatModuleName returns the name of the module to use for the dex2oat host
 // tool. It should be a binary module with public visibility that is compiled
 // and installed for host.
-func dex2oatModuleName(config android.Config) string {
+func Dex2oatModuleName(config android.Config) string {
+	if prebuilt := config.ProductDex2oatPrebuiltModule(); prebuilt != "" {
+		return prebuilt
+	}
+
 	// Default to the debug variant of dex2oat to help find bugs.
 	// Set USE_DEX2OAT_DEBUG to false for only building non-debug versions.
 	if config.Getenv("USE_DEX2OAT_DEBUG") == "false" {
@@ -496,9 +503,14 @@ var _ android.AllowDisabledModuleDependency = Dex2oatDepTag
 // should be called from a mutator that's registered with
 // android.RegistrationContext.FinalDepsMutators.
 func RegisterToolDeps(ctx android.BottomUpMutatorContext) {
-	dex2oatBin := dex2oatModuleName(ctx.Config())
-	v := ctx.Config().BuildOSTarget.Variations()
+	dex2oatBin := Dex2oatModuleName(ctx.Config())
+	target := ctx.Config().BuildOSTarget
+	if ctx.Config().IsEnvTrue("HOST_PREFER_32_BIT") && ctx.Config().BuildOSHas32Target {
+		target = ctx.Config().BuildOS32Target
+	}
+	v := target.Variations()
 	ctx.AddFarVariationDependencies(v, Dex2oatDepTag, dex2oatBin)
+	ctx.AddHostToolDependencies("profman", "construct_context")
 }
 
 func IsDex2oatNeeded(ctx android.PathContext) bool {
@@ -511,7 +523,7 @@ func dex2oatPathFromDep(ctx android.ModuleContext) android.Path {
 		return nil
 	}
 
-	dex2oatBin := dex2oatModuleName(ctx.Config())
+	dex2oatBin := Dex2oatModuleName(ctx.Config())
 
 	// Find the right dex2oat module, trying to follow PrebuiltDepTag from source
 	// to prebuilt if there is one. We wouldn't have to do this if the
@@ -586,11 +598,14 @@ func createGlobalSoongConfig(ctx android.ModuleContext) *GlobalSoongConfig {
 // and then possibly remove this cache altogether.
 var globalSoongConfigOnceKey = android.NewOnceKey("DexpreoptGlobalSoongConfig")
 
+var DexpreoptModuleConfigProvider = blueprint.NewProvider[*GlobalSoongConfig]()
+
 // GetGlobalSoongConfig creates a GlobalSoongConfig the first time it's called,
 // and later returns the same cached instance.
 func GetGlobalSoongConfig(ctx android.ModuleContext) *GlobalSoongConfig {
 	globalSoong := ctx.Config().Once(globalSoongConfigOnceKey, func() interface{} {
-		return createGlobalSoongConfig(ctx)
+		config := createGlobalSoongConfig(ctx)
+		return config
 	}).(*GlobalSoongConfig)
 
 	// Always resolve the tool path from the dependency, to ensure that every
@@ -603,16 +618,24 @@ func GetGlobalSoongConfig(ctx android.ModuleContext) *GlobalSoongConfig {
 	return globalSoong
 }
 
-// GetCachedGlobalSoongConfig returns a cached GlobalSoongConfig created by an
-// earlier GetGlobalSoongConfig call. This function works with any context
-// compatible with a basic PathContext, since it doesn't try to create a
-// GlobalSoongConfig with the proper paths (which requires a full
-// ModuleContext). If there has been no prior call to GetGlobalSoongConfig, nil
-// is returned.
-func GetCachedGlobalSoongConfig(ctx android.PathContext) *GlobalSoongConfig {
-	return ctx.Config().Once(globalSoongConfigOnceKey, func() interface{} {
-		return (*GlobalSoongConfig)(nil)
-	}).(*GlobalSoongConfig)
+type GlobalSoongConfigContext interface {
+	android.OtherModuleProviderContext
+	VisitAllModuleProxies(visit func(proxy android.ModuleProxy))
+}
+
+// GetGlobalSoongConfigFromModules returns the GlobalSoongConfig from the DexpreoptModuleConfigProvider
+// set by any module during GetGlobalSoongConfig. If no module has set the provider, nil is returned.
+func GetGlobalSoongConfigFromModules(ctx GlobalSoongConfigContext) *GlobalSoongConfig {
+	var config *GlobalSoongConfig
+	ctx.VisitAllModuleProxies(func(m android.ModuleProxy) {
+		if config != nil {
+			return
+		}
+		if c, ok := android.OtherModuleProvider(ctx, m, DexpreoptModuleConfigProvider); ok {
+			config = c
+		}
+	})
+	return config
 }
 
 type globalJsonSoongConfig struct {
@@ -677,13 +700,13 @@ func (s *globalSoongConfigSingleton) GenerateBuildActions(ctx android.SingletonC
 	global := GetGlobalConfig(ctx)
 	checkBootJarsConfigConsistency(ctx, global, ctx.Config())
 
-	if global.DisablePreopt {
+	if !IsDex2oatNeeded(ctx) {
 		return
 	}
 
 	buildUffdGcFlag(ctx, global)
 
-	config := GetCachedGlobalSoongConfig(ctx)
+	config := GetGlobalSoongConfigFromModules(ctx)
 	if config == nil {
 		// No module has enabled dexpreopting, so we assume there will be no calls
 		// to dexpreopt_gen.
@@ -721,7 +744,7 @@ func (s *globalSoongConfigSingleton) MakeVars(ctx android.MakeVarsContext) {
 		return
 	}
 
-	config := GetCachedGlobalSoongConfig(ctx)
+	config := GetGlobalSoongConfigFromModules(ctx)
 	if config == nil {
 		return
 	}
@@ -753,9 +776,9 @@ func buildUffdGcFlag(ctx android.BuilderContext, global *GlobalConfig) {
 		kernelVersionFile := android.PathForOutput(ctx, "dexpreopt/kernel_version_for_uffd_gc.txt")
 
 		// Determine the UFFD GC flag by the kernel version file.
-		rule := android.NewRuleBuilder(pctx, ctx).SandboxDisabled()
+		rule := android.NewRuleBuilder(pctx, ctx)
 		rule.Command().
-			Tool(ctx.Config().HostToolPath(ctx, "construct_uffd_gc_flag")).
+			BuiltTool("construct_uffd_gc_flag").
 			Input(kernelVersionFile).
 			Output(uffdGcFlag)
 		rule.Restat().Build("dexpreopt_uffd_gc_flag", "dexpreopt_uffd_gc_flag")
@@ -769,14 +792,14 @@ func buildAssumedValues(ctx android.BuilderContext, global *GlobalConfig, global
 
 	if global.PlatformSdkVersion != "" {
 		maybeAssumedValues := fmt.Sprintf(`'--assume-value=Landroid/os/Build$VERSION;->SDK_INT:%s'`, global.PlatformSdkVersion)
-		rule := android.NewRuleBuilder(pctx, ctx).SandboxDisabled()
+		rule := android.NewRuleBuilder(pctx, ctx)
 		cmd := rule.Command()
 		// First check dex2oat to see if it supports `--assume-value=` arguments.
 		// If it does, stash the assumed value args in a reusable output file for compilation.
 		// Otherwise, just create an empty placeholder file that becomes a no-op.
 		// TODO(b/204924812): Remove the args check after prebuilt ART modules are updated from source.
-		cmd.Text("if (").Tool(globalSoong.Dex2oat).Text("--help 2>&1 | grep -q -- --assume-value)").
-			Text("; then echo -n").Text(maybeAssumedValues).Text(">").Output(assumeValueFlags).
+		cmd.Text("if (").Tool(globalSoong.Dex2oat).Text("--help 2>&1 | ").BuiltTool("grep").Text(" -q -- --assume-value)").
+			Text("; then ").BuiltTool("echo").Text("-n").Text(maybeAssumedValues).Text(">").Output(assumeValueFlags).
 			Text("; else >").Output(assumeValueFlags).
 			Text("; fi")
 		rule.Restat().Build("dexpreopt_assume_value_flags", "dexpreopt_assume_value_flags")

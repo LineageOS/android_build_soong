@@ -107,6 +107,14 @@ func (library *Library) prepareAndroidMKProviderInfo(config android.Config) *and
 		if library.dexpreopter.configPath != nil {
 			info.PrimaryInfo.SetPath("LOCAL_SOONG_DEXPREOPT_CONFIG", library.dexpreopter.configPath)
 		}
+		info.PrimaryInfo.SetBool("LOCAL_SOONG_DEXPREOPT_DISABLED", library.dexpreopter.isDexpreoptDisabled)
+		if len(library.dexpreopter.symbolsInstalls) > 0 {
+			var legacySymbols []string
+			for _, install := range library.dexpreopter.symbolsInstalls {
+				legacySymbols = append(legacySymbols, fmt.Sprintf("%s:%s", install.From.String(), install.To))
+			}
+			info.PrimaryInfo.AddStrings("LOCAL_SOONG_LEGACY_DEXOPT_SYMBOLS", legacySymbols...)
+		}
 		if library.apiXmlFile != nil {
 			info.PrimaryInfo.FooterStrings = append(info.PrimaryInfo.FooterStrings,
 				fmt.Sprintf("$(call declare-1p-target,%s,)\n", library.apiXmlFile.String()),
@@ -221,6 +229,13 @@ func (prebuilt *DexImport) PrepareAndroidMKProviderInfo(config android.Config) *
 	if len(prebuilt.dexpreopter.builtInstalled) > 0 {
 		info.PrimaryInfo.SetString("LOCAL_SOONG_BUILT_INSTALLED", prebuilt.dexpreopter.builtInstalled)
 	}
+	if len(prebuilt.dexpreopter.symbolsInstalls) > 0 {
+		var legacySymbols []string
+		for _, install := range prebuilt.dexpreopter.symbolsInstalls {
+			legacySymbols = append(legacySymbols, fmt.Sprintf("%s:%s", install.From.String(), install.To))
+		}
+		info.PrimaryInfo.AddStrings("LOCAL_SOONG_LEGACY_DEXOPT_SYMBOLS", legacySymbols...)
+	}
 	info.PrimaryInfo.SetString("LOCAL_MODULE_STEM", prebuilt.Stem())
 	// TODO(b/289117800): LOCAL_ACONFIG_FILES for prebuilts
 
@@ -267,6 +282,13 @@ func (binary *Binary) PrepareAndroidMKProviderInfo(config android.Config) *andro
 	}
 	if len(binary.dexpreopter.builtInstalled) > 0 {
 		info.PrimaryInfo.SetString("LOCAL_SOONG_BUILT_INSTALLED", binary.dexpreopter.builtInstalled)
+	}
+	if len(binary.dexpreopter.symbolsInstalls) > 0 {
+		var legacySymbols []string
+		for _, install := range binary.dexpreopter.symbolsInstalls {
+			legacySymbols = append(legacySymbols, fmt.Sprintf("%s:%s", install.From.String(), install.To))
+		}
+		info.PrimaryInfo.AddStrings("LOCAL_SOONG_LEGACY_DEXOPT_SYMBOLS", legacySymbols...)
 	}
 	info.PrimaryInfo.AddStrings("LOCAL_REQUIRED_MODULES", binary.androidMkNamesOfJniLibs...)
 
@@ -341,6 +363,7 @@ func (app *AndroidApp) PrepareAndroidMKProviderInfo(config android.Config) *andr
 	if app.dexpreopter.configPath != nil {
 		info.PrimaryInfo.SetPath("LOCAL_SOONG_DEXPREOPT_CONFIG", app.dexpreopter.configPath)
 	}
+	info.PrimaryInfo.SetBool("LOCAL_SOONG_DEXPREOPT_DISABLED", app.dexpreopter.isDexpreoptDisabled)
 	for _, extra := range app.extraOutputFiles {
 		install := app.onDeviceDir + "/" + extra.Base()
 		info.PrimaryInfo.AddStrings("LOCAL_SOONG_BUILT_INSTALLED", extra.String()+":"+install)
@@ -519,6 +542,7 @@ func (a *AndroidAppImport) PrepareAndroidMKProviderInfo(config android.Config) *
 	if Bool(a.properties.Export_package_resources) {
 		info.PrimaryInfo.SetPath("LOCAL_SOONG_RESOURCE_EXPORT_PACKAGE", a.outputFile)
 	}
+	info.PrimaryInfo.SetBool("LOCAL_SOONG_DEXPREOPT_DISABLED", a.dexpreopter.isDexpreoptDisabled)
 	// TODO(b/289117800): LOCAL_ACONFIG_FILES for prebuilts
 
 	return info

@@ -61,14 +61,14 @@ func (r *recoveryBuildPropModule) InstallInRoot() bool {
 }
 
 func (r *recoveryBuildPropModule) appendRecoveryUIProperties(ctx ModuleContext, rule *RuleBuilder) {
-	rule.Command().Text("echo '#' >>").Output(r.outputFilePath)
-	rule.Command().Text("echo '# RECOVERY UI BUILD PROPERTIES' >>").Output(r.outputFilePath)
-	rule.Command().Text("echo '#' >>").Output(r.outputFilePath)
+	rule.Command().BuiltTool("echo").Text(" '#' >>").Output(r.outputFilePath)
+	rule.Command().BuiltTool("echo").Text(" '# RECOVERY UI BUILD PROPERTIES' >>").Output(r.outputFilePath)
+	rule.Command().BuiltTool("echo").Text(" '#' >>").Output(r.outputFilePath)
 
 	for propName, val := range ctx.Config().ProductVariables().PartitionVarsForSoongMigrationOnlyDoNotUse.PrivateRecoveryUiProperties {
 		if len(val) > 0 {
 			rule.Command().
-				Textf("echo ro.recovery.ui.%s=%s >>", propName, val).
+				BuiltTool("echo").Textf(" ro.recovery.ui.%s=%s >>", propName, val).
 				Output(r.outputFilePath)
 		}
 	}
@@ -99,15 +99,15 @@ func (r *recoveryBuildPropModule) GenerateAndroidBuildActions(ctx ModuleContext)
 	r.outputFilePath = PathForModuleOut(ctx, ctx.ModuleName(), "prop.default")
 
 	// Replicates the logic in https://cs.android.com/android/platform/superproject/main/+/main:build/make/core/Makefile;l=2733;drc=0585bb1bcf4c89065adaf709f48acc8b869fd3ce
-	rule := NewRuleBuilder(pctx, ctx).SandboxDisabled()
-	rule.Command().Text("rm").FlagWithOutput("-f ", r.outputFilePath)
-	rule.Command().Text("cat").
+	rule := NewRuleBuilder(pctx, ctx)
+	rule.Command().BuiltTool("rm").FlagWithOutput("-f ", r.outputFilePath)
+	rule.Command().BuiltTool("cat").
 		Inputs(r.getBuildProps(ctx)).
 		Text(">>").
 		Output(r.outputFilePath)
 	r.appendRecoveryUIProperties(ctx, rule)
 
-	rule.Build(ctx.ModuleName(), "generating recovery prop.default")
+	rule.Build("generate_recovery_prop_default", "generating recovery prop.default")
 	r.installPath = PathForModuleInstall(ctx)
 	ctx.InstallFile(r.installPath, "prop.default", r.outputFilePath)
 }

@@ -30,18 +30,11 @@ bootstrap_go_package {
     srcs: [
         "init.go",
         "owners.go",
-        "test_config_zipper_conversions.go",
-        "test_config_zipper_output.go",
-        "test_config_zipper_validations.go",
-        "test_config_zipper.go",
         "test_execution_plan.go",
         "test_scheduling_plan.go",
         "test_trigger.go",
         "test_workflow.go",
         "testconfigs_enc.go",
-    ],
-    testSrcs: [
-        "test_config_zipper_conversions_test.go",
     ],
     pluginFor: ["soong_build"],
 }

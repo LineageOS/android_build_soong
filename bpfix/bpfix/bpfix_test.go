@@ -144,7 +144,7 @@ func runTestOnce(t *testing.T, in, expected string, innerTest func(*Fixer) error
 
 	compareResult := compareOutExpected(in, out, expected)
 	if len(compareResult) > 0 {
-		t.Errorf(compareResult)
+		t.Error(compareResult)
 	}
 }
 
@@ -234,7 +234,7 @@ func runPass(t *testing.T, in, out string, innerTest func(*Fixer) error) {
 
 	compareResult := compareOutExpected(in, out, expected)
 	if len(compareResult) > 0 {
-		t.Errorf(compareResult)
+		t.Error(compareResult)
 	}
 }
 

@@ -105,7 +105,7 @@ class Tags:
     @property
     def has_llndk_tags(self) -> bool:
         """Returns True if any LL-NDK tags are set."""
-        return 'llndk' in self.tags
+        return 'llndk' in self.tags or any(t.startswith('llndk-deprecated=') for t in self.tags)
 
     @property
     def has_platform_only_tags(self) -> bool:
@@ -242,7 +242,7 @@ class Filter:
     def _symbol_in_arch_api(self, tags: Tags) -> bool:
         if not symbol_in_arch(tags, self.arch):
             return True
-        if not symbol_in_api(tags, self.arch, self.api):
+        if not symbol_in_api(tags, self.arch, self.api, self.llndk):
             return True
         return False
 
@@ -304,7 +304,7 @@ def symbol_in_arch(tags: Tags, arch: Arch) -> bool:
     return not has_arch_tags
 
 
-def symbol_in_api(tags: Iterable[Tag], arch: Arch, api: int) -> bool:
+def symbol_in_api(tags: Iterable[Tag], arch: Arch, api: int, llndk: bool = False) -> bool:
     """Returns true if the symbol is present for the given API level."""
     introduced_tag = None
     arch_specific = False
@@ -316,12 +316,18 @@ def symbol_in_api(tags: Iterable[Tag], arch: Arch, api: int) -> bool:
             introduced_tag = tag
             arch_specific = True
 
-    if introduced_tag is None:
-        # We found no "introduced" tags, so the symbol has always been
-        # available.
-        return True
+    if introduced_tag is not None:
+        if api < int(get_tag_value(introduced_tag)):
+            return False
 
-    return api >= int(get_tag_value(introduced_tag))
+    if llndk:
+        for tag in tags:
+            if tag.startswith('llndk-deprecated='):
+                deprecated_api = int(get_tag_value(tag))
+                if api >= deprecated_api:
+                    return False
+
+    return True
 
 
 def symbol_versioned_in_api(tags: Iterable[Tag], api: int) -> bool:

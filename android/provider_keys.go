@@ -21,7 +21,9 @@ import "github.com/google/blueprint"
 // Providers of package filesystem
 // @auto-generate: gob
 type AndroidDeviceInfo struct {
-	Main_device bool
+	Main_device          bool
+	Filesystems          []string
+	Super_partition_name string
 }
 
 var AndroidDeviceInfoProvider = blueprint.NewProvider[AndroidDeviceInfo]()

@@ -27,11 +27,9 @@ import (
 	"strings"
 
 	"github.com/google/blueprint"
-	"github.com/google/blueprint/pathtools"
 
 	"android/soong/android"
 	"android/soong/cc/config"
-	"android/soong/remoteexec"
 )
 
 //go:generate go run ../../blueprint/gobtools/codegen
@@ -49,15 +47,14 @@ var (
 	symbolsMapTool = pctx.HostTool("symbols_map")
 
 	// Rule to invoke gcc with given command, flags, and dependencies. Outputs a .d depfile.
-	cc = pctx.AndroidRemoteStaticRule("cc", android.RemoteRuleSupports{RBE: true},
-		blueprint.RuleParams{
-			Depfile:         "${out}.d",
-			Deps:            blueprint.DepsGCC,
-			Command:         "$relPwd ${config.CcWrapper}$ccCmd -c $cFlags -MD -MF ${out}.d -o $out $in$postCmd",
-			CommandDeps:     []string{"$ccCmd"},
-			SandboxDisabled: true,
-		},
-		"ccCmd", "cFlags", "postCmd")
+	cc = pctx.AndroidStaticRule("cc", blueprint.RuleParams{
+		Depfile:         "${out}.d",
+		Deps:            blueprint.DepsGCC,
+		Command:         "$relPwd ${config.CcWrapper}$ccCmd -c $cFlags -MD -MF ${out}.d -o $out $in$postCmd",
+		CommandDeps:     []string{"$ccCmd"},
+		SandboxDisabled: true,
+		Remote:          blueprint.RemoteEnabled,
+	}, "ccCmd", "cFlags", "postCmd")
 
 	// Rule to invoke gcc with given command and flags, but no dependencies.
 	ccNoDeps = pctx.AndroidStaticRule("ccNoDeps",
@@ -70,43 +67,30 @@ var (
 
 	// Rules to invoke ld to link binaries. Uses a .rsp file to list dependencies, as there may
 	// be many.
-	ld, ldRE = pctx.RemoteStaticRules("ld",
+	ld = pctx.AndroidStaticRule("ld",
 		blueprint.RuleParams{
-			Command: "$reTemplate$ldCmd ${crtBegin} @${out}.rsp " +
+			Command: "$ldCmd ${crtBegin} @${out}.rsp " +
 				"${crtEnd} -o ${out} ${ldFlags} ${extraLibFlags}",
 			CommandDeps:    []string{"$ldCmd"},
 			Rspfile:        "${out}.rsp",
 			RspfileContent: "${in} ${libFlags}",
 			// clang -Wl,--out-implib doesn't update its output file if it hasn't changed.
-			Restat:          true,
-			SandboxDisabled: true,
+			Restat:         true,
+			Remote:         blueprint.RemoteEnabled,
+			RemotePlatform: blueprint.RemotePlatformJava16,
+			RemoteTimeout:  30,
 		},
-		&remoteexec.REParams{
-			Labels:          map[string]string{"type": "link", "tool": "clang"},
-			ExecStrategy:    "${config.RECXXLinksExecStrategy}",
-			Inputs:          []string{"${out}.rsp", "$implicitInputs"},
-			RSPFiles:        []string{"${out}.rsp"},
-			OutputFiles:     []string{"${out}", "$implicitOutputs"},
-			ToolchainInputs: []string{"$ldCmd"},
-			Platform:        map[string]string{remoteexec.PoolKey: "${config.RECXXLinksPool}"},
-		}, []string{"ldCmd", "crtBegin", "libFlags", "crtEnd", "ldFlags", "extraLibFlags"}, []string{"implicitInputs", "implicitOutputs"})
+		"ldCmd", "crtBegin", "libFlags", "crtEnd", "ldFlags", "extraLibFlags")
 
 	// Rules for .o files to combine to other .o files, using ld partial linking.
-	partialLd, partialLdRE = pctx.RemoteStaticRules("partialLd",
+	partialLd = pctx.AndroidStaticRule("partialLd",
 		blueprint.RuleParams{
 			// Without -no-pie, clang 7.0 adds -pie to link Android files,
 			// but -r and -pie cannot be used together.
-			Command:         "$reTemplate$ldCmd -fuse-ld=lld -nostdlib -no-pie -Wl,-r ${in} -o ${out} ${ldFlags}",
-			CommandDeps:     []string{"$ldCmd"},
-			SandboxDisabled: true,
-		}, &remoteexec.REParams{
-			Labels:          map[string]string{"type": "link", "tool": "clang"},
-			ExecStrategy:    "${config.RECXXLinksExecStrategy}",
-			Inputs:          []string{"$inCommaList", "$implicitInputs"},
-			OutputFiles:     []string{"${out}", "$implicitOutputs"},
-			ToolchainInputs: []string{"$ldCmd"},
-			Platform:        map[string]string{remoteexec.PoolKey: "${config.RECXXLinksPool}"},
-		}, []string{"ldCmd", "ldFlags"}, []string{"implicitInputs", "inCommaList", "implicitOutputs"})
+			Command:     "$ldCmd -fuse-ld=lld -nostdlib -no-pie -Wl,-r ${in} -o ${out} ${ldFlags}",
+			CommandDeps: []string{"$ldCmd"},
+		},
+		"ldCmd", "ldFlags")
 
 	// Rule to invoke `ar` with given cmd and flags, but no static library depenencies.
 	ar = pctx.AndroidStaticRule("ar",
@@ -152,25 +136,54 @@ var (
 			CommandDeps: []string{"${config.ClangBin}/llvm-objcopy"},
 		})
 
-	_ = pctx.SourcePathVariable("stripPath", "build/soong/scripts/strip.sh")
-	_ = pctx.SourcePathVariable("xzCmd", "prebuilts/build-tools/${config.HostPrebuiltTag}/bin/xz")
-	_ = pctx.SourcePathVariable("createMiniDebugInfo", "prebuilts/build-tools/${config.HostPrebuiltTag}/bin/create_minidebuginfo")
+	soongStrip          = pctx.HostTool("soong_strip")
+	_                   = pctx.SourcePathVariable("xzCmd", "prebuilts/build-tools/${config.HostPrebuiltTag}/bin/xz")
+	createMiniDebugInfo = pctx.HostToolFunc(func(ctx android.PathContext) blueprint.HostToolParams {
+		switch ctx.Config().PrebuiltOS() {
+		case "linux-x86":
+			return blueprint.HostToolParams{
+				Value: "prebuilts/build-tools/linux-x86/bin/create_minidebuginfo",
+				Deps: []string{
+					"prebuilts/build-tools/linux-x86/bin/create_minidebuginfo",
+					"prebuilts/build-tools/linux-x86/lib64/libc++.so",
+				},
+			}
+		case "linux_musl-x86":
+			return blueprint.HostToolParams{
+				Value: "prebuilts/build-tools/linux-musl-x86/bin/create_minidebuginfo",
+				Deps: []string{
+					"prebuilts/build-tools/linux-musl-x86/bin/create_minidebuginfo",
+					"prebuilts/build-tools/linux-musl-x86/lib64/libc++.so",
+					"prebuilts/build-tools/linux-musl-x86/lib64/libc_musl.so",
+				},
+			}
+		case "linux-arm64":
+			return blueprint.HostToolParams{
+				Value: "prebuilts/build-tools/linux-arm64/bin/create_minidebuginfo",
+				// Statically linked
+				Deps: []string{
+					"prebuilts/build-tools/linux-arm64/bin/create_minidebuginfo",
+				},
+			}
+		default:
+			return blueprint.HostToolParams{
+				Value: "CREATE_MINIDBUGINFO_NOT_AVAILABLE",
+			}
+		}
+	})
 
 	// Rule to invoke `strip` (to discard symbols and data from object files).
 	strip = pctx.AndroidStaticRule("strip",
 		blueprint.RuleParams{
-			Depfile: "${out}.d",
-			Deps:    blueprint.DepsGCC,
-			Command: "XZ=$xzCmd CREATE_MINIDEBUGINFO=$createMiniDebugInfo CLANG_BIN=${config.ClangBin} $stripPath ${args} -i ${in} -o ${out} -d ${out}.d",
-			CommandDeps: func() []string {
-				if runtime.GOOS != "darwin" {
-					return []string{"$stripPath", "$xzCmd", "$createMiniDebugInfo"}
-				} else {
-					return []string{"$stripPath", "$xzCmd"}
-				}
-			}(),
-			Pool:            darwinStripPool,
-			SandboxDisabled: true,
+			Command2: blueprint.NewCommand("XZ=$xzCmd CREATE_MINIDEBUGINFO=", createMiniDebugInfo, " CLANG_BIN=${config.ClangBin} ", soongStrip, " ${args} -i ${in} -o ${out}"),
+			CommandDeps: []string{
+				"$xzCmd",
+				"${config.ClangBin}/llvm-strip",
+				"${config.ClangBin}/llvm-objcopy",
+				"${config.ClangBin}/llvm-readelf",
+				"${config.ClangBin}/llvm-readobj",
+				"${config.ClangBin}/llvm-nm",
+			},
 		},
 		"args")
 
@@ -226,47 +239,52 @@ var (
 		},
 		"objects")
 
-	_ = pctx.SourcePathVariable("tocPath", "build/soong/scripts/toc.sh")
+	tocScript = pctx.HostToolFunc(func(ctx android.PathContext) blueprint.HostToolParams {
+		return blueprint.HostToolParams{
+			Name:  "toc",
+			Value: "build/soong/scripts/toc.sh",
+			Deps: []string{
+				"build/soong/scripts/toc.sh",
+				"${config.ClangBin}/llvm-readelf",
+				"${config.ClangBin}/llvm-readobj",
+				"${config.ClangBin}/llvm-objdump",
+				"${config.ClangBin}/llvm-nm",
+			},
+		}
+	})
 
 	// A rule for extracting a table of contents from a shared library (.so).
 	toc = pctx.AndroidStaticRule("toc",
 		blueprint.RuleParams{
-			Depfile:         "${out}.d",
-			Deps:            blueprint.DepsGCC,
-			Command:         "CLANG_BIN=$clangBin $tocPath $format -i ${in} -o ${out} -d ${out}.d",
-			CommandDeps:     []string{"$tocPath"},
-			Restat:          true,
-			SandboxDisabled: true,
+			Command2: blueprint.NewCommand(
+				"CLANG_BIN=$clangBin ", tocScript, " $format -i ${in} -o ${out}",
+			),
+			CommandDepsTools: []blueprint.HostTool{
+				android.Grep,
+				android.Awk,
+				android.Cat,
+				android.Cut,
+				android.Rm,
+				android.Cmp,
+				android.Mv,
+			},
+			Restat: true,
 		},
 		"clangBin", "format")
 
 	// Rules for invoking clang-tidy (a clang-based linter).
-	clangTidy, clangTidyRE = pctx.RemoteStaticRules("clangTidy",
+	clangTidy = pctx.AndroidStaticRule("clangTidy",
 		blueprint.RuleParams{
 			Depfile: "${out}.d",
 			Deps:    blueprint.DepsGCC,
 			Command: "CLANG_CMD=$clangCmd TIDY_FILE=$out " +
-				"$tidyVars$reTemplate${config.ClangBin}/clang-tidy.sh $in $tidyFlags -- $cFlags",
+				"$tidyVars${config.ClangBin}/clang-tidy.sh $in $tidyFlags -- $cFlags",
 			CommandDeps:     []string{"${config.ClangBin}/clang-tidy.sh", "$ccCmd", "$tidyCmd"},
 			SandboxDisabled: true,
 		},
-		&remoteexec.REParams{
-			Labels:               map[string]string{"type": "lint", "tool": "clang-tidy", "lang": "cpp"},
-			ExecStrategy:         "${config.REClangTidyExecStrategy}",
-			Inputs:               []string{"$in"},
-			OutputFiles:          []string{"${out}", "${out}.d"},
-			ToolchainInputs:      []string{"$ccCmd", "$tidyCmd"},
-			EnvironmentVariables: []string{"CLANG_CMD", "TIDY_FILE", "TIDY_TIMEOUT"},
-			// Although clang-tidy has an option to "fix" source files, that feature is hardly useable
-			// under parallel compilation and RBE. So we assume no OutputFiles here.
-			// The clang-tidy fix option is best run locally in single thread.
-			// Copying source file back to local caused two problems:
-			// (1) New timestamps trigger clang and clang-tidy compilations again.
-			// (2) Changing source files caused concurrent clang or clang-tidy jobs to crash.
-			Platform: map[string]string{remoteexec.PoolKey: "${config.REClangTidyPool}"},
-		}, []string{"cFlags", "ccCmd", "clangCmd", "tidyCmd", "tidyFlags", "tidyVars"}, []string{})
+		"cFlags", "ccCmd", "clangCmd", "tidyCmd", "tidyFlags", "tidyVars")
 
-	_ = pctx.SourcePathVariable("yasmCmd", "prebuilts/misc/${config.HostPrebuiltTag}/yasm/yasm")
+	_ = pctx.SourcePathVariable("yasmCmd", "prebuilts/build-tools/${config.HostPrebuiltTag}/bin/yasm")
 
 	// Rule for invoking yasm to compile .asm assembly files.
 	yasm = pctx.AndroidStaticRule("yasm",
@@ -282,58 +300,56 @@ var (
 	_ = pctx.SourcePathVariable("sAbiDumper", "prebuilts/clang-tools/${config.HostPrebuiltTag}/bin/header-abi-dumper")
 
 	// -w has been added since header-abi-dumper does not need to produce any sort of diagnostic information.
-	sAbiDump, sAbiDumpRE = pctx.RemoteStaticRules("sAbiDump",
+	sAbiDump = pctx.AndroidStaticRule("sAbiDump",
 		blueprint.RuleParams{
-			Command:         "rm -f $out && $reTemplate$sAbiDumper --root-dir . --root-dir $$OUT_DIR:out -o ${out} $in $exportDirs -- $cFlags -w -isystem prebuilts/clang-tools/${config.HostPrebuiltTag}/clang-headers",
+			Command:         "rm -f $out && $sAbiDumper --root-dir . --root-dir $$OUT_DIR:out -o ${out} $in $exportDirs $dumpFlags -- $cFlags -w -isystem prebuilts/clang-tools/${config.HostPrebuiltTag}/clang-headers",
 			CommandDeps:     []string{"$sAbiDumper"},
 			SandboxDisabled: true,
-		}, &remoteexec.REParams{
-			Labels:       map[string]string{"type": "abi-dump", "tool": "header-abi-dumper"},
-			ExecStrategy: "${config.REAbiDumperExecStrategy}",
-			Inputs:       []string{"$sAbiLinkerLibs"},
-			Platform: map[string]string{
-				remoteexec.PoolKey: "${config.RECXXPool}",
-			},
-		}, []string{"cFlags", "exportDirs"}, nil)
+		},
+		"cFlags", "exportDirs", "dumpFlags")
 
 	_ = pctx.SourcePathVariable("sAbiLinker", "prebuilts/clang-tools/${config.HostPrebuiltTag}/bin/header-abi-linker")
 	_ = pctx.SourcePathVariable("sAbiLinkerLibs", "prebuilts/clang-tools/${config.HostPrebuiltTag}/lib64")
 
 	// Rule to combine .dump sAbi dump files from multiple source files into a single .ldump
 	// sAbi dump file.
-	sAbiLink, sAbiLinkRE = pctx.RemoteStaticRules("sAbiLink",
+	sAbiLink = pctx.AndroidStaticRule("sAbiLink",
 		blueprint.RuleParams{
-			Command:         "$reTemplate$sAbiLinker --root-dir . --root-dir $$OUT_DIR:out -o ${out} $symbolFilter -arch $arch $exportedHeaderFlags @${out}.rsp",
+			Command:         "$sAbiLinker --root-dir . --root-dir $$OUT_DIR:out -o ${out} $symbolFilter -arch $arch $exportedHeaderFlags @${out}.rsp",
 			CommandDeps:     []string{"$sAbiLinker"},
 			Rspfile:         "${out}.rsp",
 			RspfileContent:  "${in}",
 			SandboxDisabled: true,
-		}, &remoteexec.REParams{
-			Labels:          map[string]string{"type": "tool", "name": "abi-linker"},
-			ExecStrategy:    "${config.REAbiLinkerExecStrategy}",
-			Inputs:          []string{"$sAbiLinkerLibs", "${out}.rsp", "$implicitInputs"},
-			RSPFiles:        []string{"${out}.rsp"},
-			OutputFiles:     []string{"$out"},
-			ToolchainInputs: []string{"$sAbiLinker"},
-			Platform:        map[string]string{remoteexec.PoolKey: "${config.RECXXPool}"},
-		}, []string{"symbolFilter", "arch", "exportedHeaderFlags"}, []string{"implicitInputs"})
+		},
+		"symbolFilter", "arch", "exportedHeaderFlags")
 
-	_ = pctx.SourcePathVariable("sAbiDiffer", "prebuilts/clang-tools/${config.HostPrebuiltTag}/bin/header-abi-diff")
+	sAbiDiffer = pctx.PrebuiltClangToolsBin("header-abi-diff",
+		[]string{
+			"lib64/libclang-cpp.so",
+			"lib64/libc++.so",
+			"lib64/libprotobuf-cpp-full-6.33.5-absl20260526.so",
+			"lib64/libz-host.so",
+		},
+	)
 
 	// Rule to compare linked sAbi dump files (.ldump).
-	sAbiDiff = pctx.RuleFunc("sAbiDiff",
-		func(ctx android.PackageRuleContext) blueprint.RuleParams {
-			commandStr := "($sAbiDiffer ${extraFlags} -lib ${libName} -arch ${arch} -o ${out} -new ${in} -old ${referenceDump})"
-			commandStr += "|| (echo 'First 50 lines of abidiff:'"
-			commandStr += " && head -n 50 ${out}"
-			commandStr += " && echo '${errorMessage}'"
-			commandStr += " && (test -n \"$$DIST_DIR\" && mkdir -p $$DIST_DIR/abidiffs && cp ${out} ${in} $$DIST_DIR/abidiffs/)"
-			commandStr += " && exit 1)"
-			return blueprint.RuleParams{
-				Command:         commandStr,
-				CommandDeps:     []string{"$sAbiDiffer"},
-				SandboxDisabled: true,
-			}
+	sAbiDiff = pctx.AndroidStaticRule("sAbiDiff",
+		blueprint.RuleParams{
+			Command2: blueprint.NewCommand("(", sAbiDiffer,
+				" ${extraFlags} -lib ${libName} -arch ${arch} -o ${out} -new ${in} -old ${referenceDump})"+
+					" || (echo 'First 50 lines of abidiff:'"+
+					" && head -n 50 ${out}"+
+					" && echo '${errorMessage}'"+
+					" && (test -n \"$$DIST_DIR\" && mkdir -p $$DIST_DIR/abidiffs && cp ${out} ${in} $$DIST_DIR/abidiffs/)"+
+					" && exit 1)"),
+			CommandDepsTools: []blueprint.HostTool{
+				sAbiDiffer,
+				android.Echo,
+				android.Head,
+				android.Test,
+				android.Mkdir,
+				android.Cp,
+			},
 		},
 		"extraFlags", "referenceDump", "libName", "arch", "errorMessage")
 
@@ -424,8 +440,6 @@ func init() {
 	pctx.StaticVariable("relPwd", PwdPrefix())
 
 	pctx.HostBinToolVariable("SoongZipCmd", "soong_zip")
-
-	pctx.HostBinToolVariable("checkElfFileCmd", "check_elf_file")
 }
 
 // builderFlags contains various types of command line flags (and settings) for use in building
@@ -433,35 +447,34 @@ func init() {
 type builderFlags struct {
 	// Global flags (which build system or toolchain is responsible for). These are separate from
 	// local flags because they should appear first (so that they may be overridden by local flags).
-	globalCommonFlags     string
-	globalAsFlags         string
-	globalYasmFlags       string
-	globalCFlags          string
-	globalToolingCFlags   string // A separate set of cFlags for clang LibTooling tools
-	globalToolingCppFlags string // A separate set of cppFlags for clang LibTooling tools
-	globalConlyFlags      string
-	globalCppFlags        string
-	globalLdFlags         string
+	globalCommonFlags     config.FlagsWithDeps
+	globalAsFlags         config.FlagsWithDeps
+	globalYasmFlags       config.FlagsWithDeps
+	globalCFlags          config.FlagsWithDeps
+	globalToolingCFlags   config.FlagsWithDeps // A separate set of cFlags for clang LibTooling tools
+	globalToolingCppFlags config.FlagsWithDeps // A separate set of cppFlags for clang LibTooling tools
+	globalConlyFlags      config.FlagsWithDeps
+	globalCppFlags        config.FlagsWithDeps
+	globalLdFlags         config.FlagsWithDeps
 
 	// Local flags (which individual modules are responsible for). These may override global flags.
-	localCommonFlags     string
-	localAsFlags         string
-	localYasmFlags       string
-	localCFlags          string
-	localToolingCFlags   string // A separate set of cFlags for clang LibTooling tools
-	localToolingCppFlags string // A separate set of cppFlags for clang LibTooling tools
-	localConlyFlags      string
-	localCppFlags        string
-	localLdFlags         string
+	localCommonFlags     config.FlagsWithDeps
+	localAsFlags         config.FlagsWithDeps
+	localYasmFlags       config.FlagsWithDeps
+	localCFlags          config.FlagsWithDeps
+	localToolingCFlags   config.FlagsWithDeps // A separate set of cFlags for clang LibTooling tools
+	localToolingCppFlags config.FlagsWithDeps // A separate set of cppFlags for clang LibTooling tools
+	localConlyFlags      config.FlagsWithDeps
+	localCppFlags        config.FlagsWithDeps
+	localLdFlags         config.FlagsWithDeps
 
-	noOverrideFlags string        // Flags appended at the end so they are not overridden.
-	libFlags        string        // Flags to add to the linker directly after specifying libraries to link.
-	extraLibFlags   string        // Flags to add to the linker last.
-	tidyFlags       string        // Flags that apply to clang-tidy
-	sAbiFlags       string        // Flags that apply to header-abi-dumps
-	aidlFlags       string        // Flags that apply to aidl source files
-	aidlFlagsDeps   android.Paths // Implicit deps of the flags in aidlFlags
-	rsFlags         string        // Flags that apply to renderscript source files
+	noOverrideFlags string               // Flags appended at the end so they are not overridden.
+	extraLibFlags   string               // Flags to add to the linker last.
+	tidyFlags       string               // Flags that apply to clang-tidy
+	sAbiFlags       config.FlagsWithDeps // Flags that apply to header-abi-dumps
+	aidlFlags       string               // Flags that apply to aidl source files
+	aidlFlagsDeps   android.Paths        // Implicit deps of the flags in aidlFlags
+	rsFlags         string               // Flags that apply to renderscript source files
 	toolchain       config.Toolchain
 
 	// True if these extra features are enabled.
@@ -474,7 +487,7 @@ type builderFlags struct {
 
 	assemblerWithCpp bool // True if .s files should be processed with the c preprocessor.
 
-	systemIncludeFlags string
+	systemIncludeFlags config.FlagsWithDeps
 
 	proto            android.ProtoFlags
 	protoC           bool // If true, compile protos as `.c` files. Otherwise, output as `.cc`.
@@ -570,7 +583,7 @@ func (a Objects) dedupKytheFiles(kf KytheFilePairs) KytheFilePairs {
 
 // Generate rules for compiling multiple .c, .cpp, or .S files to individual .o files
 func transformSourceToObj(ctx android.ModuleContext, subdir string, srcFiles, noTidySrcs, timeoutTidySrcs android.Paths,
-	flags builderFlags, pathDeps android.Paths, cFlagsDeps android.Paths, sharedFlags *SharedFlags) Objects {
+	flags builderFlags, pathDeps android.Paths, sharedFlags *SharedFlags) Objects {
 
 	// Not all source files produce a .o; a Rust source provider
 	// may provide both a .c and a .rs file (e.g. rust_bindgen).
@@ -612,56 +625,56 @@ func transformSourceToObj(ctx android.ModuleContext, subdir string, srcFiles, no
 	// flags.localCommonFlags includes all of the include directories, which can too long and push the command
 	// line length over MAX_ARG_STRLEN (128 kB).  Move them to an rsp file when they are over 64 kB.
 	localCommonFlags := flags.localCommonFlags
-	if len(localCommonFlags) > 64*1024 {
+	if localCommonFlags.FlagsLen() > 64*1024 {
 		localCommonFlagsFile := android.PathForModuleOut(ctx, subdir, "flags.txt")
-		android.WriteFileRule(ctx, localCommonFlagsFile, localCommonFlags)
-		localCommonFlags = "@" + localCommonFlagsFile.String()
-		cFlagsDeps = append(cFlagsDeps, localCommonFlagsFile)
+		android.WriteFileRule(ctx, localCommonFlagsFile, strings.Join(localCommonFlags.Flags, " "))
+		localCommonFlags.Flags = []string{"@" + localCommonFlagsFile.String()}
+		localCommonFlags.Deps = append(localCommonFlags.Deps, localCommonFlagsFile)
 	}
 
 	// Produce fully expanded flags for use by C tools, C compiles, C++ tools, C++ compiles, and asm compiles
 	// respectively.
-	toolingCflags := flags.globalCommonFlags + " " +
-		flags.globalToolingCFlags + " " +
-		flags.globalConlyFlags + " " +
-		localCommonFlags + " " +
-		flags.localToolingCFlags + " " +
-		flags.localConlyFlags + " " +
-		flags.systemIncludeFlags + " " +
-		flags.noOverrideFlags
+	toolingCflags := config.ConcatFlagsWithDeps(flags.globalCommonFlags,
+		flags.globalToolingCFlags,
+		flags.globalConlyFlags,
+		localCommonFlags,
+		flags.localToolingCFlags,
+		flags.localConlyFlags,
+		flags.systemIncludeFlags).AppendNoDeps(
+		flags.noOverrideFlags)
 
-	cflags := flags.globalCommonFlags + " " +
-		flags.globalCFlags + " " +
-		flags.globalConlyFlags + " " +
-		localCommonFlags + " " +
-		flags.localCFlags + " " +
-		flags.localConlyFlags + " " +
-		flags.systemIncludeFlags + " " +
-		flags.noOverrideFlags
+	cflags := config.ConcatFlagsWithDeps(flags.globalCommonFlags,
+		flags.globalCFlags,
+		flags.globalConlyFlags,
+		localCommonFlags,
+		flags.localCFlags,
+		flags.localConlyFlags,
+		flags.systemIncludeFlags).AppendNoDeps(
+		flags.noOverrideFlags)
 
-	toolingCppflags := flags.globalCommonFlags + " " +
-		flags.globalToolingCFlags + " " +
-		flags.globalToolingCppFlags + " " +
-		localCommonFlags + " " +
-		flags.localToolingCFlags + " " +
-		flags.localToolingCppFlags + " " +
-		flags.systemIncludeFlags + " " +
-		flags.noOverrideFlags
+	toolingCppflags := config.ConcatFlagsWithDeps(flags.globalCommonFlags,
+		flags.globalToolingCFlags,
+		flags.globalToolingCppFlags,
+		localCommonFlags,
+		flags.localToolingCFlags,
+		flags.localToolingCppFlags,
+		flags.systemIncludeFlags).AppendNoDeps(
+		flags.noOverrideFlags)
 
-	cppflags := flags.globalCommonFlags + " " +
-		flags.globalCFlags + " " +
-		flags.globalCppFlags + " " +
-		localCommonFlags + " " +
-		flags.localCFlags + " " +
-		flags.localCppFlags + " " +
-		flags.systemIncludeFlags + " " +
-		flags.noOverrideFlags
+	cppflags := config.ConcatFlagsWithDeps(flags.globalCommonFlags,
+		flags.globalCFlags,
+		flags.globalCppFlags,
+		localCommonFlags,
+		flags.localCFlags,
+		flags.localCppFlags,
+		flags.systemIncludeFlags).AppendNoDeps(
+		flags.noOverrideFlags)
 
-	asflags := flags.globalCommonFlags + " " +
-		flags.globalAsFlags + " " +
-		localCommonFlags + " " +
-		flags.localAsFlags + " " +
-		flags.systemIncludeFlags
+	asflags := config.ConcatFlagsWithDeps(flags.globalCommonFlags,
+		flags.globalAsFlags,
+		localCommonFlags,
+		flags.localAsFlags,
+		flags.systemIncludeFlags)
 
 	var sAbiDumpFiles android.Paths
 	if flags.sAbiDump {
@@ -699,15 +712,25 @@ func transformSourceToObj(ctx android.ModuleContext, subdir string, srcFiles, no
 		// Register compilation build statements. The actual rule used depends on the source file type.
 		switch srcFile.Ext() {
 		case ".asm":
+			implicits := slices.Concat(
+				flags.globalYasmFlags.Deps,
+				flags.localYasmFlags.Deps,
+			)
+			orderOnlys := android.FirstUniquePaths(slices.Concat(
+				pathDeps,
+				flags.globalYasmFlags.OrderOnlys,
+				flags.localYasmFlags.OrderOnlys,
+			))
+			asFlags := strings.Join(flags.globalYasmFlags.Flags, " ") + " " + strings.Join(flags.localYasmFlags.Flags, " ")
 			ctx.Build(pctx, android.BuildParams{
 				Rule:        yasm,
 				Description: "yasm " + srcFile.Rel(),
 				Output:      objFile,
 				Input:       srcFile,
-				Implicits:   cFlagsDeps,
-				OrderOnly:   pathDeps,
+				Implicits:   implicits,
+				OrderOnly:   orderOnlys,
 				Args: map[string]string{
-					"asFlags": shareFlags("asFlags", flags.globalYasmFlags+" "+flags.localYasmFlags),
+					"asFlags": shareFlags("asFlags", asFlags),
 				},
 			})
 			continue
@@ -716,8 +739,8 @@ func transformSourceToObj(ctx android.ModuleContext, subdir string, srcFiles, no
 			continue
 		}
 
-		var moduleFlags string
-		var moduleToolingFlags string
+		var moduleFlags config.FlagsWithDeps
+		var moduleToolingFlags config.FlagsWithDeps
 
 		var ccCmd string
 		var postCmd string
@@ -765,6 +788,10 @@ func transformSourceToObj(ctx android.ModuleContext, subdir string, srcFiles, no
 
 		ccCmd = "${config.ClangBin}/" + ccCmd
 
+		implicits := make(android.Paths, 0, len(moduleFlags.Deps)+1)
+		implicits = append(implicits, moduleFlags.Deps...)
+		implicits = append(implicits, clangToolchainDepsPhonyForCcRules(ctx))
+
 		if flags.clangVerify {
 			postCmd = " && touch " + objFile.String()
 		}
@@ -776,16 +803,20 @@ func transformSourceToObj(ctx android.ModuleContext, subdir string, srcFiles, no
 			coverageFiles = append(coverageFiles, gcnoFile)
 		}
 
+		sharedModuleFlags := shareFlags("cFlags", strings.Join(moduleFlags.Flags, " "))
+
+		orderOnlys := android.FirstUniquePaths(slices.Concat(pathDeps, moduleFlags.OrderOnlys))
+
 		ctx.Build(pctx, android.BuildParams{
 			Rule:            rule,
 			Description:     ccDesc + " " + srcFile.Rel(),
 			Output:          objFile,
 			ImplicitOutputs: implicitOutputs,
 			Input:           srcFile,
-			Implicits:       cFlagsDeps,
-			OrderOnly:       pathDeps,
+			Implicits:       implicits,
+			OrderOnly:       orderOnlys,
 			Args: map[string]string{
-				"cFlags":  shareFlags("cFlags", moduleFlags),
+				"cFlags":  sharedModuleFlags,
 				"ccCmd":   ccCmd, // short and not shared
 				"postCmd": postCmd,
 			},
@@ -799,10 +830,10 @@ func transformSourceToObj(ctx android.ModuleContext, subdir string, srcFiles, no
 				Description: "Xref C++ extractor " + srcFile.Rel(),
 				Output:      kytheFile,
 				Input:       srcFile,
-				Implicits:   cFlagsDeps,
-				OrderOnly:   pathDeps,
+				Implicits:   moduleFlags.Deps,
+				OrderOnly:   orderOnlys,
 				Args: map[string]string{
-					"cFlags": shareFlags("cFlags", moduleFlags),
+					"cFlags": sharedModuleFlags,
 				},
 			})
 			kytheFiles = append(kytheFiles, KytheFilePair{SrcFile: srcFile, KzipFile: kytheFile})
@@ -814,24 +845,18 @@ func transformSourceToObj(ctx android.ModuleContext, subdir string, srcFiles, no
 			tidyFiles = append(tidyFiles, tidyFile)
 			tidyCmd := "${config.ClangBin}/clang-tidy"
 
-			rule := clangTidy
-			if ctx.Config().UseREWrapper() && ctx.Config().IsEnvTrue("RBE_CLANG_TIDY") {
-				rule = clangTidyRE
-			}
-
-			sharedCFlags := shareFlags("cFlags", moduleFlags)
 			srcRelPath := srcFile.Rel()
 
 			// Add the .tidy rule
 			ctx.Build(pctx, android.BuildParams{
-				Rule:        rule,
+				Rule:        clangTidy,
 				Description: "clang-tidy " + srcRelPath,
 				Output:      tidyFile,
 				Input:       srcFile,
-				Implicits:   cFlagsDeps,
-				OrderOnly:   pathDeps,
+				Implicits:   moduleFlags.Deps,
+				OrderOnly:   orderOnlys,
 				Args: map[string]string{
-					"cFlags":    sharedCFlags,
+					"cFlags":    sharedModuleFlags,
 					"ccCmd":     ccCmd,
 					"clangCmd":  ccDesc,
 					"tidyCmd":   tidyCmd,
@@ -845,25 +870,15 @@ func transformSourceToObj(ctx android.ModuleContext, subdir string, srcFiles, no
 			sAbiDumpFile := android.ObjPathWithExt(ctx, subdir, srcFile, "sdump")
 			sAbiDumpFiles = append(sAbiDumpFiles, sAbiDumpFile)
 
-			dumpRule := sAbiDump
-			if ctx.Config().UseREWrapper() && ctx.Config().IsEnvTrue("RBE_ABI_DUMPER") {
-				dumpRule = sAbiDumpRE
-			}
-			ctx.Build(pctx, android.BuildParams{
-				Rule:        dumpRule,
-				Description: "header-abi-dumper " + srcFile.Rel(),
-				Output:      sAbiDumpFile,
-				Input:       srcFile,
-				Implicit:    objFile,
-				Implicits:   cFlagsDeps,
-				OrderOnly:   pathDeps,
-				Args: map[string]string{
-					"cFlags":     shareFlags("cFlags", moduleToolingFlags),
-					"exportDirs": shareFlags("exportDirs", flags.sAbiFlags),
-				},
-			})
+			TransformSourceToAbiDump(ctx, srcFile,
+				moduleToolingFlags,
+				flags.sAbiFlags,
+				"",
+				nil,
+				pathDeps,
+				sAbiDumpFile,
+				android.OptionalPathForPath(objFile))
 		}
-
 	}
 
 	var tidyDepFiles android.Paths
@@ -878,6 +893,35 @@ func transformSourceToObj(ctx android.ModuleContext, subdir string, srcFiles, no
 		sAbiDumpFiles: sAbiDumpFiles,
 		kytheFiles:    kytheFiles,
 	}
+}
+
+func TransformSourceToAbiDump(ctx android.ModuleContext, srcFile android.Path,
+	cFlags config.FlagsWithDeps, exportDirs config.FlagsWithDeps, dumpFlags string, cFlagsDeps, pathDeps android.Paths,
+	sAbiDumpFile android.WritablePath, implicitObj android.OptionalPath) {
+	// implicitObj is optional since Rust does not provide an obj file. The obj
+	// file is primarily for build ordering, to ensure generated header deps
+	// have been generated by the time this is called. Rust doesn't depend indirectly
+	// on generated header deps, it provides the headers directly as the srcFile.
+	implicits := android.Paths{}
+
+	implicits = append(implicits, cFlagsDeps...)
+	if implicitObj.Valid() {
+		implicits = append(implicits, implicitObj.Path())
+	}
+
+	ctx.Build(pctx, android.BuildParams{
+		Rule:        sAbiDump,
+		Description: "header-abi-dumper " + srcFile.Rel(),
+		Output:      sAbiDumpFile,
+		Input:       srcFile,
+		Implicits:   slices.Concat(implicits, cFlags.Deps, exportDirs.Deps),
+		OrderOnly:   slices.Concat(pathDeps, cFlags.OrderOnlys, exportDirs.OrderOnlys),
+		Args: map[string]string{
+			"cFlags":     strings.Join(cFlags.Flags, " "),
+			"exportDirs": strings.Join(exportDirs.Flags, " "),
+			"dumpFlags":  dumpFlags,
+		},
+	})
 }
 
 // Generate a rule for compiling multiple .o files to a static library (.a)
@@ -997,10 +1041,6 @@ func transformObjToDynamicBinary(ctx android.ModuleContext,
 
 	var libFlagsList []string
 
-	if len(flags.libFlags) > 0 {
-		libFlagsList = append(libFlagsList, flags.libFlags)
-	}
-
 	if len(wholeStaticLibs) > 0 {
 		if ctx.Host() && ctx.Darwin() {
 			libFlagsList = append(libFlagsList, android.JoinWithPrefix(wholeStaticLibs.Strings(), "-force_load "))
@@ -1021,12 +1061,14 @@ func transformObjToDynamicBinary(ctx android.ModuleContext,
 		libFlagsList = append(libFlagsList, "-Wl,--end-group")
 	}
 
+	orderOnlyDeps := make(android.Paths, 0, len(sharedLibs))
 	for _, lib := range sharedLibs {
-		libFile := lib.String()
 		if ctx.Windows() {
-			libFile = pathtools.ReplaceExtension(libFile, "lib")
+			// TODO: Plumb the lib file through normally instead of using this hack
+			lib = lib.(android.ModuleOutPath).ReplaceExtension(ctx, "lib")
 		}
-		libFlagsList = append(libFlagsList, libFile)
+		libFlagsList = append(libFlagsList, lib.String())
+		orderOnlyDeps = append(orderOnlyDeps, lib)
 	}
 
 	deps = append(deps, staticLibs...)
@@ -1035,48 +1077,69 @@ func transformObjToDynamicBinary(ctx android.ModuleContext,
 	deps = append(deps, crtBegin...)
 	deps = append(deps, crtEnd...)
 
-	rule := ld
-	args := map[string]string{
-		"ldCmd":         ldCmd,
-		"crtBegin":      strings.Join(crtBegin.Strings(), " "),
-		"libFlags":      strings.Join(libFlagsList, " "),
-		"extraLibFlags": flags.extraLibFlags,
-		"ldFlags":       flags.globalLdFlags + " " + flags.localLdFlags,
-		"crtEnd":        strings.Join(crtEnd.Strings(), " "),
-	}
+	deps = append(deps, ClangToolchainDepsPhonyForLdRules(ctx))
+
+	ldFlags := flags.globalLdFlags.Append(flags.localLdFlags)
 
 	// On Windows, we always generate a PDB file
 	// --strip-debug is needed to also keep COFF symbols which are needed when
 	// we patch binaries with symbol_inject.
 	if ctx.Windows() {
 		pdb := outputFile.ReplaceExtension(ctx, "pdb")
-		args["ldFlags"] = args["ldFlags"] + " -Wl,--strip-debug -Wl,--pdb=" + pdb.String() + " "
+		ldFlags = ldFlags.AppendNoDeps(" -Wl,--strip-debug -Wl,--pdb=" + pdb.String() + " ")
 		implicitOutputs = append(slices.Clone(implicitOutputs), pdb)
 	}
 
-	if ctx.Config().UseREWrapper() && ctx.Config().IsEnvTrue("RBE_CXX_LINKS") {
-		rule = ldRE
-		args["implicitOutputs"] = strings.Join(implicitOutputs.Strings(), ",")
-		args["implicitInputs"] = strings.Join(deps.Strings(), ",")
+	args := map[string]string{
+		"ldCmd":         ldCmd,
+		"crtBegin":      strings.Join(crtBegin.Strings(), " "),
+		"libFlags":      strings.Join(libFlagsList, " "),
+		"extraLibFlags": flags.extraLibFlags,
+		"ldFlags":       strings.Join(ldFlags.Flags, " "),
+		"crtEnd":        strings.Join(crtEnd.Strings(), " "),
 	}
 
 	ctx.Build(pctx, android.BuildParams{
-		Rule:            rule,
+		Rule:            ld,
 		Description:     "link " + outputFile.Base(),
 		Output:          outputFile,
 		ImplicitOutputs: implicitOutputs,
 		Inputs:          objFiles,
-		Implicits:       deps,
-		OrderOnly:       sharedLibs,
+		Implicits:       slices.Concat(deps, ldFlags.Deps),
+		OrderOnly:       slices.Concat(orderOnlyDeps, ldFlags.OrderOnlys),
 		Validations:     validations,
 		Args:            args,
+	})
+}
+
+func clangToolchainDepsPhonyForCcRules(ctx android.ModuleContext) android.Path {
+	clangPath := config.ClangPathString(ctx)
+	return ctx.CreateNinjaPhonyOnce(android.CNPOArgs{
+		Name: "clangToolchainDepsPhonyForCcRules",
+		Globs: []string{
+			filepath.Join(clangPath, "bin/*"),
+			filepath.Join(clangPath, "include/**/*"),
+			filepath.Join(clangPath, "lib/clang/*/include/**/*"),
+			filepath.Join(clangPath, "android_libc++/*/*/include/**/*"),
+		},
+	})
+}
+
+func ClangToolchainDepsPhonyForLdRules(ctx android.ModuleContext) android.Path {
+	clangPath := config.ClangPathString(ctx)
+	return ctx.CreateNinjaPhonyOnce(android.CNPOArgs{
+		Name: "clangToolchainDepsPhonyForLdRules",
+		Globs: []string{
+			filepath.Join(clangPath, "lib/**/*"),
+			filepath.Join(clangPath, "bin/*"),
+		},
 	})
 }
 
 // Generate a rule to combine .dump sAbi dump files from multiple source files
 // into a single .ldump sAbi dump file
 func transformDumpToLinkedDump(ctx android.ModuleContext, sAbiDumps android.Paths, soFile android.Path,
-	baseName string, exportedIncludeDirs []string, symbolFile android.OptionalPath,
+	baseName string, exportedIncludeDirs []string, exportedIncludeDirsDeps android.Paths, symbolFile android.OptionalPath,
 	excludedSymbolVersions, excludedSymbolTags, includedSymbolTags []string,
 	api string, commonGlobalIncludes bool) android.Path {
 
@@ -1084,11 +1147,21 @@ func transformDumpToLinkedDump(ctx android.ModuleContext, sAbiDumps android.Path
 
 	implicits := android.Paths{soFile}
 	symbolFilterStr := "-so " + soFile.String()
-	exportedHeaderFlags := android.JoinWithPrefix(exportedIncludeDirs, "-I")
+
+	// TODO(b/475013705): Should track these dependencies, but some of the include dirs are
+	// generated, so we can't just use IncludeDirsToFlags.
+	exportedIncludeDirFlags := make([]string, 0, len(exportedIncludeDirs))
+	for _, incDir := range exportedIncludeDirs {
+		exportedIncludeDirFlags = append(exportedIncludeDirFlags, "-I"+incDir)
+	}
+	exportedHeaderFlags := config.FlagsWithDeps{
+		Flags: exportedIncludeDirFlags,
+		Deps:  exportedIncludeDirsDeps,
+	}
 	// If this library does not export any include directory, do not append the flags
 	// so that the ABI tool dumps everything without filtering by the include directories.
 	if commonGlobalIncludes && len(exportedIncludeDirs) > 0 {
-		exportedHeaderFlags += " ${config.CommonGlobalIncludes}"
+		exportedHeaderFlags = exportedHeaderFlags.Append(config.CommonGlobalIncludes(ctx))
 	}
 
 	if symbolFile.Valid() {
@@ -1109,23 +1182,18 @@ func transformDumpToLinkedDump(ctx android.ModuleContext, sAbiDumps android.Path
 	symbolFilterStr += " --api-map " + apiLevelsJson.String()
 	symbolFilterStr += " --api " + api
 
-	rule := sAbiLink
 	args := map[string]string{
 		"symbolFilter":        symbolFilterStr,
 		"arch":                ctx.Arch().ArchType.Name,
-		"exportedHeaderFlags": exportedHeaderFlags,
-	}
-	if ctx.Config().UseREWrapper() && ctx.Config().IsEnvTrue("RBE_ABI_LINKER") {
-		rule = sAbiLinkRE
-		rbeImplicits := append(implicits.Strings(), exportedIncludeDirs...)
-		args["implicitInputs"] = strings.Join(rbeImplicits, ",")
+		"exportedHeaderFlags": strings.Join(exportedHeaderFlags.Flags, " "),
 	}
 	ctx.Build(pctx, android.BuildParams{
-		Rule:        rule,
+		Rule:        sAbiLink,
 		Description: "header-abi-linker " + outputFile.Base(),
 		Output:      outputFile,
 		Inputs:      sAbiDumps,
-		Implicits:   implicits,
+		Implicits:   slices.Concat(implicits, exportedHeaderFlags.Deps),
+		OrderOnly:   exportedHeaderFlags.OrderOnlys,
 		Args:        args,
 	})
 	return outputFile
@@ -1189,22 +1257,21 @@ func transformObjsToObj(ctx android.ModuleContext, objFiles android.Paths,
 
 	ldCmd := "${config.ClangBin}/clang++"
 
-	rule := partialLd
+	deps = append(deps, ClangToolchainDepsPhonyForLdRules(ctx))
+
+	ldFlags := flags.globalLdFlags.Append(flags.localLdFlags)
+
 	args := map[string]string{
 		"ldCmd":   ldCmd,
-		"ldFlags": flags.globalLdFlags + " " + flags.localLdFlags,
-	}
-	if ctx.Config().UseREWrapper() && ctx.Config().IsEnvTrue("RBE_CXX_LINKS") {
-		rule = partialLdRE
-		args["inCommaList"] = strings.Join(objFiles.Strings(), ",")
-		args["implicitInputs"] = strings.Join(deps.Strings(), ",")
+		"ldFlags": strings.Join(ldFlags.Flags, " "),
 	}
 	ctx.Build(pctx, android.BuildParams{
-		Rule:        rule,
+		Rule:        partialLd,
 		Description: "link " + outputFile.Base(),
 		Output:      outputFile,
 		Inputs:      objFiles,
-		Implicits:   deps,
+		Implicits:   slices.Concat(deps, ldFlags.Deps),
+		OrderOnly:   ldFlags.OrderOnlys,
 		Args:        args,
 	})
 }
@@ -1248,7 +1315,7 @@ func transformStrip(ctx android.ModuleContext, inputFile android.Path,
 		args += " --keep-symbols"
 	}
 	if flags.StripKeepSymbolsList != "" {
-		args += " -k" + flags.StripKeepSymbolsList
+		args += " -k " + flags.StripKeepSymbolsList
 	}
 	if flags.StripKeepSymbolsAndDebugFrame {
 		args += " --keep-symbols-and-debug-frame"

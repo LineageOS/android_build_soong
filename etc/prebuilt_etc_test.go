@@ -17,6 +17,7 @@ package etc
 import (
 	"os"
 	"path/filepath"
+	"reflect"
 	"slices"
 	"testing"
 
@@ -31,6 +32,7 @@ func TestMain(m *testing.M) {
 
 var prepareForPrebuiltEtcTest = android.GroupFixturePreparers(
 	android.PrepareForTestWithArchMutator,
+	android.PrepareForTestWithPrebuiltToybox,
 	PrepareForTestWithPrebuiltEtc,
 	android.FixtureMergeMockFs(android.MockFS{
 		"foo.conf": nil,
@@ -546,6 +548,76 @@ func TestPrebuiltFirmwareDirPath(t *testing.T) {
 	}
 }
 
+func TestPrebuiltFirmwareSrcZip(t *testing.T) {
+	result := android.GroupFixturePreparers(
+		prepareForPrebuiltEtcTest,
+		android.FixtureMergeMockFs(android.MockFS{
+			"foo.zip": nil,
+		}),
+	).RunTestWithBp(t, `
+		prebuilt_firmware {
+			name: "foo.conf",
+			src: "foo.conf",
+			src_zip: "foo.zip",
+		}
+	`)
+
+	p := result.Module("foo.conf", "android_arm64_armv8-a").(*PrebuiltEtc)
+	expected := "out/target/product/test_device/system/etc/firmware"
+	android.AssertPathRelativeToTopEquals(t, "install dir", expected, p.installDirPaths[0])
+
+	// Verify the install rule has the zip as an implicit dependency
+	m := result.ModuleForTests(t, "foo.conf", "android_arm64_armv8-a")
+	installRule := m.Output("out/target/product/test_device/system/etc/firmware/foo.conf")
+
+	// Implicits should contain the zip
+	var foundZip bool
+	for _, imp := range installRule.Implicits {
+		if imp.Base() == "foo.zip" {
+			foundZip = true
+			break
+		}
+	}
+	if !foundZip {
+		t.Errorf("expected foo.zip to be an implicit dependency of the install rule, but it wasn't. Implicits: %v", installRule.Implicits)
+	}
+}
+
+func TestPrebuiltEtcSrcZip(t *testing.T) {
+	result := android.GroupFixturePreparers(
+		prepareForPrebuiltEtcTest,
+		android.FixtureMergeMockFs(android.MockFS{
+			"foo.zip": nil,
+		}),
+	).RunTestWithBp(t, `
+		prebuilt_etc {
+			name: "foo.conf",
+			src: "foo.conf",
+			src_zip: "foo.zip",
+		}
+	`)
+
+	p := result.Module("foo.conf", "android_arm64_armv8-a").(*PrebuiltEtc)
+	expected := "out/target/product/test_device/system/etc"
+	android.AssertPathRelativeToTopEquals(t, "install dir", expected, p.installDirPaths[0])
+
+	// Verify the install rule has the zip as an implicit dependency
+	m := result.ModuleForTests(t, "foo.conf", "android_arm64_armv8-a")
+	installRule := m.Output("out/target/product/test_device/system/etc/foo.conf")
+
+	// Implicits should contain the zip
+	var foundZip bool
+	for _, imp := range installRule.Implicits {
+		if imp.Base() == "foo.zip" {
+			foundZip = true
+			break
+		}
+	}
+	if !foundZip {
+		t.Errorf("expected foo.zip to be an implicit dependency of the install rule, but it wasn't. Implicits: %v", installRule.Implicits)
+	}
+}
+
 func TestPrebuiltDSPDirPath(t *testing.T) {
 	targetPath := "out/target/product/test_device"
 	tests := []struct {
@@ -633,6 +705,29 @@ func TestPrebuiltMediaAutoDirPath(t *testing.T) {
 	p := result.Module("foo", "android_common").(*PrebuiltEtc)
 	expected := "out/target/product/test_device/product/media/alarms"
 	android.AssertPathRelativeToTopEquals(t, "install dir", expected, p.installDirPaths[0])
+}
+
+func TestPrebuiltEtcPrebuiltSourceInfoProvider(t *testing.T) {
+	result := prepareForPrebuiltEtcTest.RunTestWithBp(t, `
+		prebuilt_etc {
+			name: "foo.conf",
+			src: "foo.conf",
+		}
+	`)
+
+	foo := result.ModuleForTests(t, "foo.conf", "android_arm64_armv8-a").Module()
+	info, ok := android.OtherModuleProvider(result.TestContext, foo, android.PrebuiltSourceInfoProvider)
+	if !ok {
+		t.Fatalf("expected PrebuiltSourceInfoProvider to be set on foo.conf")
+	}
+	expectedSrcs := []string{"foo.conf"}
+	var actualSrcs []string
+	for _, path := range info.Srcs {
+		actualSrcs = append(actualSrcs, path.String())
+	}
+	if !reflect.DeepEqual(expectedSrcs, actualSrcs) {
+		t.Errorf("expected Srcs %v, got %v", expectedSrcs, actualSrcs)
+	}
 }
 
 func TestPrebuiltAddonDDirPath(t *testing.T) {

@@ -167,6 +167,21 @@ func (g GoPackage) BpSrcs(srcs []string) []string {
 	return ret
 }
 
+func (g GoPackage) BpTestData() []string {
+	var ret []string
+	prefix, err := filepath.Rel(g.Module.Dir, g.Dir)
+	if err != nil {
+		panic(err)
+	}
+	for _, name := range []string{"testdata", "corpus"} {
+		path := filepath.Join(g.Dir, name)
+		if info, err := os.Stat(path); err == nil && info.IsDir() {
+			ret = append(ret, filepath.Join(prefix, name, "**/*"))
+		}
+	}
+	return ret
+}
+
 // AllImports combines Imports and TestImports, as blueprint does not differentiate these.
 func (g GoPackage) AllImports() []string {
 	imports := append([]string(nil), g.Imports...)
@@ -205,6 +220,13 @@ var bpTemplate = template.Must(template.New("bp").Parse(`
     {{- if .BpSrcs .GoFiles}}
     srcs: [
         {{- range .BpSrcs .GoFiles}}
+        "{{.}}",
+        {{- end}}
+    ],
+    {{- end}}
+    {{- if .BpTestData}}
+    testData: [
+        {{- range .BpTestData}}
         "{{.}}",
         {{- end}}
     ],

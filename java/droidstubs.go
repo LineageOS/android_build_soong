@@ -22,21 +22,22 @@ import (
 	"strings"
 
 	"github.com/google/blueprint"
+	"github.com/google/blueprint/pathtools"
 	"github.com/google/blueprint/proptools"
 
 	"android/soong/android"
 	"android/soong/java/config"
-	"android/soong/remoteexec"
 )
 
 //go:generate go run ../../blueprint/gobtools/codegen
 
 // @auto-generate: gob
 type StubsInfo struct {
-	ApiVersionsXml android.Path
-	AnnotationsZip android.Path
-	ApiFile        android.Path
-	RemovedApiFile android.Path
+	ApiVersionsXml    android.Path
+	AnnotationsZip    android.Path
+	ApiFile           android.Path
+	RemovedApiFile    android.Path
+	ProguardFlagsFile android.Path
 }
 
 // @auto-generate: gob
@@ -137,6 +138,7 @@ type stubsArtifacts struct {
 	apiVersionsXml          android.WritablePath
 	metadataZip             android.WritablePath
 	metadataDir             android.WritablePath
+	proguardFile            android.WritablePath
 }
 
 // Droidstubs
@@ -234,6 +236,9 @@ type DroidstubsProperties struct {
 	// The filename which Metalava extracts API levels annotations from. Defaults to android.jar.
 	Api_levels_jar_filename *string
 
+	// The source model provider for Metalava. Supports 'psi' and 'turbine'; defaults to 'turbine'.
+	Source_model_provider *string
+
 	// If set to true, collect the values used by the Dev tools and
 	// write them in files packaged with the SDK. Defaults to false.
 	Write_sdk_values *bool
@@ -249,6 +254,9 @@ type DroidstubsProperties struct {
 	// A list of aconfig_declarations module names that the stubs generated in this module
 	// depend on.
 	Aconfig_declarations []string
+
+	// If true, generate Proguard rules for the associated stubs. Defaults to false.
+	Generate_proguard_flags *bool
 
 	// List of hard coded filegroups containing Metalava config files that are passed to every
 	// Metalava invocation that this module performs. See addMetalavaConfigFilesToCmd.
@@ -407,6 +415,21 @@ func (d *Droidstubs) MetadataZip(stubsType StubsType) (ret android.Path, err err
 	return ret, err
 }
 
+func (d *Droidstubs) ProguardFilePath(stubsType StubsType) (ret android.Path, err error) {
+	switch stubsType {
+	case Everything:
+		ret, err = d.everythingArtifacts.proguardFile, nil
+	case Exportable:
+		ret, err = d.exportableArtifacts.proguardFile, nil
+	default:
+		ret, err = nil, fmt.Errorf("proguard file path not supported for the stub type %s", stubsType.String())
+	}
+	if ret == nil && err == nil {
+		err = fmt.Errorf("proguard file is null for the stub type %s", stubsType.String())
+	}
+	return ret, err
+}
+
 func (d *Droidstubs) RemovedApiFilePath(stubsType StubsType) (ret android.Path, err error) {
 	switch stubsType {
 	case Everything:
@@ -448,7 +471,7 @@ var metalavaAPILevelsModuleTag = dependencyTag{name: "metalava-api-levels-module
 var metalavaCurrentApiTimestampTag = dependencyTag{name: "metalava-current-api-timestamp-tag"}
 
 func (d *Droidstubs) DepsMutator(ctx android.BottomUpMutatorContext) {
-	d.Javadoc.addDeps(ctx)
+	d.Javadoc.addDeps(ctx, d)
 
 	if len(d.properties.Merge_annotations_dirs) != 0 {
 		for _, mergeAnnotationsDir := range d.properties.Merge_annotations_dirs {
@@ -520,6 +543,16 @@ func (d *Droidstubs) stubsFlags(ctx android.ModuleContext, cmd *android.RuleBuil
 			d.removedApiFile = android.PathForModuleSrc(ctx, sourceRemovedApiFile)
 		} else if stubsType == Exportable {
 			d.exportableRemovedApiFile = uncheckedRemovedFile
+		}
+	}
+
+	if Bool(d.properties.Generate_proguard_flags) {
+		proguardFile := android.PathForModuleOut(ctx, stubsType.String(), "proguard.flags")
+		cmd.FlagWithOutput("--proguard ", proguardFile)
+		if stubsType == Everything {
+			d.everythingArtifacts.proguardFile = proguardFile
+		} else if stubsType == Exportable {
+			d.exportableArtifacts.proguardFile = proguardFile
 		}
 	}
 
@@ -645,12 +678,18 @@ func (d *Droidstubs) apiLevelsGenerationFlags(ctx android.ModuleContext, cmd *an
 	apiVersionRange := fmt.Sprintf("1:%s", ctx.Config().PlatformSdkVersionFull())
 	cmd.FlagWithArg("--api-version-range ", apiVersionRange)
 
-	// If prospectiveFullSdkVersion is set, pass it to metalava to let metava know
-	// that sources should be included and that they should be consdered this api
-	// version. If prospectiveFullSdkVersion is not set metalava will only
-	// consider the historic apis when generating api-versions.xml
-	if prospectiveFullSdkVersion := ctx.Config().PlatformProspectiveSdkVersionFull(); len(prospectiveFullSdkVersion) > 0 {
+	// If prospectiveFullSdkVersion is set, pass it to metalava to let metalava know
+	// that sources should be included and that they should be considered this api
+	// version. If prospectiveFullSdkVersion is not set and we are during active
+	// development (codename is not REL), fallback to passing "10000" (sdk_development)
+	// so that current sources/stubs are still included under the development version,
+	// enabling Android Lint to check unfinalized flagged APIs. Otherwise, metalava
+	// will only consider the historic apis.
+	prospectiveFullSdkVersion := ctx.Config().PlatformProspectiveSdkVersionFull()
+	if len(prospectiveFullSdkVersion) > 0 {
 		cmd.FlagWithArg("--api-version-for-sources ", prospectiveFullSdkVersion)
+	} else if ctx.Config().PlatformSdkCodename() != "REL" {
+		cmd.FlagWithArg("--api-version-for-sources ", sdk_development)
 	}
 
 	filename := proptools.StringDefault(d.properties.Api_levels_jar_filename, "android.jar")
@@ -819,45 +858,28 @@ func (d *Droidstubs) apiCompatibilityFlags(ctx android.ModuleContext, cmd *andro
 	}
 }
 
-func metalavaUseRewrapper(ctx android.ModuleContext) bool {
-	return ctx.Config().UseREWrapper() && ctx.Config().IsEnvTrue("RBE_METALAVA")
-}
-
 func metalavaCmd(ctx android.ModuleContext, rule *android.RuleBuilder, srcs android.Paths,
 	srcJarList android.Path, homeDir android.WritablePath, params stubsCommandConfigParams,
-	configFiles android.Paths, apiSurface *string) *android.RuleBuilderCommand {
-	rule.Command().Text("rm -rf").Flag(homeDir.String())
-	rule.Command().Text("mkdir -p").Flag(homeDir.String())
+	configFiles android.Paths, apiSurface *string, sourceModelProvider *string) *android.RuleBuilderCommand {
+	rule.Command().BuiltTool("rm").Flag("-rf").Text(homeDir.String())
+	rule.Command().BuiltTool("mkdir").Flag("-p").Text(homeDir.String())
 
 	cmd := rule.Command()
 	cmd.FlagWithArg("ANDROID_PREFS_ROOT=", homeDir.String())
 	rule.ToolchainPaths(filepath.Dir(config.JavaCmd(ctx).String()))
 
-	if metalavaUseRewrapper(ctx) {
-		rule.Remoteable(android.RemoteRuleSupports{RBE: true})
-		execStrategy := ctx.Config().GetenvWithDefault("RBE_METALAVA_EXEC_STRATEGY", remoteexec.LocalExecStrategy)
-		compare := ctx.Config().IsEnvTrue("RBE_METALAVA_COMPARE")
-		remoteUpdateCache := !ctx.Config().IsEnvFalse("RBE_METALAVA_REMOTE_UPDATE_CACHE")
-		labels := map[string]string{"type": "tool", "name": "metalava"}
-		// TODO: metalava pool rejects these jobs
-		pool := ctx.Config().GetenvWithDefault("RBE_METALAVA_POOL", "java16")
-		rule.Rewrapper(&remoteexec.REParams{
-			Labels:              labels,
-			ExecStrategy:        execStrategy,
-			ToolchainInputs:     []string{config.JavaCmd(ctx).String()},
-			Platform:            map[string]string{remoteexec.PoolKey: pool},
-			Compare:             compare,
-			NumLocalRuns:        1,
-			NumRemoteRuns:       1,
-			NoRemoteUpdateCache: !remoteUpdateCache,
-		})
-	}
-
 	cmd.BuiltTool("metalava").ImplicitTool(ctx.Config().HostJavaToolPath(ctx, "metalava.jar")).
-		Flag(config.JavacVmFlags).
 		Flag(config.MetalavaVmFlags).
 		Flag(config.MetalavaAddOpens).
-		FlagWithArg("--java-source ", params.javaVersion.String()).
+		Flag("-J-XX:+UseParallelGC")
+
+	if rule.IsHighMem() {
+		cmd.Flag("-J-Xmx8G")
+	} else {
+		cmd.Flag("-J-Xmx4G")
+	}
+
+	cmd.FlagWithArg("--java-source ", params.javaVersion.String()).
 		FlagWithRspFileInputList("@", android.PathForModuleOut(ctx, fmt.Sprintf("%s.metalava.rsp", params.stubsType.String())), srcs).
 		FlagWithInput("@", srcJarList)
 
@@ -866,7 +888,7 @@ func metalavaCmd(ctx android.ModuleContext, rule *android.RuleBuilder, srcs andr
 	if ctx.Host() {
 		homeDir := ctx.Config().Getenv("ANDROID_JAVA_HOME")
 		cmd.FlagWithArg("--jdk-home ", homeDir)
-		cmd.Implicits(ctx.GlobFilesOutsideModuleDir(filepath.Join(homeDir, "**/*"), nil))
+		cmd.Implicits(ctx.GlobFilesOutsideModuleDir(pathtools.GlobArgs{Pattern: filepath.Join(homeDir, "**/*")}))
 	}
 
 	// Metalava does not differentiate between bootclasspath and classpath and has not done so for
@@ -879,15 +901,24 @@ func metalavaCmd(ctx android.ModuleContext, rule *android.RuleBuilder, srcs andr
 
 	cmd.Flag(config.MetalavaFlags)
 
-	providerName := ctx.Config().GetenvWithDefault("SOONG_METALAVA_SOURCE_MODEL_PROVIDER", "psi")
+	// Default source model provider is turbine (header-only compiler)
+	providerName := "turbine"
+
+	// If SOONG_METALAVA_SOURCE_MODEL_PROVIDER environment variable is explicitly set, use it
+	if envVal := ctx.Config().Getenv("SOONG_METALAVA_SOURCE_MODEL_PROVIDER"); envVal != "" {
+		providerName = envVal
+	}
+
+	// If the target explicitly overrides the provider via blueprint property, use it
+	if sourceModelProvider != nil {
+		providerName = *sourceModelProvider
+	}
+
 	cmd.FlagWithArg("--source-model-provider ", providerName)
 
 	addMetalavaConfigFilesToCmd(cmd, configFiles)
 
 	addOptionalApiSurfaceToCmd(cmd, apiSurface)
-
-	// Support using @android.annotation.Hide instead of @hide
-	cmd.Flag("--hide-annotation").Flag("android.annotation.Hide")
 
 	return cmd
 }
@@ -987,8 +1018,8 @@ func (d *Droidstubs) commonMetalavaStubCmd(ctx android.ModuleContext, rule *andr
 	}
 
 	if params.stubConfig.generateStubs {
-		rule.Command().Text("rm -rf").Text(params.stubsDir.String())
-		rule.Command().Text("mkdir -p").Text(params.stubsDir.String())
+		rule.Command().BuiltTool("rm").Flag("-rf").Text(params.stubsDir.String())
+		rule.Command().BuiltTool("mkdir").Flag("-p").Text(params.stubsDir.String())
 	}
 
 	srcJarList := zipSyncCmd(ctx, rule, params.srcJarDir, d.Javadoc.srcJars)
@@ -998,7 +1029,7 @@ func (d *Droidstubs) commonMetalavaStubCmd(ctx android.ModuleContext, rule *andr
 	configFiles := android.PathsForModuleSrc(ctx, d.properties.ConfigFiles)
 
 	cmd := metalavaCmd(ctx, rule, d.Javadoc.srcFiles, srcJarList, homeDir, params.stubConfig,
-		configFiles, d.properties.Api_surface)
+		configFiles, d.properties.Api_surface, d.properties.Source_model_provider)
 	cmd.Implicits(d.Javadoc.implicits)
 
 	d.stubsFlags(ctx, cmd, params.stubsDir, params.stubConfig.stubsType, params.stubConfig.checkApi)
@@ -1036,9 +1067,12 @@ func (d *Droidstubs) commonMetalavaStubCmd(ctx android.ModuleContext, rule *andr
 // Sandbox rule for generating the everything stubs and other artifacts
 func (d *Droidstubs) everythingStubCmd(ctx android.ModuleContext, params stubsCommandConfigParams) *android.RuleBuilderCommand {
 	srcJarDir := android.PathForModuleOut(ctx, Everything.String(), "srcjars")
-	rule := android.NewRuleBuilder(pctx, ctx).SandboxDisabled()
+	rule := android.NewRuleBuilder(pctx, ctx)
 	rule.Sbox(android.PathForModuleOut(ctx, Everything.String()),
-		android.PathForModuleOut(ctx, "metalava.sbox.textproto"))
+		android.PathForModuleOut(ctx, "metalava.sbox.textproto")).
+		Remote(android.RuleBuilderRemoteOptions{
+			Platform: blueprint.RemotePlatformJava16,
+		})
 
 	var stubsDir android.OptionalPath
 	if params.generateStubs {
@@ -1106,16 +1140,13 @@ func (d *Droidstubs) everythingStubCmd(ctx android.ModuleContext, params stubsCo
 	// TODO: We don't really need two separate API files, but this is a reminiscence of how
 	// we used to run metalava separately for API lint and the "last_released" check. Unify them.
 	if params.doApiLint {
-		rule.Command().Text("touch").Output(d.apiLintTimestamp)
+		rule.Command().BuiltTool("touch").Output(d.apiLintTimestamp)
 	}
 	if params.doCheckReleased {
-		rule.Command().Text("touch").Output(d.checkLastReleasedApiTimestamp)
+		rule.Command().BuiltTool("touch").Output(d.checkLastReleasedApiTimestamp)
 	}
 
-	// TODO(b/183630617): rewrapper doesn't support restat rules
-	if !metalavaUseRewrapper(ctx) {
-		rule.Restat()
-	}
+	rule.Restat()
 
 	zipSyncCleanupCmd(rule, srcJarDir)
 
@@ -1139,15 +1170,6 @@ func (d *Droidstubs) everythingOptionalCmd(ctx android.ModuleContext, cmd *andro
 		cmd.FlagForEachInput("--api-lint-previous-api ", newSince)
 		d.apiLintReport = android.PathForModuleOut(ctx, Everything.String(), "api_lint_report.txt")
 		cmd.FlagWithOutput("--report-even-if-suppressed ", d.apiLintReport) // TODO:  Change to ":api-lint"
-
-		// If UnflaggedApi issues have not already been configured then make sure that existing
-		// UnflaggedApi issues are reported as warnings but issues in new/changed code are treated as
-		// errors by the Build Warnings Aye Aye Analyzer in Gerrit.
-		// Once existing issues have been fixed this will be changed to error.
-		// TODO(b/362771529): Switch to --error
-		if !strings.Contains(cmd.String(), " UnflaggedApi ") {
-			cmd.Flag("--error-when-new UnflaggedApi")
-		}
 
 		// TODO(b/154317059): Clean up this allowlist by baselining and/or checking in last-released.
 		if d.Name() != "android.car-system-stubs-docs" &&
@@ -1285,13 +1307,13 @@ func (d *Droidstubs) exportableStubCmd(ctx android.ModuleContext, params stubsCo
 		d.exportableRemovedApiFile = android.PathForModuleOut(ctx, params.stubsType.String(), filename)
 	}
 
-	d.optionalStubCmd(ctx, optionalCmdParams)
+	d.exportableOptionalStubCmd(ctx, optionalCmdParams)
 }
 
-func (d *Droidstubs) optionalStubCmd(ctx android.ModuleContext, params stubsCommandParams) {
+func (d *Droidstubs) exportableOptionalStubCmd(ctx android.ModuleContext, params stubsCommandParams) {
 
 	params.srcJarDir = android.PathForModuleOut(ctx, params.stubConfig.stubsType.String(), "srcjars")
-	rule := android.NewRuleBuilder(pctx, ctx).SandboxDisabled()
+	rule := android.NewRuleBuilder(pctx, ctx)
 	rule.Sbox(android.PathForModuleOut(ctx, params.stubConfig.stubsType.String()),
 		android.PathForModuleOut(ctx, fmt.Sprintf("metalava_%s.sbox.textproto", params.stubConfig.stubsType.String())))
 
@@ -1342,10 +1364,7 @@ func (d *Droidstubs) optionalStubCmd(ctx android.ModuleContext, params stubsComm
 			FlagWithArg("-D ", params.metadataDir.String())
 	}
 
-	// TODO(b/183630617): rewrapper doesn't support restat rules
-	if !metalavaUseRewrapper(ctx) {
-		rule.Restat()
-	}
+	rule.Restat()
 
 	zipSyncCleanupCmd(rule, params.srcJarDir)
 
@@ -1379,10 +1398,17 @@ func (d *Droidstubs) setPhonyRules(ctx android.ModuleContext) {
 	}
 }
 
+func (d *Droidstubs) ForceStubKindForSdkDeps(ctx android.ConfigContext) StubKind {
+	if ctx.Config().DroidstubsFromSourceStub() {
+		return StubKindFromSource
+	}
+	return StubKindDefault
+}
+
 func (d *Droidstubs) GenerateAndroidBuildActions(ctx android.ModuleContext) {
 	deps := d.Javadoc.collectDeps(ctx)
 
-	javaVersion := getJavaVersion(ctx, String(d.Javadoc.properties.Java_version), android.SdkContext(d))
+	javaVersion := getJavaVersion(ctx, d.Javadoc.properties.Java_version.GetOrDefault(ctx, ""), android.SdkContext(d))
 	generateStubs := BoolDefault(d.properties.Generate_stubs, true)
 
 	// Add options for the other optional tasks: API-lint and check-released.
@@ -1442,15 +1468,15 @@ func (d *Droidstubs) GenerateAndroidBuildActions(ctx android.ModuleContext) {
 			`       and submitting the updated file as part of your change.`,
 			d.everythingArtifacts.nullabilityWarningsFile, checkNullabilityWarningsPath)
 
-		rule := android.NewRuleBuilder(pctx, ctx).SandboxDisabled()
+		rule := android.NewRuleBuilder(pctx, ctx)
 
 		rule.Command().
 			Text("(").
-			Text("diff").Input(checkNullabilityWarningsPath).Input(d.everythingArtifacts.nullabilityWarningsFile).
+			BuiltTool("diff").Input(checkNullabilityWarningsPath).Input(d.everythingArtifacts.nullabilityWarningsFile).
 			Text("&&").
-			Text("touch").Output(d.checkNullabilityWarningsTimestamp).
+			BuiltTool("touch").Output(d.checkNullabilityWarningsTimestamp).
 			Text(") || (").
-			Text("echo").Flag("-e").Flag(`"` + msg + `"`).
+			BuiltTool("echo").Flag("-e").Flag(`"` + msg + `"`).
 			Text("; exit 38").
 			Text(")")
 
@@ -1473,28 +1499,15 @@ func (d *Droidstubs) GenerateAndroidBuildActions(ctx android.ModuleContext) {
 			ctx.PropertyErrorf("baseline_file", "current API check can't have a baseline file. (module %s)", ctx.ModuleName())
 		}
 
-		d.checkCurrentApiTimestamp = android.PathForModuleOut(ctx, Everything.String(), "check_current_api.timestamp")
-
-		rule := android.NewRuleBuilder(pctx, ctx).SandboxDisabled()
-
 		// Diff command line.
 		// -F matches the closest "opening" line, such as "package android {"
 		// and "  public class Intent {".
-		diff := `diff -u -F '{ *$'`
-
-		rule.Command().Text("( true")
-		rule.Command().
-			Text(diff).
-			Input(apiFile).Input(d.apiFile)
-
-		rule.Command().
-			Text(diff).
-			Input(removedApiFile).Input(d.removedApiFile)
+		diffFlag := `-u -F '{ *$'`
 
 		msg := fmt.Sprintf(`\n******************************\n`+
 			`You have tried to change the API from what has been previously approved.\n\n`+
 			`To make these errors go away, you have two choices:\n`+
-			`   1. You can add '@hide' javadoc comments (and remove @SystemApi/@TestApi/etc)\n`+
+			`   1. You can add '@Hide' annotations (and remove @SystemApi/@TestApi/etc)\n`+
 			`      to the new methods, etc. shown in the above diff.\n\n`+
 			`   2. You can update current.txt and/or removed.txt by executing the following command:\n`+
 			`         m %s-update-current-api\n\n`+
@@ -1508,24 +1521,27 @@ func (d *Droidstubs) GenerateAndroidBuildActions(ctx android.ModuleContext) {
 			`Note that DISABLE_STUB_VALIDATION=true does not bypass checkapi.\n`+
 			`******************************\n`, ctx.ModuleName())
 
-		cmd := rule.Command().
-			Text("touch").Output(d.checkCurrentApiTimestamp).
-			Text(") || (").
-			Text("echo").Flag("-e").Flag(`"` + msg + `"`).
-			Text("; exit 38").
-			Text(")")
+		uniqueCmdName := strings.ReplaceAll(ctx.ModuleDir()+"_"+ctx.ModuleName()+"_"+ctx.ModuleSubDir(), "/", "_") + ".cmd"
+		checkApiCmdFile := android.PathForOutput(ctx, "check_api", uniqueCmdName)
+		checkCmd := fmt.Sprintf("( diff %s %s %s && diff %s %s %s ) || ( echo -e \"%s\"; exit 38 )",
+			diffFlag, apiFile, d.apiFile,
+			diffFlag, removedApiFile, d.removedApiFile,
+			msg)
 
+		validations := android.Paths{d.apiFile, d.removedApiFile}
 		if d.apiLintTimestamp != nil {
-			cmd.Validation(d.apiLintTimestamp)
+			validations = append(validations, d.apiLintTimestamp)
 		}
 		if d.checkLastReleasedApiTimestamp != nil {
-			cmd.Validation(d.checkLastReleasedApiTimestamp)
+			validations = append(validations, d.checkLastReleasedApiTimestamp)
 		}
 		if d.checkNullabilityWarningsTimestamp != nil {
-			cmd.Validation(d.checkNullabilityWarningsTimestamp)
+			validations = append(validations, d.checkNullabilityWarningsTimestamp)
 		}
-		rule.Build("metalavaCurrentApiCheck", "check current API")
 
+		android.WriteFileRuleVerbatim(ctx, checkApiCmdFile, checkCmd, validations...)
+
+		d.checkCurrentApiTimestamp = checkApiCmdFile
 		ctx.CheckbuildFile(d.checkCurrentApiTimestamp)
 
 		android.SetProvider(ctx, UpdateApiProvider, UpdateApiInfo{
@@ -1581,11 +1597,13 @@ func setDroidInfo(ctx android.ModuleContext, d *Droidstubs, info *StubsInfo, typ
 		info.RemovedApiFile = d.removedApiFile
 		info.AnnotationsZip = d.everythingArtifacts.annotationsZip
 		info.ApiVersionsXml = d.everythingArtifacts.apiVersionsXml
+		info.ProguardFlagsFile = d.everythingArtifacts.proguardFile
 	} else if typ == Exportable {
 		info.ApiFile = d.exportableApiFile
 		info.RemovedApiFile = d.exportableRemovedApiFile
 		info.AnnotationsZip = d.exportableArtifacts.annotationsZip
 		info.ApiVersionsXml = d.exportableArtifacts.apiVersionsXml
+		info.ProguardFlagsFile = d.exportableArtifacts.proguardFile
 	} else {
 		ctx.ModuleErrorf("failed to set ApiVersionsXml, stubs type not supported: %d", typ)
 	}
@@ -1624,6 +1642,7 @@ func (d *Droidstubs) setOutputFiles(ctx android.ModuleContext) {
 	addOutputFiles(".annotations.zip", d.AnnotationsZip)
 	addOutputFiles(".api_versions.xml", d.ApiVersionsXmlFilePath)
 	addOutputFiles(".metadata.zip", d.MetadataZip)
+	addOutputFiles(".proguard.flags", d.ProguardFilePath)
 }
 
 func (d *Droidstubs) createApiContribution(ctx android.DefaultableHookContext) {
@@ -1700,6 +1719,7 @@ func (d *PrebuiltStubsSources) StubsSrcJar(_ StubsType) (android.Path, error) {
 
 func (p *PrebuiltStubsSources) DepsMutator(ctx android.BottomUpMutatorContext) {
 	p.EmbeddableSdkLibraryComponent.setComponentDependencyInfoProvider(ctx)
+	ctx.AddHostToolDependencies("soong_zip")
 }
 
 func (p *PrebuiltStubsSources) GenerateAndroidBuildActions(ctx android.ModuleContext) {
@@ -1709,22 +1729,25 @@ func (p *PrebuiltStubsSources) GenerateAndroidBuildActions(ctx android.ModuleCon
 	}
 
 	src := p.properties.Srcs[0]
+	var sourcePaths android.Paths
 	if filepath.Ext(src) == ".srcjar" {
 		// This is a srcjar. We can use it directly.
 		p.stubsSrcJar = android.PathForModuleSrc(ctx, src)
+		sourcePaths = android.Paths{p.stubsSrcJar}
 	} else {
 		outPath := android.PathForModuleOut(ctx, ctx.ModuleName()+"-"+"stubs.srcjar")
 
 		// This is a directory. Glob the contents just in case the directory does not exist.
 		srcGlob := src + "/**/*"
 		srcPaths := android.PathsForModuleSrc(ctx, []string{srcGlob})
+		sourcePaths = srcPaths
 
 		// Although PathForModuleSrc can return nil if either the path doesn't exist or
 		// the path components are invalid it won't in this case because no components
 		// are specified and the module directory must exist in order to get this far.
 		srcDir := android.PathForModuleSrc(ctx).(android.SourcePath).Join(ctx, src)
 
-		rule := android.NewRuleBuilder(pctx, ctx).SandboxDisabled()
+		rule := android.NewRuleBuilder(pctx, ctx)
 		rule.Command().
 			BuiltTool("soong_zip").
 			Flag("-write_if_changed").
@@ -1740,6 +1763,10 @@ func (p *PrebuiltStubsSources) GenerateAndroidBuildActions(ctx android.ModuleCon
 	android.SetProvider(ctx, StubsSrcInfoProvider, StubsSrcInfo{
 		EverythingStubsSrcJar: p.stubsSrcJar,
 		ExportableStubsSrcJar: p.stubsSrcJar,
+	})
+
+	android.SetProvider(ctx, android.PrebuiltSourceInfoProvider, android.PrebuiltSourceInfo{
+		Srcs: sourcePaths,
 	})
 
 	ctx.SetOutputFiles(android.Paths{p.stubsSrcJar}, "")

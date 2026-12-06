@@ -61,7 +61,7 @@ func TestModuleConfigAndroidTest(t *testing.T) {
 
 	ctx := android.GroupFixturePreparers(
 		java.PrepareForTestWithJavaDefaultModules,
-		android.FixtureRegisterWithContext(RegisterTestModuleConfigBuildComponents),
+		PrepareForTestWithTestModuleConfig,
 	).RunTestWithBp(t, bp)
 
 	derived := ctx.ModuleForTests(t, "derived_test", variant)
@@ -116,7 +116,7 @@ func TestModuleConfigShTest(t *testing.T) {
 			"testdata/data1":     nil,
 			"testdata/sub/data2": nil,
 		}),
-		android.FixtureRegisterWithContext(RegisterTestModuleConfigBuildComponents),
+		PrepareForTestWithTestModuleConfig,
 	).RunTestWithBp(t, `
 		sh_test {
 			name: "shell_test",
@@ -186,7 +186,7 @@ func TestModuleConfigOptions(t *testing.T) {
 
 	ctx := android.GroupFixturePreparers(
 		java.PrepareForTestWithJavaDefaultModules,
-		android.FixtureRegisterWithContext(RegisterTestModuleConfigBuildComponents),
+		PrepareForTestWithTestModuleConfig,
 	).RunTestWithBp(t, bp)
 
 	// Check that we generate a rule to make a new AndroidTest.xml/Module.config file.
@@ -214,7 +214,7 @@ func TestModuleConfigWithHostBaseShouldFailWithExplicitMessage(t *testing.T) {
 
 	android.GroupFixturePreparers(
 		java.PrepareForTestWithJavaDefaultModules,
-		android.FixtureRegisterWithContext(RegisterTestModuleConfigBuildComponents),
+		PrepareForTestWithTestModuleConfig,
 	).ExtendWithErrorHandler(
 		android.FixtureExpectsAtLeastOneErrorMatchingPattern("'base' module used as base but it is not a 'android_test' module.")).
 		RunTestWithBp(t, badBp)
@@ -237,7 +237,7 @@ func TestModuleConfigBadBaseShouldFailWithGeneralMessage(t *testing.T) {
 
 	android.GroupFixturePreparers(
 		java.PrepareForTestWithJavaDefaultModules,
-		android.FixtureRegisterWithContext(RegisterTestModuleConfigBuildComponents),
+		PrepareForTestWithTestModuleConfig,
 	).ExtendWithErrorHandler(
 		android.FixtureExpectsAtLeastOneErrorMatchingPattern("'base' module used as base but it is not a 'android_test' module.")).
 		RunTestWithBp(t, badBp)
@@ -259,7 +259,7 @@ func TestModuleConfigNoBaseShouldFail(t *testing.T) {
 
 	android.GroupFixturePreparers(
 		java.PrepareForTestWithJavaDefaultModules,
-		android.FixtureRegisterWithContext(RegisterTestModuleConfigBuildComponents),
+		PrepareForTestWithTestModuleConfig,
 	).ExtendWithErrorHandler(
 		android.FixtureExpectsOneErrorPattern("'base' field must be set to a 'android_test' module.")).
 		RunTestWithBp(t, badBp)
@@ -283,7 +283,7 @@ func TestModuleConfigNoFiltersOrAnnotationsShouldFail(t *testing.T) {
 
 	ctx := android.GroupFixturePreparers(
 		java.PrepareForTestWithJavaDefaultModules,
-		android.FixtureRegisterWithContext(RegisterTestModuleConfigBuildComponents),
+		PrepareForTestWithTestModuleConfig,
 	).ExtendWithErrorHandler(
 		android.FixtureExpectsAtLeastOneErrorMatchingPattern("Test options must be given")).
 		RunTestWithBp(t, badBp)
@@ -321,7 +321,7 @@ func TestModuleConfigMultipleDerivedTestsWriteDistinctMakeEntries(t *testing.T) 
 
 	ctx := android.GroupFixturePreparers(
 		java.PrepareForTestWithJavaDefaultModules,
-		android.FixtureRegisterWithContext(RegisterTestModuleConfigBuildComponents),
+		PrepareForTestWithTestModuleConfig,
 	).RunTestWithBp(t, multiBp)
 
 	{
@@ -376,7 +376,7 @@ func TestModuleConfigHostBasics(t *testing.T) {
 
 	ctx := android.GroupFixturePreparers(
 		java.PrepareForTestWithJavaDefaultModules,
-		android.FixtureRegisterWithContext(RegisterTestModuleConfigBuildComponents),
+		PrepareForTestWithTestModuleConfig,
 	).RunTestWithBp(t, bp)
 
 	variant := ctx.Config.BuildOS.String() + "_common"
@@ -415,7 +415,7 @@ func TestModuleConfigHostBadBaseShouldFailWithVariantWarning(t *testing.T) {
 
 	android.GroupFixturePreparers(
 		java.PrepareForTestWithJavaDefaultModules,
-		android.FixtureRegisterWithContext(RegisterTestModuleConfigBuildComponents),
+		PrepareForTestWithTestModuleConfig,
 	).ExtendWithErrorHandler(
 		android.FixtureExpectsAtLeastOneErrorMatchingPattern("missing variant")).
 		RunTestWithBp(t, badBp)
@@ -437,7 +437,7 @@ func TestModuleConfigHostNeedsATestSuite(t *testing.T) {
 
 	android.GroupFixturePreparers(
 		java.PrepareForTestWithJavaDefaultModules,
-		android.FixtureRegisterWithContext(RegisterTestModuleConfigBuildComponents),
+		PrepareForTestWithTestModuleConfig,
 	).ExtendWithErrorHandler(
 		android.FixtureExpectsAtLeastOneErrorMatchingPattern("At least one test-suite must be set")).
 		RunTestWithBp(t, badBp)
@@ -461,7 +461,7 @@ func TestModuleConfigNonMatchingTestSuitesGiveErrors(t *testing.T) {
 
 	android.GroupFixturePreparers(
 		java.PrepareForTestWithJavaDefaultModules,
-		android.FixtureRegisterWithContext(RegisterTestModuleConfigBuildComponents),
+		PrepareForTestWithTestModuleConfig,
 	).ExtendWithErrorHandler(
 		// Use \\ to escape bracket so it isn't used as [] set for regex.
 		android.FixtureExpectsAtLeastOneErrorMatchingPattern("Suites: \\[device-tests, random-suite] listed but do not exist in base module")).
@@ -472,7 +472,7 @@ func TestTestOnlyProvider(t *testing.T) {
 	t.Parallel()
 	ctx := android.GroupFixturePreparers(
 		java.PrepareForTestWithJavaDefaultModules,
-		android.FixtureRegisterWithContext(RegisterTestModuleConfigBuildComponents),
+		PrepareForTestWithTestModuleConfig,
 	).RunTestWithBp(t, `
                 // These should be test-only
                 test_module_config_host {

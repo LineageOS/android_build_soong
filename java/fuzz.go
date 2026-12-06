@@ -43,7 +43,8 @@ func init() {
 
 func RegisterJavaFuzzBuildComponents(ctx android.RegistrationContext) {
 	ctx.RegisterModuleType("java_fuzz", JavaFuzzFactory)
-	ctx.RegisterParallelSingletonType("java_fuzz_packaging", javaFuzzPackagingFactory)
+	ctx.RegisterParallelSingletonType("java_fuzz_packaging", javaFuzzPackagingFactory).
+		AddToolDeps("soong_zip", "merge_zips")
 }
 
 type JavaFuzzTest struct {
@@ -92,6 +93,9 @@ func JavaFuzzFactory() android.Module {
 }
 
 func (j *JavaFuzzTest) DepsMutator(ctx android.BottomUpMutatorContext) {
+	if len(j.fuzzPackagedModule.FuzzProperties.Corpus_zip) > 0 {
+		ctx.AddHostToolDependencies("zipsync")
+	}
 	if j.Os().Class.String() == deviceString {
 		j.testProperties.Jni_libs.AppendSimpleValue(artDeps)
 	}
@@ -126,6 +130,28 @@ func (j *JavaFuzzTest) GenerateAndroidBuildActions(ctx android.ModuleContext) {
 			Output: libPath,
 		})
 		j.jniFilePaths = append(j.jniFilePaths, libPath)
+	}
+
+	var installedZipMarkers android.InstallPaths
+	if len(j.fuzzPackagedModule.Corpus_zip) > 0 {
+		corpusInstallPath := android.PathForModuleInstall(ctx, ctx.ModuleName(), "testdata")
+		for _, zip := range j.fuzzPackagedModule.Corpus_zip {
+			sanitizedZipPath := strings.ReplaceAll(zip.String(), "/", "_")
+			dummyFile := android.PathForModuleOut(ctx, "corpus_zip_unpacked_"+sanitizedZipPath+".stamp")
+			android.WriteFileRule(ctx, dummyFile, "dummy")
+			installedZipMarker := ctx.InstallFileWithExtraFilesZip(corpusInstallPath, dummyFile.Base(), dummyFile, zip)
+			installedZipMarkers = append(installedZipMarkers, installedZipMarker)
+		}
+	}
+
+	originalMixin := j.InstallMixin
+	j.InstallMixin = func(ctx android.ModuleContext, installPath android.Path) (extraInstallDeps android.InstallPaths) {
+		var deps android.InstallPaths
+		if originalMixin != nil {
+			deps = originalMixin(ctx, installPath)
+		}
+		deps = append(deps, installedZipMarkers...)
+		return deps
 	}
 
 	checkMinSdkVersionMts(ctx, j.MinSdkVersion(ctx))
@@ -208,7 +234,7 @@ func (s *javaFuzzPackager) GenerateBuildActions(ctx android.SingletonContext) {
 		archOs := fuzz.ArchOs{HostOrTarget: hostOrTargetString, Arch: archString, Dir: archDir.String()}
 
 		var files []fuzz.FileToZip
-		builder := android.NewRuleBuilder(pctx, ctx).SandboxDisabled()
+		builder := android.NewRuleBuilder(pctx, ctx)
 
 		// Package the artifacts (data, corpus, config and dictionary) into a zipfile.
 		files = s.PackageArtifacts(ctx, module, &fuzzInfo, archDir, builder)

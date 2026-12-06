@@ -25,10 +25,10 @@ var (
 	}
 
 	// formatVersion is the default version used for new files.
-	formatVersion = "2.0"
+	formatVersion = "6.0:style=java"
 
 	// formatProperties are the default format properties that are combined with the formatVersion
-	// and used for new and existing files (unless explicitly overridden by the file).
+	// and used for existing files (unless explicitly overridden by the file).
 	//
 	// Force metalava to sort overloaded methods by their order in the source code.
 	// See b/285312164 for more information.
@@ -50,7 +50,7 @@ var (
 
 	// DefaultMetalavaExportableFormatSpecifier is the default format used by the "exportable" Metalava
 	// invocations.
-	DefaultMetalavaExportableFormatSpecifier = formatVersion + ":" + formatProperties
+	DefaultMetalavaExportableFormatSpecifier = formatVersion
 
 	metalavaAnnotationsFlags = []string{
 		"--include-annotations",
@@ -66,12 +66,6 @@ var (
 	}
 
 	MetalavaAnnotationsWarningsFlags = strings.Join(metalavaAnnotationsWarningsFlags, " ")
-
-	metalavaVmFlags = []string{
-		"-J-XX:ReservedCodeCacheSize=128m",
-	}
-
-	MetalavaVmFlags = strings.Join(metalavaVmFlags, " ")
 )
 
 const (

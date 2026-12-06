@@ -21,6 +21,7 @@ bootstrap_go_package {
     pkgPath: "android/soong/ui/status",
     deps: [
         "golang-protobuf-proto",
+        "soong-android",
         "soong-ui-logger",
         "soong-ui-status-ninja_frontend",
         "soong-ui-status-build_error_proto",
@@ -78,4 +79,24 @@ bootstrap_go_package {
     srcs: [
         "build_progress_proto/build_progress.pb.go",
     ],
+}
+
+python_library_host {
+    name: "soong_build_error_proto_py",
+    srcs: [
+        "build_error_proto/build_error.proto",
+    ],
+    proto: {
+        canonical_path_from_root: false,
+    },
+}
+
+python_library_host {
+    name: "soong_build_progress_proto_py",
+    srcs: [
+        "build_progress_proto/build_progress.proto",
+    ],
+    proto: {
+        canonical_path_from_root: false,
+    },
 }

@@ -153,12 +153,7 @@ func TestThinHeaderJarOptimization(t *testing.T) {
 
 	// In the repackaging case, it should NOT break the thin list chain!
 	repackageList := libRepackageInfo.TransitiveStaticLibsHeaderJars.ToList()
-	android.AssertIntEquals(t, "lib_repackage TransitiveStaticLibsHeaderJars length", 3, len(repackageList))
+	android.AssertIntEquals(t, "lib_repackage TransitiveStaticLibsHeaderJars length", 2, len(repackageList))
 	android.AssertStringEquals(t, "lib_repackage item 0", "lib_repackage.jar", repackageList[0].Base())
-	android.AssertStringEquals(t, "lib_repackage item 1", "lib_repackage.0.jar", repackageList[1].Base())
-	android.AssertStringEquals(t, "lib_repackage item 2", "dep.jar", repackageList[2].Base())
-
-	// TODO(b/356688296): this shouldn't export both the unmodified and repackaged header jars.
-	// We assert 2 items here only because of this known limitation.
-	android.AssertIntEquals(t, "lib_repackage LocalHeaderJars length", 2, len(libRepackageInfo.LocalHeaderJars))
+	android.AssertStringEquals(t, "lib_repackage item 2", "dep.jar", repackageList[1].Base())
 }

@@ -20,34 +20,6 @@ import (
 	"android/soong/android"
 )
 
-type fakeToolBinary struct {
-	android.ModuleBase
-}
-
-func (m *fakeToolBinary) GenerateAndroidBuildActions(ctx android.ModuleContext) {}
-
-func (m *fakeToolBinary) HostToolPath() android.OptionalPath {
-	return android.OptionalPathForPath(android.PathForTesting("dex2oat"))
-}
-
-func fakeToolBinaryFactory() android.Module {
-	module := &fakeToolBinary{}
-	android.InitAndroidArchModule(module, android.HostSupported, android.MultilibFirst)
-	return module
-}
-
-func RegisterToolModulesForTest(ctx android.RegistrationContext) {
-	ctx.RegisterModuleType("fake_tool_binary", fakeToolBinaryFactory)
-}
-
-func BpToolModulesForTest() string {
-	return `
-		fake_tool_binary {
-			name: "dex2oatd",
-		}
-	`
-}
-
 func CompatLibDefinitionsForTest() string {
 	bp := ""
 
@@ -77,10 +49,7 @@ var PrepareForTestWithDexpreoptCompatLibs = android.GroupFixturePreparers(
 	android.FixtureAddTextFile("defaults/dexpreopt/compat/Android.bp", CompatLibDefinitionsForTest()),
 )
 
-var PrepareForTestWithFakeDex2oatd = android.GroupFixturePreparers(
-	android.FixtureRegisterWithContext(RegisterToolModulesForTest),
-	android.FixtureAddTextFile("defaults/dexpreopt/Android.bp", BpToolModulesForTest()),
-)
+var PrepareForTestWithFakeDex2oatd = android.PrepareForTestWithHostTools("dex2oatd")
 
 // Prepares a test fixture by enabling dexpreopt, registering the fake_tool_binary module type and
 // using that to define the `dex2oatd` module.
@@ -93,8 +62,9 @@ var PrepareForTestWithDexpreoptConfig = android.GroupFixturePreparers(
 	android.FixtureModifyContext(func(ctx *android.TestContext) {
 		ctx.RegisterParallelSingletonType("dexpreopt-soong-config", func() android.Singleton {
 			return &globalSoongConfigSingleton{}
-		})
+		}).AddToolDeps("construct_uffd_gc_flag", "profman")
 	}),
+	android.PrepareForTestWithHostTools("construct_uffd_gc_flag", "profman"),
 )
 
 // FixtureModifyGlobalConfig enables dexpreopt (unless modified by the mutator) and modifies the

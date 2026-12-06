@@ -18,5 +18,5 @@ package testconfigs
 
 // @auto-generate: gob
 type Owners struct {
-	Team string
+	Team string `json:"team,omitempty"`
 }

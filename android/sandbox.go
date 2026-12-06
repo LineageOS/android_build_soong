@@ -14,6 +14,15 @@
 
 package android
 
+import (
+	"fmt"
+	"io"
+	"os"
+	"path/filepath"
+	"runtime"
+	"strings"
+)
+
 func InitSandbox(topDir string) {
 	absSrcDir = topDir
 }
@@ -22,5 +31,67 @@ func InitSandbox(topDir string) {
 // Deprecated: This function will be removed as soon as the existing use cases that use it have been
 // replaced.
 func AbsSrcDirForExistingUseCases() string {
+	_, file, _, ok := runtime.Caller(1)
+	if !ok {
+		panic("Could not determine caller of AbsSrcDirForExistingUseCases()")
+	}
+	if !strings.HasPrefix(file, "build/soong/cc/") {
+		panic("No new usages of AbsSrcDirForExistingUseCases() are allowed.")
+	}
 	return absSrcDir
+}
+
+// Reads a file from the source tree, and adds a dependency on it
+// so that analysis will rerun if the file changes.
+// Prefer creating actions that process files at execution time
+// instead of using this.
+func ReadFile(ctx PathContext, path string) ([]byte, error) {
+	_, file, _, ok := runtime.Caller(1)
+	if !ok {
+		return nil, fmt.Errorf("Could not determine caller of ReadFile")
+	}
+	if !strings.HasPrefix(file, "build/soong/") {
+		return nil, fmt.Errorf("ReadFile is only allowed to be called by code in build/soong/")
+	}
+	ctx.AddNinjaFileDeps(path)
+	f, err := ctx.Config().fs.Open(path)
+	if err != nil {
+		return nil, err
+	}
+	defer f.Close()
+	b, err := io.ReadAll(f)
+	if err != nil {
+		return nil, err
+	}
+	return b, nil
+}
+
+// Writes a file to the output directory with the given contents.
+// Prefer using android.WriteFileRule instead.
+func WriteFile(ctx PathContext, path string, contents []byte) error {
+	_, file, _, ok := runtime.Caller(1)
+	if !ok {
+		return fmt.Errorf("Could not determine caller of WriteFile")
+	}
+	// If you run the tests via `go test`, -trimpath won't be used, so the file will be
+	// an absolute path, which is harder to determine if it's in build/soong, so skip the
+	// check for unit tests.
+	if !strings.HasPrefix(file, "build/soong/") && !ctx.Config().RunningInsideUnitTest() {
+		return fmt.Errorf("WriteFile is only allowed to be called by code in build/soong/, got: %s", file)
+	}
+	path = filepath.Clean(path)
+	outDir := ctx.Config().OutDir()
+	if !strings.HasSuffix(outDir, "/") {
+		outDir = outDir + "/"
+	}
+	if !strings.HasPrefix(path, outDir) {
+		return fmt.Errorf("WriteFile is only allowed to write to the output directory.")
+	}
+	if !filepath.IsAbs(path) {
+		path = filepath.Join(absSrcDir, path)
+	}
+	if err := os.MkdirAll(filepath.Dir(path), 0755); err != nil {
+		return err
+	}
+	return os.WriteFile(path, contents, 0666)
 }

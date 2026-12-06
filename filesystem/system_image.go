@@ -18,6 +18,7 @@ import (
 	"android/soong/android"
 	"android/soong/cc"
 	"android/soong/linkerconfig"
+	"path/filepath"
 
 	"strings"
 
@@ -47,7 +48,7 @@ func (s systemImage) FsProps() FilesystemProperties {
 func (s *systemImage) BuildLinkerConfigFile(
 	ctx android.ModuleContext,
 	builder *android.RuleBuilder,
-	rebasedDir android.OutputPath,
+	rebasedDir android.WritableDirectoryPath,
 	fullInstallPaths *[]FullInstallPathInfo,
 	platformGeneratedFiles *[]string,
 ) {
@@ -55,12 +56,19 @@ func (s *systemImage) BuildLinkerConfigFile(
 		return
 	}
 
-	output := rebasedDir.Join(ctx, "etc", "linker.config.pb")
+	output := rebasedDir.JoinFile(ctx, "etc", "linker.config.pb")
 	if s.filesystem.properties.Linker_config.Linker_config_srcs != nil {
 		provideModules, requireModules := s.getLibsForLinkerConfig(ctx)
+		// To satisfy Siso's directory ownership rules (a directory output owns its entire tree
+		// and cannot contain separately declared file outputs) and to pass Soong's static
+		// dangling rules check, we build to a private intermediate file outside the staging
+		// directory, then copy it over as raw text without registering it as a Ninja output.
+		// Downstream installation rules are updated to read from the intermediate file.
 		intermediateOutput := android.PathForModuleOut(ctx, "linker.config.pb")
 		linkerconfig.BuildLinkerConfig(ctx, android.PathsForModuleSrc(ctx, s.filesystem.properties.Linker_config.Linker_config_srcs), provideModules, requireModules, intermediateOutput)
-		builder.Command().Text("cp").Input(intermediateOutput).Output(output)
+		// Copy to staging directory without declaring output to prevent Siso directory ownership conflicts.
+		builder.Command().BuiltTool("mkdir").Flag("-p").Text(filepath.Dir(output.String()))
+		builder.Command().BuiltTool("cp").Input(intermediateOutput).Text(output.String())
 
 		installPath := android.PathForModuleInPartitionInstall(ctx, s.PartitionType(), "etc", "linker.config.pb")
 		*fullInstallPaths = append(*fullInstallPaths, FullInstallPathInfo{
@@ -82,29 +90,40 @@ func (s *systemImage) BuildLinkerConfigFile(
 			FlagWithInput("-s ", android.PathForSource(ctx, "system/core/rootdir/etc/linker.config.json")).
 			FlagWithOutput("-o ", outputStep1)
 		builder.Temporary(outputStep1)
+
+		// To satisfy Siso's directory ownership rules (a directory output owns its entire tree
+		// and cannot contain separately declared file outputs) and to pass Soong's static
+		// dangling rules check, we build to a private intermediate file outside the staging
+		// directory, then copy it over as raw text without registering it as a Ninja output.
+		// Downstream installation rules are updated to read from the intermediate file.
+		intermediateOutput := android.PathForModuleOut(ctx, "linker.config.pb")
 		builder.Command().
 			BuiltTool("conv_linker_config").
 			Text("systemprovide").
 			FlagWithInput("--source ", outputStep1).
-			FlagWithArg("--output ", output.String()).
+			FlagWithArg("--output ", intermediateOutput.String()).
 			Textf(`--value "$(cat %s)"`, stubLibraries).
 			Implicit(stubLibraries).
 			FlagWithArg("--system ", rebasedDir.String())
 		builder.Command().
 			BuiltTool("conv_linker_config").
 			Text("append").
-			FlagWithArg("--source ", output.String()).
-			FlagWithOutput("--output ", output).
+			FlagWithArg("--source ", intermediateOutput.String()).
+			FlagWithOutput("--output ", intermediateOutput).
 			FlagWithArg("--key ", "requireLibs").
 			Textf(`--value "$(cat %s)"`, llndkMovedToApexLibraries).
 			Implicit(llndkMovedToApexLibraries)
 		// TODO: Make also supports adding an extra append command with PRODUCT_EXTRA_STUB_LIBRARIES,
 		// but that variable appears to have no usages.
 
+		// Copy to staging directory without declaring output to prevent Siso directory ownership conflicts.
+		builder.Command().BuiltTool("mkdir").Flag("-p").Text(filepath.Dir(output.String()))
+		builder.Command().BuiltTool("cp").Input(intermediateOutput).Text(output.String())
+
 		installPath := android.PathForModuleInPartitionInstall(ctx, s.PartitionType(), "etc", "linker.config.pb")
 		*fullInstallPaths = append(*fullInstallPaths, FullInstallPathInfo{
 			FullInstallPath: installPath,
-			SourcePath:      output,
+			SourcePath:      intermediateOutput,
 		})
 		*platformGeneratedFiles = append(*platformGeneratedFiles, installPath.String())
 	}

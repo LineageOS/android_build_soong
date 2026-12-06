@@ -15,6 +15,7 @@
 package config
 
 import (
+	"path/filepath"
 	"runtime"
 	"slices"
 	"strconv"
@@ -214,8 +215,6 @@ var (
 		"-Wl,--no-undefined-version",
 		// TODO: Eventually we should link against a libunwind.a with hidden symbols, and then these
 		// --exclude-libs arguments can be removed.
-		"-Wl,--exclude-libs,libgcc.a",
-		"-Wl,--exclude-libs,libgcc_stripped.a",
 		"-Wl,--exclude-libs,libunwind_llvm.a",
 		"-Wl,--exclude-libs,libunwind.a",
 		"-Wl,--compress-debug-sections=zstd",
@@ -319,7 +318,8 @@ var (
 		// New warnings to be fixed after clang-r522817
 		"-Wno-error=invalid-offsetof",
 		// New warnings to be fixed after clang-r563880
-		"-Wno-nontrivial-memcall",
+		// Temporarily force no-error for this as part of suppression for b/477268523
+		"-Wno-error=nontrivial-memcall",
 		"-Wno-invalid-specialization",
 		// New warnings to be fixed after clang-r574158
 		"-Wno-unterminated-string-initialization",
@@ -425,15 +425,15 @@ var (
 	}
 
 	CStdVersion               = "gnu23"
-	CppDefaultStdVersion      = "gnu++20"
+	CppDefaultStdVersion      = "gnu++23"
 	ExperimentalCStdVersion   = "gnu2y"
-	ExperimentalCppStdVersion = "gnu++2b"
+	ExperimentalCppStdVersion = "gnu++2c"
 
 	// prebuilts/clang default settings.
 	ClangDefaultBase = "prebuilts/clang/host"
 	// The Clang version used in the trunk branch.
 	// NOTE: This is deprecated and will be removed in a future version, use the getter function instead.
-	ClangDefaultVersion = "clang-r584948"
+	ClangDefaultVersion = "clang-r596125"
 
 	RsGlobalIncludes = []string{
 		"external/clang/lib/Headers",
@@ -517,9 +517,9 @@ func init() {
 	})
 
 	pctx.VariableFunc("NoOverrideGlobalCflags", func(ctx android.PackageVarContext) string {
-		flags := noOverrideGlobalCflags
+		flags := slices.Clone(noOverrideGlobalCflags)
 		if ctx.Config().IsEnvTrue("LLVM_NEXT") {
-			flags = append(noOverrideGlobalCflags, llvmNextExtraCommonGlobalCflags...)
+			flags = append(flags, llvmNextExtraCommonGlobalCflags...)
 			IllegalFlags = []string{} // Don't fail build while testing a new compiler.
 		}
 		return strings.Join(flags, " ")
@@ -528,31 +528,29 @@ func init() {
 	pctx.StaticVariable("NoOverride64GlobalCflags", strings.Join(noOverride64GlobalCflags, " "))
 	pctx.StaticVariable("HostGlobalCflags", strings.Join(hostGlobalCflags, " "))
 	pctx.VariableFunc("NoOverrideExternalGlobalCflags", func(ctx android.PackageVarContext) string {
-		flags := noOverrideExternalGlobalCflags
+		flags := slices.Clone(noOverrideExternalGlobalCflags)
 		if !ctx.Config().ReleaseUseFnoCommonFor3pCode() {
 			flags = append(flags, "-fcommon")
 		}
 		return strings.Join(flags, " ")
 	})
-	pctx.StaticVariable("CommonGlobalCppflags", strings.Join(commonGlobalCppflags, " "))
+	pctx.VariableFunc("CommonGlobalCppflags", func(ctx android.PackageVarContext) string {
+		flags := slices.Clone(commonGlobalCppflags)
+		mode := ctx.Config().ReleaseLibcxxHardeningMode()
+		switch mode {
+		case "":
+			// do nothing
+		case "FAST":
+			flags = append(flags, "-D_LIBCPP_HARDENING_MODE=_LIBCPP_HARDENING_MODE_FAST")
+		default:
+			ctx.Errorf("Unknown RELEASE_LIBCXX_HARDENING_MODE: %q", mode)
+		}
+		return strings.Join(flags, " ")
+	})
+
 	pctx.StaticVariable("NoOverrideTestsGlobalCflags", strings.Join(noOverrideTestsGlobalCflags, " "))
 	pctx.StaticVariable("TestsCflags", strings.Join(extraTestsCflags, " "))
 	pctx.StaticVariable("ExternalCflags", strings.Join(extraExternalCflags, " "))
-
-	// Everything in these lists is a crime against abstraction and dependency tracking.
-	// Do not add anything to this list.
-	commonGlobalIncludes := []string{
-		"system/core/include",
-		"system/logging/liblog/include",
-		"system/media/audio/include",
-		"hardware/libhardware/include",
-		"hardware/libhardware_legacy/include",
-		"hardware/ril/include",
-		"frameworks/native/include",
-		"frameworks/native/opengl/include",
-		"frameworks/av/include",
-	}
-	pctx.PrefixedExistentPathsForSourcesVariable("CommonGlobalIncludes", "-I", commonGlobalIncludes)
 
 	pctx.StaticVariableWithEnvOverride("ClangBase", "LLVM_PREBUILTS_BASE", ClangDefaultBase)
 	pctx.VariableFunc("ClangVersion", func(ctx android.PackageVarContext) string {
@@ -603,18 +601,20 @@ var HostPrebuiltTag = pctx.VariableConfigMethod("HostPrebuiltTag", android.Confi
 // in incremental soong, the PathForSource() calls may add missing dependencies to a
 // module, and we don't want it to be nondeterministically whichever module calls this first.
 func ClangPath(ctx android.PathContext, file string) android.SourcePath {
-	return clangPath(ctx).Join(ctx, file)
+	return android.PathForSource(ctx, clangPath(ctx), file)
+}
+
+// ClangPathString returns the path to the LLVM prebuilts directory as a string.
+//
+// Most users should use ClangPath() instead.
+func ClangPathString(ctx android.PathContext) string {
+	return clangPath(ctx)
 }
 
 var clangPathKey = android.NewOnceKey("clangPath")
 
-type clangPathResult struct {
-	clangBase    string
-	clangVersion string
-}
-
-func clangPath(ctx android.PathContext) android.SourcePath {
-	res := ctx.Config().Once(clangPathKey, func() interface{} {
+func clangPath(ctx android.PathContext) string {
+	return ctx.Config().Once(clangPathKey, func() interface{} {
 		clangBase := ClangDefaultBase
 		if override := ctx.Config().Getenv("LLVM_PREBUILTS_BASE"); override != "" {
 			clangBase = override
@@ -623,9 +623,8 @@ func clangPath(ctx android.PathContext) android.SourcePath {
 		if override := ctx.Config().Getenv("LLVM_PREBUILTS_VERSION"); override != "" {
 			clangVersion = override
 		}
-		return clangPathResult{clangBase, clangVersion}
-	}).(clangPathResult)
-	return android.PathForSource(ctx, res.clangBase, ctx.Config().PrebuiltOS(), res.clangVersion)
+		return filepath.Join(clangBase, ctx.Config().PrebuiltOS(), clangVersion)
+	}).(string)
 }
 
 func ClangVersion(ctx android.PathContext) string {
@@ -652,4 +651,51 @@ func ClangVersionAtLeast(ctx android.PathContext, minRev int) bool {
 		return false
 	}
 	return curRev >= minRev
+}
+
+func CommonGlobalIncludes(ctx ToolchainFlagsContext) FlagsWithDeps {
+	commonGlobalIncludes := CommonGlobalIncludeDirs()
+
+	flags := make([]string, 0, len(commonGlobalIncludes))
+	phonies := make(android.Paths, 0, len(commonGlobalIncludes))
+
+	for _, dir := range commonGlobalIncludes {
+		flags = append(flags, "-I"+dir)
+		phonies = append(phonies, CCIncludeDirPhony(ctx, dir))
+	}
+
+	return FlagsWithDeps{
+		Flags:      flags,
+		OrderOnlys: phonies,
+	}
+}
+
+func CCIncludeDirPhony(ctx android.CreateNinjaPhonyOnceContext, dir string) android.Path {
+	return ctx.CreateNinjaPhonyOnce(android.CNPOArgs{
+		Name: "cc_include_dir_" + strings.ReplaceAll(dir, "/", "_"),
+		Globs: []string{
+			filepath.Join(dir, "**/*.{h,inc}"),
+		},
+		// Some include dirs have dangling symlinks. IMO we should eventually transition
+		// to having all deps be lstat-deps, so it's not a problem.
+		FilterDanglingSymlinks: true,
+		ExpandBraces:           true,
+	})
+}
+
+// Exposed for tests, use CommonGlobalIncludes() instead.
+func CommonGlobalIncludeDirs() []string {
+	// Everything in these lists is a crime against abstraction and dependency tracking.
+	// Do not add anything to this list.
+	return []string{
+		"system/core/include",
+		"system/logging/liblog/include",
+		"system/media/audio/include",
+		"hardware/libhardware/include",
+		"hardware/libhardware_legacy/include",
+		"hardware/ril/include",
+		"frameworks/native/include",
+		"frameworks/native/opengl/include",
+		"frameworks/av/include",
+	}
 }

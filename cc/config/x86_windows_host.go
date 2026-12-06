@@ -15,6 +15,7 @@
 package config
 
 import (
+	"fmt"
 	"path/filepath"
 	"strings"
 
@@ -114,19 +115,26 @@ var (
 		"uuid",
 		"version",
 		"ws2_32",
+		"winusb",
+		"setupapi",
+		"user32",
+		"cfgmgr32",
 		"windowscodecs",
 	}, "-l")
 )
 
 func WindowsX86Ldflags(ctx ToolchainFlagsContext) FlagsWithDeps {
 	windowsGccRoot := WindowsGccRoot(ctx.Config())
-	depsPhony := ctx.CreateNinjaPhonyOnce("windowsX86LdFlagsDeps", []string{
-		filepath.Join(windowsGccRoot, windowsGccTriple, "bin", "*"),
-		filepath.Join(windowsGccRoot, "lib/gcc", windowsGccTriple, "4.8.3", "32", "*"),
-		filepath.Join(windowsGccRoot, windowsGccTriple, "lib32", "*"),
+	depsPhony := ctx.CreateNinjaPhonyOnce(android.CNPOArgs{
+		Name: "windowsX86LdFlagsDeps",
+		Globs: []string{
+			filepath.Join(windowsGccRoot, windowsGccTriple, "bin", "*"),
+			filepath.Join(windowsGccRoot, "lib/gcc", windowsGccTriple, "4.8.3", "32", "*"),
+			filepath.Join(windowsGccRoot, windowsGccTriple, "lib32", "*"),
+		},
 	})
 	return FlagsWithDeps{
-		Flags: strings.Join([]string{
+		Flags: []string{
 			"-m32",
 			"-Wl,--large-address-aware",
 			"-L${config.WindowsGccRoot}/${config.WindowsGccTriple}/lib32",
@@ -136,20 +144,23 @@ func WindowsX86Ldflags(ctx ToolchainFlagsContext) FlagsWithDeps {
 			"-B${config.WindowsGccRoot}/lib/gcc/${config.WindowsGccTriple}/4.8.3/32",
 			"-L${config.WindowsGccRoot}/lib/gcc/${config.WindowsGccTriple}/4.8.3/32",
 			"-B${config.WindowsGccRoot}/${config.WindowsGccTriple}/lib32",
-		}, " "),
+		},
 		Deps: android.Paths{depsPhony},
 	}
 }
 
 func WindowsX8664Ldflags(ctx ToolchainFlagsContext) FlagsWithDeps {
 	windowsGccRoot := WindowsGccRoot(ctx.Config())
-	depsPhony := ctx.CreateNinjaPhonyOnce("windowsX8664LdFlagsDeps", []string{
-		filepath.Join(windowsGccRoot, windowsGccTriple, "bin", "*"),
-		filepath.Join(windowsGccRoot, "lib/gcc", windowsGccTriple, "4.8.3", "*"),
-		filepath.Join(windowsGccRoot, windowsGccTriple, "lib64", "*"),
+	depsPhony := ctx.CreateNinjaPhonyOnce(android.CNPOArgs{
+		Name: "windowsX8664LdFlagsDeps",
+		Globs: []string{
+			filepath.Join(windowsGccRoot, windowsGccTriple, "bin", "*"),
+			filepath.Join(windowsGccRoot, "lib/gcc", windowsGccTriple, "4.8.3", "*"),
+			filepath.Join(windowsGccRoot, windowsGccTriple, "lib64", "*"),
+		},
 	})
 	return FlagsWithDeps{
-		Flags: strings.Join([]string{
+		Flags: []string{
 			"-m64",
 			"-L${config.WindowsGccRoot}/${config.WindowsGccTriple}/lib64",
 			"-Wl,--high-entropy-va",
@@ -159,7 +170,7 @@ func WindowsX8664Ldflags(ctx ToolchainFlagsContext) FlagsWithDeps {
 			"-B${config.WindowsGccRoot}/lib/gcc/${config.WindowsGccTriple}/4.8.3",
 			"-L${config.WindowsGccRoot}/lib/gcc/${config.WindowsGccTriple}/4.8.3",
 			"-B${config.WindowsGccRoot}/${config.WindowsGccTriple}/lib64",
-		}, " "),
+		},
 		Deps: android.Paths{depsPhony},
 	}
 }
@@ -211,18 +222,27 @@ func (t *toolchainWindowsX8664) Name() string {
 	return "x86_64"
 }
 
-func (t *toolchainWindows) ToolchainCflags() string {
-	return "-B" + filepath.Join("${config.WindowsGccRoot}", "${config.WindowsGccTriple}", "bin")
+func (t *toolchainWindows) ToolchainCflags() FlagsWithDeps {
+	return FlagsWithDeps{
+		Flags: []string{"-B" + filepath.Join("${config.WindowsGccRoot}", "${config.WindowsGccTriple}", "bin")},
+	}
 }
 
 func (t *toolchainWindows) ToolchainLdflags() FlagsWithDeps {
 	return FlagsWithDeps{
-		Flags: "-B" + filepath.Join("${config.WindowsGccRoot}", "${config.WindowsGccTriple}", "bin"),
+		Flags: []string{"-B" + filepath.Join("${config.WindowsGccRoot}", "${config.WindowsGccTriple}", "bin")},
 	}
 }
 
-func (t *toolchainWindows) IncludeFlags() string {
-	return "${config.WindowsIncludeFlags}"
+func (t *toolchainWindows) IncludeFlags(ctx ToolchainFlagsContext) FlagsWithDeps {
+	windowsGccRoot := WindowsGccRoot(ctx.Config())
+	includeDir := filepath.Join(windowsGccRoot, windowsGccTriple, "include")
+	return FlagsWithDeps{
+		Flags: []string{
+			fmt.Sprintf("-isystem %s", includeDir),
+		},
+		Deps: android.Paths{CCIncludeDirPhony(ctx, includeDir)},
+	}
 }
 
 func (t *toolchainWindowsX86) ClangTriple() string {
@@ -233,32 +253,40 @@ func (t *toolchainWindowsX8664) ClangTriple() string {
 	return "x86_64-pc-windows-gnu"
 }
 
-func (t *toolchainWindowsX86) Cflags() string {
-	return "${config.WindowsCflags} ${config.WindowsX86Cflags}"
+func (t *toolchainWindowsX86) Cflags(ctx ToolchainFlagsContext) FlagsWithDeps {
+	return FlagsWithDeps{
+		Flags: []string{"${config.WindowsCflags}", "${config.WindowsX86Cflags}"},
+	}
 }
 
-func (t *toolchainWindowsX8664) Cflags() string {
-	return "${config.WindowsCflags} ${config.WindowsX8664Cflags}"
+func (t *toolchainWindowsX8664) Cflags(ctx ToolchainFlagsContext) FlagsWithDeps {
+	return FlagsWithDeps{
+		Flags: []string{"${config.WindowsCflags}", "${config.WindowsX8664Cflags}"},
+	}
 }
 
-func (t *toolchainWindowsX86) Cppflags() string {
-	return "${config.WindowsCppflags} ${config.WindowsX86Cppflags}"
+func (t *toolchainWindowsX86) Cppflags(ctx ToolchainFlagsContext) FlagsWithDeps {
+	return FlagsWithDeps{
+		Flags: []string{"${config.WindowsCppflags}", "${config.WindowsX86Cppflags}"},
+	}
 }
 
-func (t *toolchainWindowsX8664) Cppflags() string {
-	return "${config.WindowsCppflags} ${config.WindowsX8664Cppflags}"
+func (t *toolchainWindowsX8664) Cppflags(ctx ToolchainFlagsContext) FlagsWithDeps {
+	return FlagsWithDeps{
+		Flags: []string{"${config.WindowsCppflags}", "${config.WindowsX8664Cppflags}"},
+	}
 }
 
 func (t *toolchainWindowsX86) Ldflags(ctx ToolchainFlagsContext) FlagsWithDeps {
 	preflags := FlagsWithDeps{
-		Flags: "${config.WindowsLdflags}",
+		Flags: []string{"${config.WindowsLdflags}"},
 	}
 	return preflags.Append(WindowsX86Ldflags(ctx))
 }
 
 func (t *toolchainWindowsX8664) Ldflags(ctx ToolchainFlagsContext) FlagsWithDeps {
 	preflags := FlagsWithDeps{
-		Flags: "${config.WindowsLdflags}",
+		Flags: []string{"${config.WindowsLdflags}"},
 	}
 	return preflags.Append(WindowsX8664Ldflags(ctx))
 }

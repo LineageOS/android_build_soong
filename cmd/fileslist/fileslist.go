@@ -17,6 +17,7 @@
 package main
 
 import (
+	"archive/zip"
 	"crypto/sha256"
 	"encoding/json"
 	"flag"
@@ -25,6 +26,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -42,25 +44,68 @@ func defaultPara() int {
 	return ret
 }
 
+type stringList []string
+
+func (i *stringList) String() string {
+	return strings.Join(*i, " ")
+}
+
+func (i *stringList) Set(value string) error {
+	*i = append(*i, value)
+	return nil
+}
+
 var (
-	para = flag.Int("para", defaultPara(), "Number of goroutines")
+	para        = flag.Int("para", defaultPara(), "Number of goroutines")
+	zips        stringList
+	zipPrefix   = flag.String("zip-prefix", "", "Prefix to prepend to zip entry paths")
+	excludeDirs stringList
 )
+
+func init() {
+	flag.Var(&zips, "zips", "Zip files to read (can be repeated)")
+	flag.Var(&excludeDirs, "exclude-dir", "Directory to exclude (can be repeated)")
+}
 
 // Represents each file.
 type Node struct {
-	SHA256 string
-	Name   string // device side path.
-	Size   int64
-	path   string // host side path.
-	stat   os.FileInfo
+	SHA256   string
+	Name     string // device side path.
+	Size     int64
+	path     string // host side path.
+	stat     os.FileInfo
+	zipEntry *zip.File
 }
 
 func newNode(hostPath string, devicePath string, stat os.FileInfo) Node {
 	return Node{Name: devicePath, path: hostPath, stat: stat}
 }
 
+func newZipNode(devicePath string, zipEntry *zip.File) Node {
+	return Node{Name: devicePath, zipEntry: zipEntry}
+}
+
 // Scan a Node and returns true if it should be added to the result.
 func (n *Node) scan() bool {
+	if n.zipEntry != nil {
+		n.Size = int64(n.zipEntry.UncompressedSize64)
+
+		h := sha256.New()
+
+		f, err := n.zipEntry.Open()
+		if err != nil {
+			panic(err)
+		}
+		defer f.Close()
+
+		if _, err := io.Copy(h, f); err != nil {
+			panic(err)
+		}
+
+		n.SHA256 = fmt.Sprintf("%x", h.Sum(nil))
+		return true
+	}
+
 	n.Size = n.stat.Size()
 
 	// Calculate SHA256.
@@ -91,6 +136,9 @@ func (n *Node) scan() bool {
 
 func main() {
 	flag.Parse()
+	for i, dir := range excludeDirs {
+		excludeDirs[i] = filepath.Clean(dir)
+	}
 
 	allOutput := make([]Node, 0, 1024) // Store all outputs.
 	mutex := &sync.Mutex{}             // Guard allOutput
@@ -98,13 +146,10 @@ func main() {
 	ch := make(chan Node) // Pass nodes to goroutines.
 
 	var wg sync.WaitGroup // To wait for all goroutines.
-	wg.Add(*para)
 
 	// Scan files in multiple goroutines.
 	for i := 0; i < *para; i++ {
-		go func() {
-			defer wg.Done()
-
+		wg.Go(func() {
 			output := make([]Node, 0, 1024) // Local output list.
 			for node := range ch {
 				if node.scan() {
@@ -115,7 +160,24 @@ func main() {
 			mutex.Lock()
 			allOutput = append(allOutput, output...)
 			mutex.Unlock()
-		}()
+		})
+	}
+
+	zipEntryPaths := make(map[string]*zip.File)
+	for _, zipPath := range zips {
+		reader, err := zip.OpenReader(zipPath)
+		if err != nil {
+			panic(err)
+		}
+		defer reader.Close()
+
+		for _, f := range reader.File {
+			if f.FileInfo().IsDir() {
+				continue
+			}
+			devicePath := filepath.Clean("/" + *zipPrefix + "/" + f.Name)
+			zipEntryPaths[devicePath] = f
+		}
 	}
 
 	// Walk the directories and find files to scan.
@@ -130,6 +192,13 @@ func main() {
 				panic(err)
 			}
 			if stat.IsDir() {
+				relPath, err := filepath.Rel(dir, path)
+				if err != nil {
+					panic(err)
+				}
+				if slices.Contains(excludeDirs, relPath) {
+					return filepath.SkipDir
+				}
 				return nil
 			}
 			absPath, err := filepath.Abs(path)
@@ -141,12 +210,21 @@ func main() {
 				panic(err)
 			}
 			devicePath = "/" + devicePath
+
+			if _, ok := zipEntryPaths[devicePath]; ok {
+				return nil
+			}
+
 			ch <- newNode(absPath, devicePath, stat)
 			return nil
 		})
 		if err != nil {
 			panic(err)
 		}
+	}
+
+	for devicePath, f := range zipEntryPaths {
+		ch <- newZipNode(devicePath, f)
 	}
 
 	// Wait until all the goroutines finish.

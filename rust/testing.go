@@ -49,7 +49,19 @@ var PrepareForIntegrationTestWithRust = android.GroupFixturePreparers(
 func GatherRequiredDepsForTest() string {
 	bp := `
 		rust_prebuilt_library {
-			name: "libstd",
+			name: "libstd.linux-x86",
+			crate_name: "std",
+			rlib: {
+				srcs: ["libstd/libstd.rlib"],
+			},
+			dylib: {
+				srcs: ["libstd/libstd.so"],
+			},
+			host_supported: true,
+			sysroot: true,
+		}
+		rust_prebuilt_library {
+			name: "libstd.darwin",
 			crate_name: "std",
 			rlib: {
 				srcs: ["libstd/libstd.rlib"],
@@ -123,11 +135,19 @@ func GatherRequiredDepsForTest() string {
 			system_shared_libs: [],
 			export_include_dirs: ["libprotobuf-cpp-full-includes"],
 		}
-		cc_library {
+		cc_library_shared {
 			name: "libclang_rt.asan",
 			no_libcrt: true,
 			nocrt: true,
 			system_shared_libs: [],
+			host_supported: true,
+		}
+		cc_library_static {
+			name: "libclang_rt.asan.static",
+			no_libcrt: true,
+			nocrt: true,
+			system_shared_libs: [],
+			host_supported: true,
 		}
 		cc_library {
 			name: "libclang_rt.hwasan_static",

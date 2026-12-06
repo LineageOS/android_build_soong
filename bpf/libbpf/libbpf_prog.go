@@ -12,7 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-package libbpf_prog
+package libbpf
 
 import (
 	"fmt"
@@ -27,6 +27,15 @@ import (
 	"github.com/google/blueprint"
 	"github.com/google/blueprint/proptools"
 )
+
+//go:generate go run ../../../blueprint/gobtools/codegen
+
+// @auto-generate: gob
+type LibbpfProgInfo struct {
+	SubDir string
+}
+
+var LibbpfProgInfoProvider = blueprint.NewProvider[LibbpfProgInfo]()
 
 type libbpfProgDepType struct {
 	blueprint.BaseDependencyTag
@@ -53,12 +62,15 @@ var (
 
 	libbpfProgStripRule = pctx.AndroidStaticRule("libbpfProgStripRule",
 		blueprint.RuleParams{
-			Command: `$stripCmd --strip-unneeded --remove-section=.rel.BTF ` +
+			Command: `${config.ClangBin}/llvm-strip --strip-unneeded --remove-section=.rel.BTF ` +
 				`--remove-section=.rel.BTF.ext $in -o $out`,
-			CommandDeps:     []string{"$stripCmd"},
-			SandboxDisabled: true,
+			CommandDeps: []string{
+				"${config.ClangBin}/llvm-strip",
+				// llvm-strip is a symlink to llvm-objcopy
+				"${config.ClangBin}/llvm-objcopy",
+			},
 		},
-		"stripCmd")
+	)
 
 	libbpfProgDepTag = libbpfProgDepType{}
 )
@@ -102,16 +114,38 @@ type LibbpfProgProperties struct {
 	Vendor *bool
 
 	VendorInternal bool `blueprint:"mutated"`
+
+	// Minimum sdk version that the module should support when used as part of an APEX.
+	Min_sdk_version *string
 }
 
 type libbpfProg struct {
 	android.ModuleBase
 	android.DefaultableModuleBase
+	android.ApexModuleBase
+
 	properties LibbpfProgProperties
 	objs       android.Paths
 }
 
 var _ android.ImageInterface = (*libbpfProg)(nil)
+var _ android.ApexModule = (*libbpfProg)(nil)
+
+func (libbpf *libbpfProg) MinSdkVersionSupported(ctx android.BaseModuleContext) android.ApiLevel {
+	if libbpf.properties.Min_sdk_version == nil {
+		return android.NoneApiLevel
+	}
+	apiLevel, err := android.ApiLevelFromUser(ctx, *libbpf.properties.Min_sdk_version)
+	if err != nil {
+		ctx.PropertyErrorf("min_sdk_version", "%s", err.Error())
+		return android.NoneApiLevel
+	}
+	return apiLevel
+}
+
+func (libbpf *libbpfProg) IsInstallableToApex() bool {
+	return true
+}
 
 func (libbpf *libbpfProg) ImageMutatorBegin(ctx android.ImageInterfaceContext) {}
 
@@ -145,6 +179,10 @@ func (libbpf *libbpfProg) RecoveryVariantNeeded(ctx android.ImageInterfaceContex
 	return false
 }
 
+func (libbpf *libbpfProg) OtaRecoveryRamdiskVariantNeeded(ctx android.ImageInterfaceContext) bool {
+	return false
+}
+
 func (libbpf *libbpfProg) ExtraImageVariations(ctx android.ImageInterfaceContext) []string {
 	return nil
 }
@@ -174,8 +212,6 @@ func (libbpf *libbpfProg) GenerateAndroidBuildActions(ctx android.ModuleContext)
 		"-DENABLE_LIBBPF",
 		"-isystem bionic/libc/include",
 		"-isystem bionic/libc/kernel/uapi",
-		// The architecture doesn't matter here, but asm/types.h is included by linux/types.h.
-		"-isystem bionic/libc/kernel/uapi/asm-arm64",
 		"-isystem bionic/libc/kernel/android/uapi",
 		"-I " + ctx.ModuleDir(),
 		"-g", //Libbpf builds require BTF data
@@ -183,6 +219,17 @@ func (libbpf *libbpfProg) GenerateAndroidBuildActions(ctx android.ModuleContext)
 
 	if runtime.GOOS != "darwin" {
 		cflags = append(cflags, "-fdebug-prefix-map=/proc/self/cwd=")
+	}
+
+	if ctx.Arch().ArchType == android.X86_64 || ctx.Arch().ArchType == android.X86 {
+		cflags = append(cflags, "-D__TARGET_ARCH_x86")
+		cflags = append(cflags, "-isystem bionic/libc/kernel/uapi/asm-x86")
+	} else if ctx.Arch().ArchType == android.Arm64 || ctx.Arch().ArchType == android.Arm {
+		cflags = append(cflags, "-D__TARGET_ARCH_arm64")
+		cflags = append(cflags, "-isystem bionic/libc/kernel/uapi/asm-arm64")
+	} else if ctx.Arch().ArchType == android.Riscv64 {
+		cflags = append(cflags, "-D__TARGET_ARCH_riscv")
+		cflags = append(cflags, "-isystem bionic/libc/kernel/uapi/asm-riscv")
 	}
 
 	ctx.VisitDirectDepsProxy(func(dep android.ModuleProxy) {
@@ -238,9 +285,6 @@ func (libbpf *libbpfProg) GenerateAndroidBuildActions(ctx android.ModuleContext)
 			Rule:   libbpfProgStripRule,
 			Input:  obj,
 			Output: objStripped,
-			Args: map[string]string{
-				"stripCmd": "${config.ClangBin}/llvm-strip",
-			},
 		})
 		libbpf.objs = append(libbpf.objs, objStripped.WithoutRel())
 	}
@@ -252,6 +296,10 @@ func (libbpf *libbpfProg) GenerateAndroidBuildActions(ctx android.ModuleContext)
 	for _, obj := range libbpf.objs {
 		ctx.PackageFile(installDir, obj.Base(), obj)
 	}
+
+	android.SetProvider(ctx, LibbpfProgInfoProvider, LibbpfProgInfo{
+		SubDir: libbpf.properties.Relative_install_path,
+	})
 
 	ctx.SetOutputFiles(libbpf.objs, "")
 
@@ -332,6 +380,7 @@ func LibbpfProgFactory() android.Module {
 	module.AddProperties(&module.properties)
 	android.InitAndroidArchModule(module, android.DeviceSupported, android.MultilibFirst)
 	android.InitDefaultableModule(module)
+	android.InitApexModule(module)
 
 	return module
 }

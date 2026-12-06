@@ -25,7 +25,11 @@ import (
 )
 
 func init() {
-	android.RegisterParallelSingletonType("sdk", sdkSingletonFactory)
+	android.RegisterParallelSingletonType("sdk", sdkSingletonFactory).
+		SupportsPartial().
+		AddToolDeps("api_fingerprint").
+		AddToolDeps("sdkparcelables")
+
 	android.RegisterMakeVarsProvider(pctx, sdkMakeVars)
 }
 
@@ -65,12 +69,8 @@ func defaultJavaLanguageVersion(ctx android.EarlyModuleContext, s android.SdkSpe
 		return JAVA_VERSION_9
 	} else if sdk.FinalOrFutureInt() <= 33 {
 		return JAVA_VERSION_11
-	} else if ctx.Config().TargetsJava21() {
-		// Build flag that controls whether Java 21 is used as the
-		// default target version, or Java 17.
-		return JAVA_VERSION_21
 	} else {
-		return JAVA_VERSION_17
+		return JAVA_VERSION_21
 	}
 }
 
@@ -160,6 +160,14 @@ func decodeSdkDep(ctx android.EarlyModuleContext, sdkContext SdkVersionContext) 
 		// Select the kind of system modules needed for the sdk version.
 		systemModulesKind := systemModuleKind(sdkVersion.Kind, android.FutureApiLevel)
 		systemModules := fmt.Sprintf("core-%s-stubs-system-modules", systemModulesKind)
+
+		stubKind := StubKindDefault
+		if s, ok := sdkContext.(ForceStubKindContext); ok {
+			stubKind = s.ForceStubKindForSdkDeps(ctx)
+		}
+
+		module = stubKind.AddModuleNameSuffix(module)
+
 		return sdkDep{
 			useModule:          true,
 			bootclasspath:      []string{module, config.DefaultLambdaStubsLibrary},
@@ -314,7 +322,7 @@ func createFrameworkAidl(stubsModules []string, path android.WritablePath, ctx a
 		}
 	}
 
-	rule := android.NewRuleBuilder(pctx, ctx).SandboxDisabled()
+	rule := android.NewRuleBuilder(pctx, ctx)
 	rule.MissingDeps(missingDeps)
 
 	var aidls android.Paths
@@ -323,9 +331,10 @@ func createFrameworkAidl(stubsModules []string, path android.WritablePath, ctx a
 			aidl := android.PathForOutput(ctx, "aidl", pathtools.ReplaceExtension(jar.Base(), "aidl"))
 
 			rule.Command().
-				Text("rm -f").Output(aidl)
+				BuiltTool("rm").Text("-f").Output(aidl)
 
 			rule.Command().
+				Textf("PATH=%s:$PATH", config.JavaToolchainString(ctx)).
 				BuiltTool("sdkparcelables").
 				Input(jar).
 				Output(aidl).
@@ -336,11 +345,11 @@ func createFrameworkAidl(stubsModules []string, path android.WritablePath, ctx a
 	}
 
 	rule.Command().
-		Text("rm -f").Output(path)
+		BuiltTool("rm").Text("-f").Output(path)
 	rule.Command().
-		Text("cat").
+		BuiltTool("cat").
 		Inputs(aidls).
-		Text("| sort -u >").
+		Text("|").BuiltTool("sort").Text("-u >").
 		Output(path)
 
 	return rule
@@ -362,16 +371,16 @@ func nonUpdatableFrameworkAidlPath(ctx android.PathContext) android.OutputPath {
 func createAPIFingerprint(ctx android.SingletonContext) {
 	out := android.ApiFingerprintPath(ctx)
 
-	rule := android.NewRuleBuilder(pctx, ctx).SandboxDisabled()
+	rule := android.NewRuleBuilder(pctx, ctx)
 
 	rule.Command().
-		Text("rm -f").Output(out)
+		BuiltTool("rm").Text("-f").Output(out)
 	cmd := rule.Command()
 
 	if ctx.Config().PlatformSdkCodename() == "REL" {
-		cmd.Text("echo REL >").Output(out)
+		cmd.BuiltTool("echo").Text("REL >").Output(out)
 	} else if ctx.Config().FrameworksBaseDirExists(ctx) && !ctx.Config().AlwaysUsePrebuiltSdks() {
-		cmd.Text("cat")
+		cmd.BuiltTool("cat")
 		apiTxtFileModules := []string{
 			"api_fingerprint",
 		}
@@ -392,7 +401,7 @@ func createAPIFingerprint(ctx android.SingletonContext) {
 	} else {
 		// Unbundled build
 		// TODO: use a prebuilt api_fingerprint.txt from prebuilts/sdk/current.txt once we have one
-		cmd.Text("echo").
+		cmd.BuiltTool("echo").
 			Flag(ctx.Config().PlatformPreviewSdkVersion()).
 			Text(">").
 			Output(out)

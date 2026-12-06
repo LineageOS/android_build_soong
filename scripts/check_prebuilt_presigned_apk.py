@@ -6,6 +6,22 @@ import re
 import sys
 import zipfile
 
+def check_package_name(args):
+    if not args.aapt2:
+        sys.exit('--aapt2 is required for package name verification')
+    output = subprocess.check_output([args.aapt2, "dump", "badging", args.apk], text=True)
+    regex = re.compile(r"package: name='([^']*)'")
+    package_name = None
+    for line in output.splitlines():
+        match = regex.search(line)
+        if match:
+            package_name = match.group(1)
+            break
+    if package_name is None:
+        sys.exit(args.apk + ": Failed to extract package name using aapt2")
+    if package_name != args.expected_package_name:
+        sys.exit(f"{args.apk}: Package name mismatch. Expected '{args.expected_package_name}', but found '{package_name}' in the APK's AndroidManifest.")
+
 def check_target_sdk_less_than_30(args):
     if not args.aapt2:
         sys.exit('--aapt2 is required')
@@ -57,9 +73,13 @@ def main():
     parser.add_argument('--preprocessed', action = 'store_true', help = "the value of the soong property with the same name")
     parser.add_argument('--privileged', action = 'store_true', help = "the value of the soong property with the same name")
     parser.add_argument('--uncompress-priv-app-dex', action = 'store_true', help = "the value of the product variable with the same name")
+    parser.add_argument('--expected-package-name', help = "asserts the apk has this package name")
     parser.add_argument('apk', help = "the apk to check")
     parser.add_argument('stampfile', help = "a file to touch if successful")
     args = parser.parse_args()
+
+    if args.expected_package_name:
+        check_package_name(args)
 
     if not args.preprocessed:
         check_target_sdk_less_than_30(args)

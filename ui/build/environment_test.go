@@ -15,13 +15,15 @@
 package build
 
 import (
+	"fmt"
 	"reflect"
 	"strings"
+	"sync"
 	"testing"
 )
 
 func TestEnvUnset(t *testing.T) {
-	initial := &Environment{"TEST=1", "TEST2=0"}
+	initial := &Environment{environ: []string{"TEST=1", "TEST2=0"}}
 	initial.Unset("TEST")
 	got := initial.Environ()
 	if len(got) != 1 || got[0] != "TEST2=0" {
@@ -30,7 +32,7 @@ func TestEnvUnset(t *testing.T) {
 }
 
 func TestEnvUnsetMissing(t *testing.T) {
-	initial := &Environment{"TEST2=0"}
+	initial := &Environment{environ: []string{"TEST2=0"}}
 	initial.Unset("TEST")
 	got := initial.Environ()
 	if len(got) != 1 || got[0] != "TEST2=0" {
@@ -48,7 +50,7 @@ func TestEnvSet(t *testing.T) {
 }
 
 func TestEnvSetDup(t *testing.T) {
-	initial := &Environment{"TEST=1"}
+	initial := &Environment{environ: []string{"TEST=1"}}
 	initial.Set("TEST", "0")
 	got := initial.Environ()
 	if len(got) != 1 || got[0] != "TEST=0" {
@@ -57,7 +59,7 @@ func TestEnvSetDup(t *testing.T) {
 }
 
 func TestEnvAllow(t *testing.T) {
-	initial := &Environment{"TEST=1", "TEST2=0", "TEST3=2"}
+	initial := &Environment{environ: []string{"TEST=1", "TEST2=0", "TEST3=2"}}
 	initial.Allow("TEST3", "TEST")
 	got := initial.Environ()
 	if len(got) != 2 || got[0] != "TEST=1" || got[1] != "TEST3=2" {
@@ -73,7 +75,7 @@ export 'BUILD_ID'='NYC'
 `
 
 func TestEnvAppendFromKati(t *testing.T) {
-	initial := &Environment{"CLANG=/usr/bin/clang", "TEST=0"}
+	initial := &Environment{environ: []string{"CLANG=/usr/bin/clang", "TEST=0"}}
 	err := initial.appendFromKati(strings.NewReader(testKatiEnvFileContents))
 	if err != nil {
 		t.Fatalf("Unexpected error from %v", err)
@@ -86,4 +88,25 @@ func TestEnvAppendFromKati(t *testing.T) {
 		t.Errorf("expected: %v", expected)
 		t.Errorf("     got: %v", got)
 	}
+}
+
+func TestEnvConcurrentAccess(t *testing.T) {
+	env := &Environment{environ: []string{"INITIAL=true"}}
+
+	var wg sync.WaitGroup
+	for i := 0; i < 50; i++ {
+		wg.Add(1)
+		go func(id int) {
+			defer wg.Done()
+
+			key := fmt.Sprintf("KEY_%d", id)
+			env.Set(key, "val")
+			env.Get(key)
+			env.AsMap()
+			env.Environ()
+			env.Unset(key)
+		}(i)
+	}
+
+	wg.Wait()
 }

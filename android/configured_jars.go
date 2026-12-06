@@ -269,7 +269,7 @@ func (l *ConfiguredJarList) DevicePaths(cfg Config, ostype OsType) []string {
 		}
 
 		if ostype.Class == Host || cfg.IsEnvTrue("ART_USE_SIMULATOR") {
-			paths[i] = filepath.Join(cfg.Getenv("OUT_DIR"), "host", cfg.PrebuiltOS(), subdir, name)
+			paths[i] = filepath.Join(cfg.OutDir(), "host", cfg.PrebuiltOS(), subdir, name)
 		} else {
 			paths[i] = filepath.Join("/", subdir, name)
 		}
