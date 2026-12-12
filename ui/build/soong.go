@@ -230,6 +230,11 @@ func (pb PrimaryBuilderFactory) primaryBuilderInvocation(config Config) bootstra
 		// https://github.com/golang/proposal/blob/master/design/24543-non-cooperative-preemption.md
 		invocationEnv["GODEBUG"] = "asyncpreemptoff=1"
 	}
+	// soong_build is started with "env -i", so the Go runtime's memory limit has to be
+	// passed explicitly.
+	if v, ok := config.Environment().Get("GOMEMLIMIT"); ok {
+		invocationEnv["GOMEMLIMIT"] = v
+	}
 
 	var allArgs []string
 	allArgs = append(allArgs, pb.specificArgs...)
