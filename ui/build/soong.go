@@ -187,6 +187,8 @@ type PrimaryBuilderFactory struct {
 	debugPort    string
 }
 
+const minSoongBuildMemLimit = 28 * 1024 * 1024 * 1024
+
 func (pb PrimaryBuilderFactory) primaryBuilderInvocation(config Config) bootstrap.PrimaryBuilderInvocation {
 	commonArgs := make([]string, 0, 0)
 
@@ -229,6 +231,11 @@ func (pb PrimaryBuilderFactory) primaryBuilderInvocation(config Config) bootstra
 		// The original reason for adding async preemption to Go is here:
 		// https://github.com/golang/proposal/blob/master/design/24543-non-cooperative-preemption.md
 		invocationEnv["GODEBUG"] = "asyncpreemptoff=1"
+	}
+	if v, ok := config.Environment().Get("GOMEMLIMIT"); ok {
+		invocationEnv["GOMEMLIMIT"] = v
+	} else if totalRAM := config.TotalRAM(); totalRAM != 0 {
+		invocationEnv["GOMEMLIMIT"] = strconv.FormatUint(max(totalRAM/2, minSoongBuildMemLimit), 10)
 	}
 
 	var allArgs []string
