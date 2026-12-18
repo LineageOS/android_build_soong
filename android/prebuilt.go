@@ -491,6 +491,16 @@ func PrebuiltSourceDepsMutator(ctx BottomUpMutatorContext) {
 					if ctx.OtherModuleReverseDependencyVariantExists(name) {
 						ctx.AddReverseVariationDependency(nil, PrebuiltDepTag, name)
 					}
+				} else if !ctx.Namespace().sourceCanSeeModule(name) {
+					// The source module lives in a namespace that does not import the namespace
+					// of this prebuilt, so the forward dependency from the source cannot resolve
+					// the prebuilt by name. Fall back to a reverse dependency from the prebuilt.
+					if ctx.Config().Getenv("SOONG_PARTIAL_ANALYSIS") != "" {
+						ctx.ModuleErrorf("Prebuilt module %s cannot be built in partial analysis\n", ctx.ModuleName())
+					}
+					if ctx.OtherModuleReverseDependencyVariantExists(name) {
+						ctx.AddReverseVariationDependency(nil, PrebuiltDepTag, name)
+					}
 				}
 			}
 		}
