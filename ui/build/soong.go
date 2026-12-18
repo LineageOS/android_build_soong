@@ -841,8 +841,10 @@ func runSoong(ctx Context, config Config, enforceNoSoongOutput bool) {
 					if config.EnableTwoPhaseCaching() {
 						sisoExperiments = append(sisoExperiments, "two-phase-caching")
 					}
-					if config.EnableGenerateTwoPhaseCaching() {
+					if config.UseNativeREAPI() {
 						ninjaArgs = append(ninjaArgs, "--re_cache_enable_write=true")
+					}
+					if config.EnableGenerateTwoPhaseCaching() {
 						tapCommand, ok := config.environ.Get("SISO_TAP_COMMAND")
 						if !ok {
 							tapCommand = config.SisoTapBin()
