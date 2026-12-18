@@ -200,7 +200,7 @@ func runNinja(ctx Context, config Config, ninjaArgs []string) {
 			if config.EnableTwoPhaseCaching() {
 				sisoExperiments = append(sisoExperiments, "two-phase-caching")
 			}
-			if config.EnableGenerateTwoPhaseCaching() {
+			if config.UseNativeREAPI() {
 				args = append(args, "--re_cache_enable_write=true")
 			}
 			if salt := config.SisoActionSalt(); salt != "" {
