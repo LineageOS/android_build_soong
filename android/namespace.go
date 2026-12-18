@@ -420,6 +420,29 @@ func (r *NameResolver) UniqueName(ctx blueprint.NamespaceContext, name string) (
 
 var _ blueprint.NameInterface = (*NameResolver)(nil)
 
+// sourceCanSeeModule reports whether the namespace that the module named sourceName
+// resolves to from this namespace can in turn see modules of this namespace.
+func (n *Namespace) sourceCanSeeModule(sourceName string) bool {
+	if n == nil || n.visibleNamespaces == nil {
+		return true
+	}
+	for _, candidate := range n.visibleNamespaces {
+		if _, found := candidate.moduleContainer.ModuleFromName(sourceName, nil); !found {
+			continue
+		}
+		if candidate == n || candidate.visibleNamespaces == nil {
+			return true
+		}
+		for _, visible := range candidate.visibleNamespaces {
+			if visible == n {
+				return true
+			}
+		}
+		return false
+	}
+	return true
+}
+
 type Namespace struct {
 	blueprint.NamespaceMarker
 	Path string
