@@ -1196,7 +1196,7 @@ func (mod *Module) GenerateAndroidBuildActions(actx android.ModuleContext) {
 			mod.kytheFiles = append(mod.kytheFiles, buildOutput.kytheFile)
 		}
 
-		deps.SrcFiles = append(deps.SrcFiles, mod.compiler.crateSources(ctx)...)
+		deps.SrcFiles = append(deps.SrcFiles, buildOutput.crateSources...)
 		mod.docTimestampFile = mod.compiler.rustdoc(ctx, flags, deps)
 
 		apexInfo, _ := android.ModuleProvider(actx, android.ApexInfoProvider)

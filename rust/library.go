@@ -683,7 +683,8 @@ func (library *libraryDecorator) compile(ctx ModuleContext, flags Flags, deps Pa
 	crateRootPath := library.crateRootPath(ctx)
 
 	deps.SrcFiles = append(deps.SrcFiles, crateRootPath)
-	deps.SrcFiles = append(deps.SrcFiles, library.crateSources(ctx)...)
+	ret.crateSources = library.crateSources(ctx)
+	deps.SrcFiles = append(deps.SrcFiles, ret.crateSources...)
 
 	if library.sourceProvider != nil {
 		deps.srcProviderFiles = append(deps.srcProviderFiles, library.sourceProvider.Srcs()...)

@@ -110,8 +110,9 @@ var (
 )
 
 type buildOutput struct {
-	outputFile android.Path
-	kytheFile  android.Path
+	outputFile   android.Path
+	kytheFile    android.Path
+	crateSources android.Paths
 }
 
 func init() {
