@@ -371,6 +371,8 @@ func main() {
 		ctx.SetSplitAllVariants(true)
 	}
 
+	ctx.SetSkipProviderChecks(!configuration.IsEnvTrue("SOONG_VERIFY_PROVIDERS"))
+
 	ctx.Register()
 	finalOutputFile, ninjaDeps := runSoongOnlyBuild(ctx)
 
