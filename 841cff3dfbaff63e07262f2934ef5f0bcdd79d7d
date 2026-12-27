@@ -16,6 +16,24 @@
       "message": "Depends on blueprint commit",
       "revId": "841cff3dfbaff63e07262f2934ef5f0bcdd79d7d",
       "serverId": "1ec6b3db-b2c1-4fa4-84a2-4c7efe89ba71"
+    },
+    {
+      "unresolved": true,
+      "key": {
+        "uuid": "1c07fe29_fd6cf46d",
+        "filename": "/PATCHSET_LEVEL",
+        "patchSetId": 1
+      },
+      "lineNbr": 0,
+      "author": {
+        "id": 38138
+      },
+      "writtenOn": "2026-12-27T23:02:22Z",
+      "side": 1,
+      "message": "Works very good. Speeds up soong substantionally on my weaker hardware. Waiting on lineage to clone blueprint for that commit too",
+      "parentUuid": "9b386d46_94321c81",
+      "revId": "841cff3dfbaff63e07262f2934ef5f0bcdd79d7d",
+      "serverId": "1ec6b3db-b2c1-4fa4-84a2-4c7efe89ba71"
     }
   ]
 }
