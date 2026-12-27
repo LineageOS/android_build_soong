@@ -1,0 +1,21 @@
+{
+  "comments": [
+    {
+      "unresolved": false,
+      "key": {
+        "uuid": "2531a0f4_5aeaa4b6",
+        "filename": "/PATCHSET_LEVEL",
+        "patchSetId": 1
+      },
+      "lineNbr": 0,
+      "author": {
+        "id": 38138
+      },
+      "writtenOn": "2026-12-27T23:01:44Z",
+      "side": 1,
+      "message": "Works very good. Speeds up soong substantionally on my weaker hardware",
+      "revId": "c7156f94d472fcf0d2fa643c87040e9fe7cb805c",
+      "serverId": "1ec6b3db-b2c1-4fa4-84a2-4c7efe89ba71"
+    }
+  ]
+}
