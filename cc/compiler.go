@@ -840,6 +840,13 @@ func (compiler *baseCompiler) compile(ctx ModuleContext, flags Flags, deps PathD
 	compiler.generatedSourceInfo = info
 	compiler.cFlagsDeps = flags.CFlagsDeps
 
+	// lineage_generator can't list its headers as outputs, so rebuild when their hash changes.
+	for _, dep := range deps.GeneratedDeps {
+		if dep.Ext() == ".headers_hash" {
+			compiler.cFlagsDeps = append(compiler.cFlagsDeps, dep)
+		}
+	}
+
 	// Save src, buildFlags and context
 	compiler.srcs = srcs
 
