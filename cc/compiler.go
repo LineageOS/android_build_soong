@@ -579,6 +579,14 @@ func (compiler *baseCompiler) compilerFlags(ctx ModuleContext, flags Flags, deps
 		flags.Local.YasmFlags.Deps = append(flags.Local.YasmFlags.Deps, dep)
 	}
 
+	// lineage_generator can't list its headers as outputs, so rebuild when their hash changes.
+	for _, dep := range deps.GeneratedDeps {
+		if dep.Ext() == ".headers_hash" {
+			flags.Local.CommonFlags.Deps = append(flags.Local.CommonFlags.Deps, dep)
+			flags.Local.YasmFlags.Deps = append(flags.Local.YasmFlags.Deps, dep)
+		}
+	}
+
 	if ctx.useSdk() {
 		// The NDK headers are installed to a common sysroot. While a more
 		// typical Soong approach would be to only make the headers for the
