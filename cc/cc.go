@@ -3544,7 +3544,7 @@ func (c *Module) DepsMutator(actx android.BottomUpMutatorContext) {
 					if (len(ctx.Config().VendorConfig("lineageVarsPlugin").String("TARGET_PREBUILT_KERNEL_HEADERS")) > 0) {
 						newHeaderLibs = append(newHeaderLibs, "prebuilt_kernel_headers")
 						continue
-					} else if (ctx.Config().Getenv("INLINE_KERNEL_BUILDING") == "true" && entry != "generated_kernel_headers") {
+					} else if (ctx.Config().VendorConfig("lineageVarsPlugin").String("INLINE_KERNEL_BUILDING") == "true" && entry != "generated_kernel_headers") {
 						newHeaderLibs = append(newHeaderLibs, "generated_kernel_headers")
 						continue
 					}
