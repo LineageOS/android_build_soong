@@ -16,6 +16,23 @@
       "message": "A note for posterity: The original change was intended for the var to be set from the cli env. That use case is now being handled differently, so changing this to read from the build vars is fine.",
       "revId": "e195a35b137ca61a82234d8d15b0f8268e9cfb11",
       "serverId": "1ec6b3db-b2c1-4fa4-84a2-4c7efe89ba71"
+    },
+    {
+      "unresolved": false,
+      "key": {
+        "uuid": "b44c1f17_c2f5d3cb",
+        "filename": "/PATCHSET_LEVEL",
+        "patchSetId": 1
+      },
+      "lineNbr": 0,
+      "author": {
+        "id": 4550
+      },
+      "writtenOn": "2026-12-30T18:37:07Z",
+      "side": 1,
+      "message": "This setup kinda sucks, but the fix is legit",
+      "revId": "e195a35b137ca61a82234d8d15b0f8268e9cfb11",
+      "serverId": "1ec6b3db-b2c1-4fa4-84a2-4c7efe89ba71"
     }
   ]
 }
